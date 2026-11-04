@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = 'pltax'
+version = '2024.09'
+dependencies = [
+  "polars",
+  "tax2tree",
+  "ipython",
+  "scikit-bio",
+  "pyarrow",
+  "ncbi_acc_download",
+  "requests",
+  "rich"
+]
+
+[project.scripts]
+pltax-runner = "pltax:cli"
