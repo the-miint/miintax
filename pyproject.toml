@@ -3,18 +3,35 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = 'pltax'
-version = '2024.09'
-dependencies = [
-  "polars",
-  "tax2tree",
-  "ipython",
-  "scikit-bio",
-  "pyarrow",
-  "ncbi_acc_download",
-  "requests",
-  "rich"
+name = "miintax"
+version = "0.1.0.dev0"
+description = "Build the Greengenes2 backbone taxonomy with DuckDB and duckdb-miint"
+requires-python = ">=3.12"
+# duckdb is pinned to the DuckDB version miint is built against (DESIGN.md §4.2).
+dependencies = ["duckdb==2.0.0"]
+
+[project.optional-dependencies]
+dev = ["pytest", "ruff"]
+
+[tool.setuptools]
+# pltax/ stays in the tree as the port's reference until M7; it is not packaged.
+packages = ["miintax"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# -ra reports every skip with its reason, so a skipped tier is never silent.
+addopts = "-ra --strict-markers"
+markers = [
+  "miint: needs a miint extension; set MIINT_EXTENSION",
 ]
 
-[project.scripts]
-pltax-runner = "pltax:cli"
+[tool.ruff]
+target-version = "py312"
+extend-exclude = ["pltax"]
+
+[tool.ruff.lint]
+# ruff's defaults, plus import sorting, bugbear and pyupgrade.
+select = ["E4", "E7", "E9", "F", "I", "B", "UP"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["miintax"]

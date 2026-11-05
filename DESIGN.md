@@ -157,7 +157,7 @@ Appendix A gives the exact semantics.
 
 ### 4.2 Runtime and dependencies
 
-- Python 3.12 or later (Q4). The `duckdb` package is pinned to the DuckDB version miint is
+- Python 3.12 or later (Q4, decided). The `duckdb` package is pinned to the DuckDB version miint is
   built against, currently 2.0.0 (source commit `d54cbbe3df`). Pinning miint itself is Q14.
 - **Loading miint**, in `miintax.db.connect(database, extension=None)`:
   - With a path (argument or `MIINT_EXTENSION`), `LOAD` it with unsigned extensions
@@ -167,8 +167,9 @@ Appendix A gives the exact semantics.
     compares it to `pragma_version().source_id`, and retries with
     `allow_extensions_metadata_mismatch` only if they are equal. Otherwise it raises,
     naming both versions.
-  - Without a path: `INSTALL miint FROM community; LOAD miint`.
-- No other runtime dependencies. Development: pytest and a formatter (Q3). Conda env:
+  - Without a path: `INSTALL miint FROM community; LOAD miint`. *Deferred in M1:* for
+    now, `connect()` raises `ValueError` when no path is given (see M1 deviations).
+- No other runtime dependencies. Development: pytest and ruff (Q3). Conda env:
   `miintax`.
 
 ### 4.3 Package layout
@@ -369,13 +370,13 @@ Approved and committed as `M0: design document`.
 
 ### M1: Project skeleton
 
-*Plan: not required.*
+*Status: done (2026-11-05); reviewed and approved. Plan: not required.*
 
 - **Goal:** an installable, empty `miintax` package with tests running and the agent
   context in place.
 - **Scope:**
-  - `pyproject.toml`: name `miintax`, dependency `duckdb==2.0.0`, `test` extra,
-    `miintax` console script, pytest configuration (`testpaths = tests`, markers per tier).
+  - `pyproject.toml`: name `miintax`, dependency `duckdb==2.0.0`, `dev` extra,
+    pytest configuration (`testpaths = tests`, markers per tier).
   - Remove `pyrightconfig.json`.
   - `constants.py`, `db.py`, `tests/conftest.py`, CLAUDE.md, README.md.
   - `pltax/` stays until M7, outside `testpaths`.
@@ -386,7 +387,47 @@ Approved and committed as `M0: design document`.
     names both versions. This is tested as a pure function on the error text.
   - miint tier: `connect()` exposes `read_newick`.
 - **Exit:** the unit and miint tiers are green, and you have reviewed CLAUDE.md.
-- **Questions:** Q3 (formatter and linter), Q4 (minimum Python version).
+- **Questions:** Q3 and Q4, both decided (see §9). Version `0.1.0.dev0`.
+- **Result:** after the review fixes, the unit tier has 12 passed and 1 skipped with
+  its reason. With `MIINT_EXTENSION`: 13 passed in under 1 s, including loading the
+  local miint build through the build-stamp check, and the same with a literal `~` in
+  the path. `ruff check` and `ruff format --check` are clean.
+- **`/code-review` (medium):** 10 findings, each verified.
+  - **Fixed, with tests:**
+    - The retry also bypassed the platform and C-API checks. Confirmed in DuckDB's
+      `GetInvalidMetadataError`, which adds a platform mismatch after the version
+      sentence. Only a version-only mismatch is now retried.
+    - `~` in the extension path was not expanded.
+    - An explicit `extension=''` fell back to `MIINT_EXTENSION`.
+    - The no-extension `ValueError` had no test.
+  - **Fixed in tests or infrastructure:**
+    - The miint test now closes its connection and binds the path as a parameter.
+    - The `miint` marker now drives the skip in conftest, and the fixture fails if a
+      test uses it without the marker.
+    - `_duckdb_source_id` no longer creates DuckDB's process-wide default connection.
+  - **Documented:** pltax can't be reinstalled from this branch, because
+    `pyproject.toml` now describes miintax. CLAUDE.md says to rebuild it from a
+    worktree at `8340342`.
+  - **Refuted:** "abbreviated hashes compared exactly". DuckDB's CMake always cuts the
+    hash to exactly 10 lowercase characters (minimum length 10), for local builds and
+    wheels alike.
+  - **Confirmed by the user:** deleting `pyrightconfig.json` was covered by their
+    2026-11-04 request to remove pyright.
+- **Deviations:**
+  - The `miintax` console script moves to M6, where the CLI it would call is written.
+  - The community-install fallback (§4.2) is deferred. With no extension path,
+    `connect()` raises `ValueError` instead. No test can cover the community path
+    without network access and a community build for DuckDB 2.0.0. It returns with Q14,
+    or in M6 if the CLI needs it first. The `ValueError` guard got its test in review.
+  - Fixtures and markers for later tiers (`con`, parity) are added by the milestones that
+    first use them.
+  - `miintax/__init__.py` was created in the red phase so the package could be installed.
+  - DuckDB 2.0 relations have no `fetchone()`. The first green run failed on this in
+    `db.py` and in the miint-tier test. The test's API call was corrected; its expected
+    value is unchanged.
+  - Refactor: `connect()` closes the connection whenever loading fails. Otherwise the
+    connection survives inside the exception's traceback, and a file database stays
+    locked while the caller handles the error.
 
 ### M2: Lineage parsing and formatting (faithful)
 
@@ -604,8 +645,8 @@ explained.*
 |---|-----------|----------|
 | Q1 | process | **Decided:** Claude runs `/code-review`, then the user reviews (§2.1). |
 | Q2 | M0 | **Decided:** yes, dump pltax's intermediate tables (§6, M0). |
-| Q3 | M1 | Formatter and linter: ruff, black 24 (as miint uses), or none? |
-| Q4 | M1 | Minimum Python version: 3.12? |
+| Q3 | M1 | **Decided:** `ruff format` and `ruff check`. |
+| Q4 | M1 | **Decided:** Python 3.12 or later. |
 | Q5 | M3 | Inputs as explicit paths and URLs only, or also release shortcuts such as `--gtdb-release 232`? |
 | Q6 | M3 | Tree input: Newick only, or jplace as well? |
 | Q7 | M6 | Format of the `lineage` column: miint's `d__X;p__Y` or GG2's `d__X; p__Y`? |
