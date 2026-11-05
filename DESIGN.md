@@ -248,6 +248,8 @@ whether the LTP label exists in GTDB at the matched rank:
     naming both versions.
   - Without a path: `INSTALL miint FROM community; LOAD miint`. *Deferred in M1:* for
     now, `connect()` raises `ValueError` when no path is given (see M1 deviations).
+    *Replaced in M5a* by installing from `https://ftp.microbio.me/pub/miint`, as
+    unsigned builds, with a capability check.
 - No other runtime dependencies. Development: pytest and ruff (Q3). Conda env:
   `miintax`.
 
@@ -306,8 +308,8 @@ STRUCT(domain, phylum, class, "order", family, genus, species,
 | `ltp_taxa` | id, rank, taxon: each LTP record's taxon at each rank it has | M4 |
 | `exact_candidates` | id, rank, method (`exact`/`ncbi_synonym`), lin, n_alternatives | M4 |
 | `exact_assignment` | id, rank, method, lin, n_alternatives | M4 |
-| `phylo_assignment` | id, rank, matched_gtdb_id, lin, n_alternatives | M5 |
-| `ltp_assignment` | id, lin, method, rank, n_alternatives, matched_gtdb_id | M6 |
+| `phylo_assignment` | id, rank, matched_gtdb_id, lin, n_alternatives | M5b |
+| `ltp_assignment` | id, lin, method, rank, n_alternatives, matched_gtdb_id | M5b |
 | `taxonomy_primary`, `taxonomy_secondary` | id, domain, phylum, class, "order", family, genus, species, strain, lineage | M6 |
 | `provenance` | id, source (`ltp`/`gtdb`), method, rank, n_alternatives, matched_gtdb_id | M6 |
 
@@ -380,11 +382,12 @@ STRUCT(domain, phylum, class, "order", family, genus, species,
 - **Prefer DuckDB.** Anything DuckDB does cleanly and easily is done there: I/O
   (network included), parsing, set operations and checks. Python generates SQL that
   repeats per rank, and runs the stages in order.
-- **One exception:** the nearest-target search in the polyphyletic pass is a bottom-up pass
-  over the tree. It runs in Python over the `tree` table in linear time, about 40 lines.
-  It relies on `read_newick` numbering nodes in postorder with siblings in Newick order;
-  the code checks the first property and the M3 tests pin both. It is a candidate for
-  miint (M14).
+- **The nearest-target search** in the polyphyletic pass was to be the one exception: a
+  bottom-up pass in Python over the `tree` table. Since M5's questions (2026-11-05) it
+  waits for miint's `tree_nearest_tip` instead (M5b, Q18). The M5b prototype showed
+  pltax's version takes 0.76 s in plain Python, should Q18 need it.
+  - pltax's version relies on `read_newick` numbering nodes in postorder, with siblings in
+    Newick order. The code checks the first property, and the M3 tests pin both.
 
 ### 4.9 Errors and logging
 
@@ -1366,23 +1369,160 @@ cd pltax && ~/miniconda3/envs/miintax/bin/ruff check . && ~/miniconda3/envs/miin
   - **Dismissed:** computing each rank's position per row is cheap (the pass takes
     0.32 s), and a precomputed column would change the tables' contract.
 
-### M5: Polyphyletic pass (faithful)
+### M5: split into M5a and M5b (2026-11-05)
 
-*Plan: required (the tree helper, rank-by-rank iteration, the Python/SQL boundary).*
+M5 was "Polyphyletic pass". While answering its questions, two decisions changed it:
+- **miint is a core dependency.** Tests that need it must never be skipped.
+- **The tree search waits for miint.** miint has no nearest-tip search (its `NewickTree`
+  has the building blocks, but nothing for this). Rather than port pltax's search, the
+  pass waits for miint's `tree_nearest_tip`. The request is in
+  `../miint-feature-request.md`, with the other gaps found so far: SQL access to LCA and
+  distances, the `read_newick` numbering contract, GTDB readers, splitting GTDB labels,
+  and rank normalization.
 
-- **Goal:** reproduce the polyphyletic pass, quirks included (Appendix A.4).
-- **Red tests:**
-  - Port `test_cache_nearest_tip` and the two placement tests from `test_integrate`
-    (LC→GE and LC→GD).
-  - Quirks, each marked as such:
-    - the edge to a child is ignored when choosing among children (D5);
-    - ties go to the first child;
-    - the nearest target can carry a different label and is then rejected (D4);
-    - targets are the union over all candidate labels, so ranks are processed in order.
-- **Exit:**
-  - The unit tier is green.
-  - Component parity: the final LTP state equals pltax's, outside *A*.
-  - Runtime of the tree pass measured.
+### M5a: miint is required
+
+*Status: plan approved (2026-11-05). Plan: required. The approved plan is below.*
+
+- **Goal:** every connection, in code and in tests, has miint. A missing or unloadable
+  miint stops the test run with the reason; it is never a skip.
+- **Loading** (`miintax.db.connect`, §4.2):
+  - **Unsigned extensions are allowed on every connection,** because the published
+    builds are unsigned. Remove this once miint is signed.
+  - **A local build:** `extension=` or `MIINT_EXTENSION` loads it as before, with the
+    build-stamp check.
+  - **Otherwise,** `INSTALL miint FROM` the repository, retried as `FORCE INSTALL` on any
+    install error, then `LOAD`.
+    - The repository is `MIINT_REPOSITORY`, or else `https://ftp.microbio.me/pub/miint`,
+      as micov does (`~/ResearchWork/software/micov/micov/_miint.py`).
+    - It serves `v2.0.0/` builds for linux_amd64, linux_arm64 and osx_arm64.
+    - The download happens once; DuckDB caches it in `~/.duckdb/extensions/`.
+  - **A capability check:** `read_newick`, `read_ncbi_taxdump` and
+    `read_ncbi_taxdump_names` must resolve, or the error names the missing ones.
+  - **Errors** name the source, the DuckDB version and platform, and the override.
+    Nothing falls back.
+- **Tests:**
+  - the `con` fixture opens `connect()`;
+  - `pytest_configure` calls `require_miint()`, which turns a failure into
+    `pytest.UsageError`;
+  - the `miint` tier, its fixture, its marker and every `@pytest.mark.miint` go, and the
+    tests that used them use `con`;
+  - the parity tiers stay skippable, with a reason.
+- **Red tests** (no network):
+  - `con` has `read_newick`;
+  - `require_miint()` raises `UsageError` with the reason;
+  - the repository default and its `MIINT_REPOSITORY` override;
+  - the capability check names missing functions;
+  - `allow_unsigned_extensions` is on;
+  - the converted tests use `con`;
+  - `test_db.py`'s "no path and no MIINT_EXTENSION" test changes, with the user's
+    permission: that case now installs from the repository. Its new form points
+    `MIINT_REPOSITORY` at an empty local directory and expects an error naming it.
+- **One-off live check,** recorded here as M3's were: with `MIINT_EXTENSION` unset, the
+  published v2.0.0 build installs, and the whole suite passes against it.
+- **Docs:**
+  - CLAUDE.md: the commands no longer need `MIINT_EXTENSION`.
+  - §5.1: no miint tier. The unit-tier budget becomes 15 s, since loading miint costs
+    43 ms per test, about 7 s in all.
+- **Process:** red, green, refactor, `/code-review medium`, the user's review, then the
+  squash into `M5a: miint is required`, with the backup branch `m5a-phases-backup`.
+
+### M5b: Polyphyletic pass
+
+*Status: blocked on miint's `tree_nearest_tip` (2026-11-05). Plan: required; the draft
+below records the work so far. The design question is Q18.*
+
+- **Goal:** the polyphyletic pass (Appendix A.4), and the final LTP state.
+- **Decided:**
+  - `ltp_assignment(id, lin, method, rank, n_alternatives, matched_gtdb_id)` is built in
+    M5b, moved from M6, because M5b's parity check reads it. It is the phylogenetic
+    match if there is one, otherwise the exact or synonym match, otherwise NULLs.
+  - Ties are broken as pltax breaks them, by the first child, and counted.
+- **Prototype** (2026-11-05). It ran in memory, on pltax's components, the reference
+  taxdump and the reference tree, after M4's `exact_pass`, with pltax's search written
+  in Python as the draft below describes.
+  - pltax's per-rank log is reproduced exactly:
+
+    | Rank | Considered | Targets | Placed |
+    |------|-----------|---------|--------|
+    | species | 859 | 1,030 | 794 |
+    | genus | 1,699 | 1,714 | 1,451 |
+    | family | 63 | 508 | 44 |
+    | order | 0 | 0 | 0 |
+    | class | 12 | 1,182 | 0 |
+    | phylum | 16 | 2,234 | 4 |
+    | domain | 0 | 0 | 0 |
+
+  - The final state equals `components/ltp_after_polyphyletic.parquet` on (id, lin,
+    rank, method) for all 19,971 records outside *A*. *A* is still the 315 records from
+    the exact pass, and all 228 unstable ids are in it.
+  - By method: exact 16,772, ncbi_synonym 1,217, phylogenetic 2,293, unassigned 4.
+  - 34 placements went through a tie: 20 at species and 14 at genus.
+  - The pass took 0.76 s, against pltax's 32 s. The reference tree has no duplicate
+    GTDB ids (D12), and tips are at most 836 edges deep.
+- **pltax's search, exactly** (`cache_nearest_tip`, `find_nearest`):
+  - **Bottom-up selection,** visiting nodes in postorder, so children come before
+    parents, in Newick order:
+    - a target tip selects itself at distance 0;
+    - a parent takes the child with the smallest *own* distance, ignoring the edge to it
+      (D5);
+    - equal distances keep the earlier child;
+    - the parent's distance is that child's distance plus that child's edge.
+  - **The walk up:** for each candidate tip, walk up from its parent to the first
+    ancestor that selected anything. That ancestor's target is the match. This finds the
+    smallest enclosing clade that holds a target, not the nearest tip by path.
+  - **pltax's own tests:** its test "LC_to_GE" expects GD. GD and GE tie at distance 0
+    once edges are ignored, and GD comes first, so the test pins D5.
+- **Draft of the pass,** per rank from species up:
+  1. **Resolved records.** Every id whose `exact_assignment.lin[rank]` is set joins the
+     accumulated resolved set, alongside earlier phylogenetic matches.
+  2. **Targets.** GTDB rows whose id is a tree tip and whose taxon value at the rank is
+     polyphyletic there.
+  3. **Candidates** are the unresolved `ltp_taxa` rows that share a target's taxon. The
+     targets are all tips carrying any candidate's label (D4).
+  4. **The search.**
+  5. **Acceptance.** A match is accepted only if the labels are equal. The lineage is
+     `scrub_below(target lin, rank)`.
+     - A target id with several GTDB rows (D12) takes the lineage whose GG2 string sorts
+       first and counts `n_alternatives`.
+     - Accepted records join the resolved set.
+  6. **Logging:** the counts per rank, the ties, and the time.
+
+  Tables kept for inspection:
+  - `phylo_candidates(rank, id, taxon)`;
+  - `phylo_targets(rank, gtdb_id, taxon)`;
+  - `phylo_links(rank, id, gtdb_id, distance, via_tie)`;
+  - `phylo_assignment(id, rank, matched_gtdb_id, lin, n_alternatives)`.
+- **Draft tests:**
+  - **Search:**
+    - pltax's `test_cache_nearest_tip`, ported;
+    - D5;
+    - ties, and the tie mark clearing when a later child is strictly closer;
+    - the walk up finds the smallest enclosing clade;
+    - pltax's distance;
+    - no row for a query that isn't a tip, or has no target above it.
+  - **Pass:**
+    - pltax's two `test_integrate` placement tests;
+    - D4;
+    - ranks processed in order;
+    - an exact species match blocks the record at species, but an exact genus match
+      still allows refinement at species;
+    - a candidate that isn't a tree tip is skipped;
+    - a label carried only by genomes outside the tree is not a candidate;
+    - D12;
+    - `ltp_assignment`'s precedence;
+    - the tables' columns;
+    - `via_tie`.
+  - **Parity:**
+    - `ltp_assignment` equals `ltp_after_polyphyletic` outside *A*, with the rank and
+      method read from the last processing message;
+    - the counts above are pinned;
+    - every unstable id is in *A*.
+  - **Mutation checks:**
+    - counting the edge to the child;
+    - last-child ties;
+    - no label check;
+    - exact matches not treated as resolved.
 
 ### M6: Outputs, CLI, end-to-end parity
 
@@ -1444,7 +1584,8 @@ explained.*
 - **M11 Consensus parent for polyphyletic genera** (D2, D9). Decided: assign GTDB's
   consensus parent lineage.
 - **M12 Nearest-tip semantics** (D4, D5): restrict the search to the record's label, and
-  decide what "nearest" means (Q13).
+  decide what "nearest" means (Q13). miint's requested `tree_nearest_tip` offers both
+  readings: the path and the smallest enclosing clade. Q18 may fold this into M5b.
 - **M13 Corrections and normalization** (D6, D7, D8, D14):
   - corrections become data that states the original value it expects, so a stale
     correction fails loudly;
@@ -1484,7 +1625,7 @@ explained.*
 | R3 | pltax's arbitrary choices limit what parity can check. | The unstable set, `n_alternatives`, and the rule *U* ⊆ *A*. |
 | R4 | miint's functions change while tax2tree is being built. | miintax uses only three miint functions (§4.1). Pinning miint is Q14. |
 | R5 | The faithful port keeps the defects through M6. | Accepted; the defect registry tracks them. |
-| R6 | Performance of the Python tree pass (662,539 nodes, 7 ranks). | Expected to take seconds; measured in M5. |
+| R6 | Performance of the Python tree pass (662,539 nodes, 7 ranks). | Measured in the M5b prototype: 0.76 s for all 7 ranks. |
 | R7 | Reference inputs live outside git. | The manifest has sha256 sums, and the parity tiers verify them first. |
 
 ## 9. Open questions
@@ -1508,6 +1649,7 @@ explained.*
 | Q15 | process | **Decided:** merge after M7, then after each reviewed milestone. |
 | Q16 | process | **Decided:** commit each phase, then squash into one milestone commit after review. |
 | Q17 | M3 | **Decided:** a one-off check. The raw r232 TSVs go in `../gtdb-r232/` and are compared with the caches once; the result is recorded in M3. |
+| Q18 | M5b | Once miint's `tree_nearest_tip` exists, should M5b reproduce pltax's search (D4, D5, the walk up to the smallest enclosing clade, first-child ties) for parity, or use correct semantics and explain every changed placement, which folds M12 into M5b? M6 onward depends on M5b's `ltp_assignment`. |
 
 ## Appendix A: pltax semantics (the specification for M2–M6)
 
