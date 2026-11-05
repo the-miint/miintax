@@ -1,0 +1,418 @@
+"""Reading the inputs: GTDB metadata and qc_failed, LTP and NCBI names, by path or URL,
+plus release shortcuts that read GTDB's and LTP's files once into a parquet cache.
+
+A faithful port of pltax's GTDB and LTP readers. Every read goes through DuckDB; httpfs
+handles URLs.
+"""
+
+import logging
+import os
+from pathlib import Path
+
+import duckdb
+
+from miintax.constants import RANKS, TAGS
+from miintax.lineage import parse_lineages
+from miintax.sql import identifier, literal, sample
+
+log = logging.getLogger(__name__)
+
+GTDB_BASE = "https://data.gtdb.ecogenomic.org/releases"
+# LTP's release API: the listing, and each file at <listing>/<file id>.
+LTP_RELEASES = "https://biocom.uib.es/opucheck-backend/api/releases"
+
+# The parquet metadata key recording where a cached file was read from.
+_SOURCE_KEY = "miintax_source"
+
+# GTDB's G-id is 'G' plus the nine digits of the assembly accession.
+_G_DIGITS = r"_([0-9]{9})\."
+
+# LTP's csv: no header, tab-separated, cp1252. pltax cached it as parquet with these
+# column names, and miintax's release cache uses the same layout.
+LTP_COLUMNS = (
+    "accession_ltp",
+    "lineage_ltp_species",
+    "lineage_ltp",
+    "_unused1",
+    "_unused2",
+)
+
+# pltax's corrections to LTP lineages, applied in order after the species is appended.
+# Each replaces the first match only.
+LTP_LINEAGE_FIXES = (
+    ("Bdellovibrionota;Bdellovibrionota", "Bdellovibrionota"),  # AJ288899
+    ("Actinomycetota;;Thermoleophilia", "Actinomycetota;Thermoleophilia"),  # HQ223108
+)
+# pltax's whole-lineage replacements. KF303137's lineage lacked its genus; pltax
+# replaced it after appending the species, so the record ends at genus.
+LTP_LINEAGE_REPLACEMENTS = {
+    "KF303137": (
+        "Bacteria;Bacteroidota;Flavobacteriia;Flavobacteriales;Flavobacteriaceae;"
+        "Aestuariibaculum"
+    ),
+}
+
+
+def _create(con, table, query, what):
+    """CREATE TABLE table AS query, naming what was being read if DuckDB fails."""
+    try:
+        con.execute(f"CREATE TABLE {table} AS {query}")
+    except duckdb.Error as error:
+        raise ValueError(f"cannot read {what}: {error}") from error
+
+
+def g_accession(x):
+    """SQL for the G-id of GTDB accession x, NULL when x has no nine-digit number."""
+    return f"nullif('G' || regexp_extract({x}, {literal(_G_DIGITS)}, 1), 'G')"
+
+
+# --- one input -------------------------------------------------------------------------
+
+
+def _reader(source):
+    """The DuckDB reader for one input: parquet by suffix, otherwise tab-separated text
+    with an explicit dialect (header, '"' as quote and escape, everything VARCHAR)."""
+    path = literal(source)
+    if str(source).endswith(".parquet"):
+        return f"read_parquet({path})"
+    return (
+        f"read_csv({path}, delim = '\t', header = true, quote = '\"', escape = '\"', "
+        "all_varchar = true)"
+    )
+
+
+def _read(con, source):
+    """SQL selecting every column of source, names lowercased with spaces replaced by
+    '_', and the normalized names."""
+    reader = _reader(source)
+    try:
+        names = [
+            row[0] for row in con.execute(f"DESCRIBE SELECT * FROM {reader}").fetchall()
+        ]
+    except duckdb.Error as error:
+        raise ValueError(f"cannot read {source}: {error}") from error
+    normalized = [name.lower().replace(" ", "_") for name in names]
+    columns = ", ".join(
+        f"{identifier(a)} AS {identifier(b)}"
+        for a, b in zip(names, normalized, strict=True)
+    )
+    return f"SELECT {columns} FROM {reader}", normalized
+
+
+def read_table(con, source):
+    """SQL selecting every column of one input file (path or URL), with normalized
+    column names."""
+    return _read(con, source)[0]
+
+
+# --- GTDB ------------------------------------------------------------------------------
+
+
+def _gtdb_input(con, source, failed):
+    query, columns = _read(con, source)
+    for column in ("accession", "gtdb_taxonomy"):
+        if column not in columns:
+            raise ValueError(
+                f"{source} has no column {column!r}; found: {', '.join(columns)}"
+            )
+    if failed:
+        subset = "'failed'"
+    else:
+        domain = TAGS[RANKS[0]]
+        subset = (
+            f"CASE split_part(gtdb_taxonomy, ';', 1) "
+            f"WHEN {literal(domain + 'Archaea')} THEN 'archaea' "
+            f"WHEN {literal(domain + 'Bacteria')} THEN 'bacteria' END"
+        )
+    return f"SELECT accession, gtdb_taxonomy, {subset} AS subset FROM ({query})"
+
+
+def load_gtdb(con, metadata, qc_failed=None):
+    """Create gtdb_raw(accession, gtdb_taxonomy, subset) from qc_failed and the GTDB
+    metadata files, and gtdb_lineage(id, accession, subset, lineage, lin) from it.
+
+    subset is 'failed' for qc_failed rows, otherwise the metadata row's domain. In
+    qc_failed only, the first 'Actinomycetia' becomes 'Actinomycetes', as pltax did.
+    Duplicate and missing G-ids are logged and kept."""
+    inputs = ([(qc_failed, True)] if qc_failed else []) + [(m, False) for m in metadata]
+    if not inputs:
+        raise ValueError("no GTDB inputs")
+    parts = [_gtdb_input(con, source, failed) for source, failed in inputs]
+    names = ", ".join(str(source) for source, _ in inputs)
+    _create(con, "gtdb_raw", " UNION ALL ".join(parts), f"GTDB ({names})")
+
+    outside = sample(con, "SELECT accession FROM gtdb_raw WHERE subset IS NULL")
+    if outside:
+        raise ValueError(
+            f"GTDB metadata rows outside d__Archaea and d__Bacteria: {outside}"
+        )
+
+    lineage = (
+        "CASE WHEN subset = 'failed' "
+        "THEN regexp_replace(gtdb_taxonomy, 'Actinomycetia', 'Actinomycetes') "
+        "ELSE gtdb_taxonomy END"
+    )
+    source = (
+        f"(SELECT {g_accession('accession')} AS id, accession, subset, "
+        f"{lineage} AS lineage FROM gtdb_raw)"
+    )
+    parse_lineages(
+        con,
+        source,
+        "id",
+        "lineage",
+        "gtdb_lineage",
+        keep=("accession", "subset", "lineage"),
+    )
+
+    for subset, n in con.execute(
+        "SELECT subset, count(*) FROM gtdb_raw GROUP BY subset ORDER BY subset"
+    ).fetchall():
+        log.info("gtdb_raw: %d %s rows", n, subset)
+    missing, duplicated, rows = con.execute(
+        """SELECT (SELECT count(*) FROM gtdb_lineage WHERE id IS NULL),
+                  count(*), coalesce(sum(n), 0)
+           FROM (SELECT count(*) AS n FROM gtdb_lineage
+                 WHERE id IS NOT NULL GROUP BY id HAVING count(*) > 1)"""
+    ).fetchone()
+    if duplicated:
+        log.warning(
+            "gtdb_lineage: %d duplicate ids, on %d rows; all kept", duplicated, rows
+        )
+    if missing:
+        log.warning("gtdb_lineage: %d rows have no id; kept", missing)
+
+
+# --- LTP -------------------------------------------------------------------------------
+
+
+def _ltp_csv(source):
+    """SQL reading LTP's csv as cp1252 (windows-1252, through DuckDB's encodings
+    extension, which loads automatically), as pltax decoded it. A byte cp1252 leaves
+    undefined fails, as it did in pltax."""
+    columns = ", ".join(f"{literal(c)}: 'VARCHAR'" for c in LTP_COLUMNS)
+    return (
+        f"SELECT * FROM read_csv({literal(source)}, delim = '\t', header = false, "
+        f"quote = '\"', escape = '\"', encoding = 'windows-1252', auto_detect = false, "
+        f"columns = {{{columns}}})"
+    )
+
+
+def load_ltp(con, source):
+    """Create ltp_raw(accession, species, lineage) from LTP's csv, or from a parquet in
+    pltax's LTP cache layout, and ltp_lineage(id, lineage, lin) from it, with pltax's
+    corrections."""
+    if str(source).endswith(".parquet"):
+        rows = f"read_parquet({literal(source)})"
+    else:
+        rows = f"({_ltp_csv(source)})"
+    _create(
+        con,
+        "ltp_raw",
+        "SELECT accession_ltp AS accession, lineage_ltp_species AS species, "
+        f"lineage_ltp AS lineage FROM {rows}",
+        f"{source} as LTP",
+    )
+    # Decoding cp1252 never gives U+0080-U+009F, so these mean a parquet input was
+    # not decoded as cp1252.
+    outside = sample(
+        con,
+        "SELECT accession FROM ltp_raw WHERE regexp_matches("
+        r"concat_ws(' ', accession, species, lineage), '[\x{80}-\x{9F}]')",
+    )
+    if outside:
+        raise ValueError(
+            f"{source} has control characters U+0080-U+009F, which cp1252 never "
+            f"decodes to: "
+            f"{outside}"
+        )
+
+    # pltax removed the first ' Bacteria' (18 lineages start with it), appended the
+    # species (NULL if either part is NULL), then applied its corrections.
+    lineage = "regexp_replace(lineage, ' Bacteria', 'Bacteria') || ';' || species"
+    for error, fixed in LTP_LINEAGE_FIXES:
+        lineage = f"regexp_replace({lineage}, {literal(error)}, {literal(fixed)})"
+    replacements = " ".join(
+        f"WHEN {literal(accession)} THEN {literal(replacement)}"
+        for accession, replacement in LTP_LINEAGE_REPLACEMENTS.items()
+    )
+    source_sql = (
+        f"(SELECT accession AS id, CASE accession {replacements} ELSE {lineage} END "
+        "AS lineage FROM ltp_raw)"
+    )
+    parse_lineages(con, source_sql, "id", "lineage", "ltp_lineage", keep=("lineage",))
+    n = con.execute("SELECT count(*) FROM ltp_lineage").fetchone()[0]
+    log.info("ltp_lineage: %d rows", n)
+
+
+# --- NCBI ------------------------------------------------------------------------------
+
+
+def ncbi_names_query(taxdump=None):
+    """SQL for every NCBI name (all classes) with its node's rank. With no taxdump,
+    miint downloads the current dump and caches it."""
+    source = "" if taxdump is None else literal(taxdump)
+    return (
+        "SELECT n.taxid, n.name, n.name_class, t.rank "
+        f"FROM read_ncbi_taxdump_names({source}) AS n "
+        f"JOIN read_ncbi_taxdump({source}) AS t ON t.node_index = n.taxid"
+    )
+
+
+def load_ncbi(con, taxdump=None):
+    """Create ncbi_names(taxid, name, name_class, rank). Needs miint."""
+    con.execute(f"CREATE TABLE ncbi_names AS {ncbi_names_query(taxdump)}")
+    n = con.execute("SELECT count(*) FROM ncbi_names").fetchone()[0]
+    log.info("ncbi_names: %d rows", n)
+
+
+# --- release shortcuts -----------------------------------------------------------------
+
+
+def gtdb_release_urls(release, base=GTDB_BASE):
+    """The URLs of a GTDB release's metadata files and its qc_failed file."""
+    root = f"{base}/release{release}/{release}.0"
+    return {
+        "metadata": [
+            f"{root}/bac120_metadata_r{release}.tsv.gz",
+            f"{root}/ar53_metadata_r{release}.tsv.gz",
+        ],
+        "qc_failed": f"{root}/auxillary_files/qc_failed_r{release}.tsv",
+    }
+
+
+def ltp_release_url(con, release, listing=LTP_RELEASES, downloads=LTP_RELEASES):
+    """The download URL of an LTP release's csv, looked up in LTP's release listing.
+
+    The release must be listed exactly once, and must have exactly one file named
+    '<release>.csv', ignoring case."""
+    query = f"""
+        WITH listed AS (
+            SELECT r.id::VARCHAR AS id, r.files AS files
+            FROM (SELECT unnest(releases) AS r FROM read_json({literal(listing)}))
+        ),
+        release_files AS (
+            SELECT f.id::VARCHAR AS file_id, f.name
+            FROM listed, unnest(listed.files) AS u(f)
+            WHERE listed.id = $release
+        )
+        SELECT
+            (SELECT string_agg(DISTINCT id, ', ' ORDER BY id) FROM listed),
+            (SELECT count(*) FROM listed WHERE id = $release),
+            (SELECT list(file_id) FROM release_files
+             WHERE lower(name) = lower($release || '.csv')),
+            (SELECT string_agg(coalesce(name, '(no name)'), ', ') FROM release_files)"""
+    try:
+        known, times, found, files = con.execute(query, {"release": release}).fetchone()
+    except duckdb.Error as error:
+        raise ValueError(
+            f"cannot read LTP's release listing {listing}: {error}"
+        ) from error
+    if times == 0:
+        raise ValueError(f"LTP release {release} is not in {listing}; it lists {known}")
+    if times > 1:
+        raise ValueError(f"LTP release {release} is listed {times} times in {listing}")
+    if found is None or len(found) != 1:
+        raise ValueError(
+            f"LTP release {release} has no single file {release}.csv; "
+            f"its files are {files}"
+        )
+    return f"{downloads}/{found[0]}"
+
+
+def cache_root(cache_dir=None):
+    """Where release files are cached: cache_dir, else $MIINTAX_CACHE_DIR, else
+    $XDG_CACHE_HOME/miintax, else ~/.cache/miintax."""
+    if cache_dir is not None:
+        return Path(cache_dir).expanduser()
+    if os.environ.get("MIINTAX_CACHE_DIR"):
+        return Path(os.environ["MIINTAX_CACHE_DIR"]).expanduser()
+    if os.environ.get("XDG_CACHE_HOME"):
+        return Path(os.environ["XDG_CACHE_HOME"]).expanduser() / "miintax"
+    return Path.home() / ".cache" / "miintax"
+
+
+def _cached(con, path, query, source=None):
+    """path, after writing query's rows to it as parquet unless it already exists.
+    query may be a callable giving the SQL, so a cached file needs no network.
+
+    source, when given, says where the rows come from. It is stored in the parquet's
+    metadata, and a cached file written from another source is refused rather than
+    reused.
+
+    The rows go to '<path>.part' first and are renamed into place, so path never holds
+    a partial file. A leftover .part is overwritten by the next attempt."""
+    path = Path(path)
+    if path.is_file():
+        if source is not None:
+            written = con.execute(
+                f"SELECT decode(value) FROM parquet_kv_metadata({literal(path)}) "
+                f"WHERE decode(key) = {literal(_SOURCE_KEY)}"
+            ).fetchall()
+            written = written[0][0] if written else None
+            if written != source:
+                raise ValueError(
+                    f"{path} was written from {written}, not {source}; "
+                    "use another cache directory"
+                )
+        return path
+    if callable(query):
+        query = query()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(path.name + ".part")
+    options = "FORMAT parquet"
+    if source is not None:
+        options += f", KV_METADATA {{{_SOURCE_KEY}: {literal(source)}}}"
+    # Download whole files rather than issue many range requests: 4x faster for GTDB.
+    # The caller's setting is put back afterwards.
+    previous = con.execute("SELECT current_setting('force_download')").fetchone()[0]
+    con.execute("SET force_download = true")
+    try:
+        con.execute(f"COPY ({query}) TO {literal(partial)} ({options})")
+    finally:
+        con.execute(f"SET force_download = {str(bool(previous)).lower()}")
+    partial.replace(path)
+    log.info("cached %s", path)
+    return path
+
+
+def cache_table(con, query, path, source=None):
+    """SQL reading the parquet cache at path, written from query if it doesn't exist.
+    See _cached for source."""
+    return f"SELECT * FROM read_parquet({literal(_cached(con, path, query, source))})"
+
+
+def load_gtdb_release(con, release, cache_dir=None, base=GTDB_BASE):
+    """load_gtdb on a GTDB release's files, each read once into the cache."""
+    urls = gtdb_release_urls(release, base)
+    directory = cache_root(cache_dir) / "gtdb" / f"r{release}"
+
+    def cached(url):
+        name = url.rsplit("/", 1)[-1].split(".", 1)[0]
+        path = directory / f"{name}.parquet"
+        return _cached(con, path, lambda: read_table(con, url), source=url)
+
+    try:
+        metadata = [cached(url) for url in urls["metadata"]]
+        qc_failed = cached(urls["qc_failed"])
+    except (duckdb.Error, ValueError) as error:
+        raise ValueError(f"cannot read GTDB release {release}: {error}") from error
+    load_gtdb(con, metadata, qc_failed)
+
+
+def load_ltp_release(
+    con, release, cache_dir=None, listing=LTP_RELEASES, downloads=LTP_RELEASES
+):
+    """load_ltp on an LTP release's csv, read once into the cache in pltax's LTP
+    parquet layout."""
+    path = cache_root(cache_dir) / "ltp" / f"{release}.parquet"
+    try:
+        _cached(
+            con,
+            path,
+            lambda: _ltp_csv(ltp_release_url(con, release, listing, downloads)),
+            source=listing,
+        )
+    except duckdb.Error as error:
+        raise ValueError(f"cannot read LTP release {release}: {error}") from error
+    load_ltp(con, path)

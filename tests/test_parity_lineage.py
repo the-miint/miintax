@@ -6,36 +6,12 @@ Unicode behaviour surfaces here rather than in end-to-end parity.
 """
 
 import pytest
+from reference import assert_same_rows, from_pltax
 
-from miintax.constants import RANKS
 from miintax.lineage import build_polyphyly, format_gg2, parse_lineages
+from miintax.sql import literal
 
 pytestmark = pytest.mark.parity
-
-
-def literal(path):
-    """A file path as an SQL string literal."""
-    return "'" + str(path).replace("'", "''") + "'"
-
-
-def from_pltax(struct):
-    """pltax's lineage struct (fields <rank> and <rank>_polylabel) as a miintax
-    lineage struct (fields <rank> and <rank>_poly)."""
-    fields = [f"'{rank}': {struct}['{rank}']" for rank in RANKS]
-    fields += [f"'{rank}_poly': {struct}['{rank}_polylabel']" for rank in RANKS]
-    return "{" + ", ".join(fields) + "}"
-
-
-def assert_same_rows(con, ours, theirs):
-    """Fail unless two queries return the same multiset of rows, showing examples of
-    each side's extra rows."""
-    extra = {}
-    for name, left, right in (("miintax", ours, theirs), ("pltax", theirs, ours)):
-        query = f"SELECT * FROM ({left}) EXCEPT ALL SELECT * FROM ({right})"
-        count = con.execute(f"SELECT count(*) FROM ({query})").fetchone()[0]
-        examples = con.execute(f"{query} LIMIT 3").fetchall()
-        extra[name] = (count, examples)
-    assert extra["miintax"][0] == 0 and extra["pltax"][0] == 0, extra
 
 
 def reference_lineages(con, parity_file, component, lineage, struct, rows):

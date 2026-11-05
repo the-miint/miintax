@@ -14,6 +14,7 @@ from miintax.constants import (
     SPECIES_PATTERN,
     TAGS,
 )
+from miintax.sql import identifier, literal
 
 POLY = {rank: f"{rank}_poly" for rank in RANKS}
 FIELDS = (*RANKS, *POLY.values())
@@ -29,29 +30,19 @@ _WHITE_SPACE = (
 )
 
 
-def _literal(text):
-    """A Python string as an SQL string literal."""
-    return "'" + text.replace("'", "''") + "'"
-
-
-def _name(identifier):
-    """A column name as a quoted SQL identifier ("order" is reserved)."""
-    return '"' + identifier.replace('"', '""') + '"'
-
-
 def _get(lin, name):
     """Field name of struct expression lin."""
-    return f"({lin})[{_literal(name)}]"
+    return f"({lin})[{literal(name)}]"
 
 
 def _struct(values):
     """A struct literal from a dict of field name to SQL expression."""
-    return "{" + ", ".join(f"{_literal(k)}: {v}" for k, v in values.items()) + "}"
+    return "{" + ", ".join(f"{literal(k)}: {v}" for k, v in values.items()) + "}"
 
 
 def _trim(x):
     pattern = f"^{_WHITE_SPACE}+|{_WHITE_SPACE}+$"
-    return f"regexp_replace({x}, {_literal(pattern)}, '', 'g')"
+    return f"regexp_replace({x}, {literal(pattern)}, '', 'g')"
 
 
 def _field_of(parts, rank):
@@ -64,7 +55,7 @@ def _extract(x, pattern, group):
     """Capture group of pattern in x, or NULL when there is no match or the group
     doesn't take part, as in polars. regexp_extract gives '' then, so this is exact
     only for a group that is never empty when it matches; every group used here is."""
-    return f"nullif(regexp_extract({x}, {_literal(pattern)}, {group}), '')"
+    return f"nullif(regexp_extract({x}, {literal(pattern)}, {group}), '')"
 
 
 def _label_pattern(rank):
@@ -96,8 +87,8 @@ def remove_tag(x, rank):
     # Reached only when x is longer than the tag, so the group is never empty.
     after = _extract(x, f"^{tag}(.*)$", 1)
     return (
-        f"CASE WHEN NOT starts_with({x}, {_literal(tag)}) THEN {x} "
-        f"WHEN {x} <> {_literal(tag)} THEN {after} END"
+        f"CASE WHEN NOT starts_with({x}, {literal(tag)}) THEN {x} "
+        f"WHEN {x} <> {literal(tag)} THEN {after} END"
     )
 
 
@@ -112,23 +103,29 @@ def suffix(x, rank):
     return _suffix_of(remove_tag(x, rank), rank)
 
 
-def parse_lineages(con, source, id_col, lineage_col, target):
-    """Create table target(id, lin) with a lineage struct for each row of source."""
-    fields = ", ".join(f"{_field_of('parts', r)} AS {_name(r)}" for r in RANKS)
-    untagged = ", ".join(f"{remove_tag(_name(r), r)} AS {_name(r)}" for r in RANKS)
+def parse_lineages(con, source, id_col, lineage_col, target, keep=()):
+    """Create table target(id, *keep, lin) with a lineage struct for each row of source.
+
+    source is a table name or a parenthesized query. keep names columns of source that
+    are carried through unchanged, in order."""
+    kept = "".join(f", {identifier(column)}" for column in keep)
+    fields = ", ".join(f"{_field_of('parts', r)} AS {identifier(r)}" for r in RANKS)
+    untagged = ", ".join(
+        f"{remove_tag(identifier(r), r)} AS {identifier(r)}" for r in RANKS
+    )
     lin = _struct(
-        {r: _base_of(_name(r), r) for r in RANKS}
-        | {POLY[r]: _suffix_of(_name(r), r) for r in RANKS}
+        {r: _base_of(identifier(r), r) for r in RANKS}
+        | {POLY[r]: _suffix_of(identifier(r), r) for r in RANKS}
     )
     con.execute(
         f"""CREATE TABLE {target} AS
         WITH split AS (
-            SELECT {id_col} AS id, string_split({lineage_col}, ';') AS parts
+            SELECT {id_col} AS id{kept}, string_split({lineage_col}, ';') AS parts
             FROM {source}
         ),
-        fields AS (SELECT id, {fields} FROM split),
-        untagged AS (SELECT id, {untagged} FROM fields)
-        SELECT id, {lin} AS lin FROM untagged"""
+        fields AS (SELECT id{kept}, {fields} FROM split),
+        untagged AS (SELECT id{kept}, {untagged} FROM fields)
+        SELECT id{kept}, {lin} AS lin FROM untagged"""
     )
 
 
@@ -137,7 +134,7 @@ def _formatted(lin, rank):
 
     concat() skips NULLs and || propagates them, so '_' || poly adds the suffix only
     when there is one."""
-    tag = _literal(TAGS[rank])
+    tag = literal(TAGS[rank])
     if rank != SPECIES:
         return f"concat({tag}, {_get(lin, rank)}, '_' || {_get(lin, POLY[rank])})"
     genus = f"concat({tag}, {_get(lin, GENUS)}, '_' || {_get(lin, POLY[GENUS])})"
@@ -194,7 +191,7 @@ def build_polyphyly(con, source, target):
         else:
             taxon = _get("lin", rank)
         selects.append(
-            f"SELECT {_literal(rank)} AS rank, {taxon} AS taxon, "
+            f"SELECT {literal(rank)} AS rank, {taxon} AS taxon, "
             f"{_get('lin', POLY[rank])} AS poly FROM {source}"
         )
     con.execute(

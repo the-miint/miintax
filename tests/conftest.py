@@ -73,3 +73,11 @@ def parity_file(request):
     manifest.json (see tests/reference.py)."""
     _require_marker(request, "parity")
     return _reference(os.environ["MIINTAX_PARITY_DIR"]).path
+
+
+@pytest.fixture
+def parity_input(request):
+    """A function from a manifest input's name (e.g. 'ltp_csv') to its path, verified
+    against manifest.json (see tests/reference.py)."""
+    _require_marker(request, "parity")
+    return _reference(os.environ["MIINTAX_PARITY_DIR"]).input

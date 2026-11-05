@@ -1,0 +1,320 @@
+"""Release shortcuts: GTDB and LTP files chosen by release, read once through DuckDB and
+cached as parquet. "Remote" here is a local directory laid out like the server; DuckDB
+reads it with the same SQL, so no test touches the network."""
+
+import gzip
+import json
+
+import duckdb
+import pytest
+
+from miintax.sources import (
+    GTDB_BASE,
+    LTP_RELEASES,
+    cache_root,
+    cache_table,
+    gtdb_release_urls,
+    load_gtdb,
+    load_gtdb_release,
+    load_ltp,
+    load_ltp_release,
+    ltp_release_url,
+    read_table,
+)
+
+BAC = (
+    "d__Bacteria;p__Bacillota;c__Bacilli;o__Bacillales;f__Bacillaceae;g__Bacillus;"
+    "s__Bacillus subtilis"
+)
+ARC = (
+    "d__Archaea;p__Thermoproteota;c__Nitrososphaeria;o__Nitrososphaerales;"
+    "f__Nitrosopumilaceae;g__Nitrosopumilus;s__Nitrosopumilus maritimus"
+)
+
+
+def write_tsv(path, header, rows):
+    text = "".join("\t".join(fields) + "\n" for fields in [header, *rows])
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(path, "wt", encoding="utf-8", newline="") as f:
+        f.write(text)
+    return path
+
+
+def rows(con, query):
+    return con.execute(query).fetchall()
+
+
+def same_tables(a, b, *tables):
+    """Assert two connections hold the same rows in each table."""
+    for table in tables:
+        ours = sorted(rows(a, f"SELECT * FROM {table}"), key=str)
+        assert ours == sorted(rows(b, f"SELECT * FROM {table}"), key=str), table
+
+
+# --- GTDB ------------------------------------------------------------------------------
+
+
+def test_gtdb_release_urls():
+    """GTDB's layout, checked for r220, r226 and r232: metadata at the release root and
+    qc_failed under auxillary_files (GTDB's spelling)."""
+    root = "https://data.gtdb.ecogenomic.org/releases/release232/232.0"
+    assert GTDB_BASE == "https://data.gtdb.ecogenomic.org/releases"
+    assert gtdb_release_urls(232) == {
+        "metadata": [
+            f"{root}/bac120_metadata_r232.tsv.gz",
+            f"{root}/ar53_metadata_r232.tsv.gz",
+        ],
+        "qc_failed": f"{root}/auxillary_files/qc_failed_r232.tsv",
+    }
+    assert gtdb_release_urls(232, base="/srv")["qc_failed"] == (
+        "/srv/release232/232.0/auxillary_files/qc_failed_r232.tsv"
+    )
+
+
+def gtdb_server(tmp_path):
+    """A local directory laid out like GTDB's release 232."""
+    base = tmp_path / "gtdb"
+    release = base / "release232" / "232.0"
+    (release / "auxillary_files").mkdir(parents=True)
+    write_tsv(
+        release / "bac120_metadata_r232.tsv.gz",
+        ["accession", "gtdb_taxonomy"],
+        [["GB_GCA_000000003.1", BAC]],
+    )
+    write_tsv(
+        release / "ar53_metadata_r232.tsv.gz",
+        ["accession", "gtdb_taxonomy"],
+        [["RS_GCF_000000002.1", ARC]],
+    )
+    write_tsv(
+        release / "auxillary_files" / "qc_failed_r232.tsv",
+        ["Accession", "GTDB taxonomy"],
+        [["GCA_000000001.1", BAC]],
+    )
+    return str(base)
+
+
+def test_load_gtdb_release_reads_like_load_gtdb_and_caches(tmp_path):
+    """A release shortcut gives the same tables as the same files given as paths, and
+    leaves one parquet per file in the cache, so later runs need no network."""
+    base = gtdb_server(tmp_path)
+    cache = tmp_path / "cache"
+    urls = gtdb_release_urls(232, base=base)
+    with duckdb.connect() as a, duckdb.connect() as b:
+        load_gtdb_release(a, 232, cache_dir=cache, base=base)
+        load_gtdb(b, urls["metadata"], urls["qc_failed"])
+        same_tables(a, b, "gtdb_raw", "gtdb_lineage")
+    for name in ("bac120_metadata_r232", "ar53_metadata_r232", "qc_failed_r232"):
+        assert (cache / "gtdb" / "r232" / f"{name}.parquet").is_file(), name
+
+
+# --- LTP -------------------------------------------------------------------------------
+
+
+def listing_entry(release, label, *files):
+    return {
+        "id": release,
+        "label": label,
+        "latest": None,
+        "files": [
+            {"id": fid, "label": name, "kind": "dataset", "name": name, "size": "0 KB"}
+            for fid, name in files
+        ],
+    }
+
+
+# Shaped like LTP's real listing: the duplicated LTP_02_2026, an LTPlus-only release,
+# and the lowercase ltp_12_2020.csv are all real.
+LISTING = {
+    "releases": [
+        listing_entry("LTP_02_2026", "July 2026", ("07_26_03", "ltplus_10_2022.csv")),
+        listing_entry(
+            "LTP_02_2026", "February 2026", ("02_26_02", "ltplus_10_02_2026.csv")
+        ),
+        listing_entry(
+            "LTP_10_2024",
+            "October 2024",
+            ("01_24_1", "LTP_10_2024.arb"),
+            ("01_24_3", None),
+            ("01_24_2", "LTP_10_2024.csv"),
+        ),
+        listing_entry("LTP_12_2020", "December 2020", ("12_20_2", "ltp_12_2020.csv")),
+        listing_entry("LTP_01_2099", "LTPlus only", ("01_99_1", "ltplus_01_2099.csv")),
+    ]
+}
+
+
+def ltp_server(tmp_path, csv=b"A1\tBacillus subtilis\tBacteria;Bacillota\tx\t\n"):
+    """A local stand-in for LTP's API: the release listing, and a downloads directory
+    holding LTP_10_2024's csv under its file id."""
+    listing = tmp_path / "listing.json"
+    listing.write_text(json.dumps(LISTING))
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    (downloads / "01_24_2").write_bytes(csv)
+    return str(listing), str(downloads)
+
+
+def test_ltp_releases_api():
+    """LTP's site moved and now lists releases, and serves files by id, through one
+    API."""
+    assert LTP_RELEASES == "https://biocom.uib.es/opucheck-backend/api/releases"
+
+
+@pytest.mark.parametrize(
+    "release, file_id", [("LTP_10_2024", "01_24_2"), ("LTP_12_2020", "12_20_2")]
+)
+def test_ltp_release_url_finds_the_release_csv(con, tmp_path, release, file_id):
+    """File ids are opaque, so the download URL is looked up in the listing: the one
+    file named '<release>.csv', ignoring case."""
+    listing, downloads = ltp_server(tmp_path)
+    url = ltp_release_url(con, release, listing=listing, downloads=downloads)
+    assert url == f"{downloads}/{file_id}"
+
+
+def test_an_unknown_ltp_release_raises(con, tmp_path):
+    """A release missing from the listing fails, listing the known ones."""
+    listing, downloads = ltp_server(tmp_path)
+    with pytest.raises(ValueError, match=r"LTP_99_9999.*LTP_10_2024"):
+        ltp_release_url(con, "LTP_99_9999", listing=listing, downloads=downloads)
+
+
+def test_a_duplicated_ltp_release_raises(con, tmp_path):
+    """LTP's listing names two different releases LTP_02_2026; neither is guessed."""
+    listing, downloads = ltp_server(tmp_path)
+    with pytest.raises(ValueError, match="listed 2 times"):
+        ltp_release_url(con, "LTP_02_2026", listing=listing, downloads=downloads)
+
+
+def test_an_ltp_release_without_its_csv_raises(con, tmp_path):
+    """Releases from 2026 on ship an LTPlus csv under another name, in a format not yet
+    checked against pltax's reader. It fails, listing the release's files."""
+    listing, downloads = ltp_server(tmp_path)
+    with pytest.raises(ValueError, match="ltplus_01_2099.csv"):
+        ltp_release_url(con, "LTP_01_2099", listing=listing, downloads=downloads)
+
+
+def test_load_ltp_release_reads_like_load_ltp_and_caches(tmp_path):
+    """A release shortcut gives the same tables as the downloaded csv given as a path,
+    and caches the release in pltax's LTP parquet layout."""
+    listing, downloads = ltp_server(tmp_path)
+    cache = tmp_path / "cache"
+    with duckdb.connect() as a, duckdb.connect() as b:
+        load_ltp_release(
+            a, "LTP_10_2024", cache_dir=cache, listing=listing, downloads=downloads
+        )
+        load_ltp(b, f"{downloads}/01_24_2")
+        same_tables(a, b, "ltp_raw", "ltp_lineage")
+        cached = cache / "ltp" / "LTP_10_2024.parquet"
+        assert [d[0] for d in a.execute(f"SELECT * FROM '{cached}'").description] == [
+            "accession_ltp",
+            "lineage_ltp_species",
+            "lineage_ltp",
+            "_unused1",
+            "_unused2",
+        ]
+
+
+def test_an_ltp_release_outside_cp1252_raises_naming_the_release(tmp_path):
+    """A byte cp1252 leaves undefined fails while caching too, naming the release."""
+    listing, downloads = ltp_server(tmp_path, csv=b"A1\tFoo \x81bar\tBacteria\tx\t\n")
+    with duckdb.connect() as con, pytest.raises(ValueError, match="LTP_10_2024"):
+        load_ltp_release(
+            con,
+            "LTP_10_2024",
+            cache_dir=tmp_path / "cache",
+            listing=listing,
+            downloads=downloads,
+        )
+
+
+# --- the cache -------------------------------------------------------------------------
+
+
+def test_cache_table_writes_once_then_reuses(con, tmp_path):
+    """The first call reads the source and writes the cache. Later calls read only the
+    cache: here the source no longer exists and the call still succeeds."""
+    source = write_tsv(tmp_path / "m.tsv", ["accession"], [["a"]])
+    path = tmp_path / "cache" / "m.parquet"
+    reader = cache_table(con, read_table(con, str(source)), path)
+    assert path.is_file()
+    assert rows(con, reader) == [("a",)]
+    missing = f"SELECT * FROM read_csv('{tmp_path / 'gone.tsv'}')"
+    assert rows(con, cache_table(con, missing, path)) == [("a",)]
+
+
+def test_a_failed_cache_write_leaves_no_cache_file(con, tmp_path):
+    """A download that fails must not leave a file that a later run would trust."""
+    path = tmp_path / "cache" / "m.parquet"
+    missing = f"SELECT * FROM read_csv('{tmp_path / 'gone.tsv'}')"
+    with pytest.raises(duckdb.Error):
+        cache_table(con, missing, path)
+    assert not path.exists()
+
+
+def test_cache_root(tmp_path, monkeypatch):
+    """An explicit directory wins, then MIINTAX_CACHE_DIR, then the XDG cache
+    directory, then ~/.cache. Never the current directory, which is where pltax put
+    its cache."""
+    monkeypatch.delenv("MIINTAX_CACHE_DIR", raising=False)
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    assert cache_root() == tmp_path / "home" / ".cache" / "miintax"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    assert cache_root() == tmp_path / "xdg" / "miintax"
+    monkeypatch.setenv("MIINTAX_CACHE_DIR", str(tmp_path / "env"))
+    assert cache_root() == tmp_path / "env"
+    assert cache_root(tmp_path / "arg") == tmp_path / "arg"
+
+
+# --- review fixes ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("before", [True, False])
+def test_cache_table_leaves_force_download_as_it_was(con, tmp_path, before):
+    """Caching turns on whole-file downloads for its own read only; the caller's
+    setting is restored, whatever it was."""
+    con.execute(f"SET force_download = {str(before).lower()}")
+    source = write_tsv(tmp_path / "m.tsv", ["accession"], [["a"]])
+    cache_table(con, read_table(con, str(source)), tmp_path / "m.parquet")
+    setting = con.execute("SELECT current_setting('force_download')").fetchone()[0]
+    assert setting is before
+
+
+def test_a_failed_gtdb_release_names_the_release(con, tmp_path):
+    """A release whose files can't be read fails with a ValueError naming the release,
+    as the LTP shortcut does."""
+    base = tmp_path / "empty"
+    base.mkdir()
+    with pytest.raises(ValueError, match="GTDB release 232"):
+        load_gtdb_release(con, 232, cache_dir=tmp_path / "cache", base=str(base))
+
+
+def test_a_cache_written_from_another_gtdb_source_is_refused(tmp_path):
+    """The cache records where each file came from. A run asking for the same release
+    from another source (a mirror, a test directory) fails rather than silently reading
+    the other source's files."""
+    first = gtdb_server(tmp_path / "first")
+    second = gtdb_server(tmp_path / "second")
+    cache = tmp_path / "cache"
+    with duckdb.connect() as con:
+        load_gtdb_release(con, 232, cache_dir=cache, base=first)
+    with duckdb.connect() as con, pytest.raises(ValueError, match="written from"):
+        load_gtdb_release(con, 232, cache_dir=cache, base=second)
+
+
+def test_a_cache_written_from_another_ltp_listing_is_refused(tmp_path):
+    """The same holds for LTP: the cached release records the listing it came from."""
+    (tmp_path / "first").mkdir()
+    (tmp_path / "second").mkdir()
+    first = ltp_server(tmp_path / "first")
+    second = ltp_server(tmp_path / "second")
+    cache = tmp_path / "cache"
+    with duckdb.connect() as con:
+        load_ltp_release(
+            con, "LTP_10_2024", cache_dir=cache, listing=first[0], downloads=first[1]
+        )
+    with duckdb.connect() as con, pytest.raises(ValueError, match="written from"):
+        load_ltp_release(
+            con, "LTP_10_2024", cache_dir=cache, listing=second[0], downloads=second[1]
+        )

@@ -51,3 +51,45 @@ def test_an_unlisted_name_fails(tmp_path):
     reference = make_reference(tmp_path)
     with pytest.raises(pytest.fail.Exception, match="ref2.primary.tsv is not listed"):
         reference.path("ref2.primary.tsv")
+
+
+def make_reference_with_input(tmp_path, data=b"A1\tFoo bar\tBacteria\n"):
+    """A reference whose manifest lists an input outside the reference directory, by a
+    path relative to it, as miintax-parity lists '../local-cache/…'."""
+    root = tmp_path / "reference"
+    root.mkdir()
+    (tmp_path / "input.csv").write_bytes(data)
+    manifest = {
+        "outputs": {},
+        "components": {"files": {}},
+        "inputs": {
+            "ltp_csv": {
+                "path": "../input.csv",
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }
+        },
+    }
+    (root / "manifest.json").write_text(json.dumps(manifest))
+    return ParityReference(root)
+
+
+def test_inputs_resolve_relative_to_the_reference(tmp_path):
+    """Inputs are named by their manifest key and found relative to the reference
+    directory, so parity tests read exactly the files pltax read."""
+    reference = make_reference_with_input(tmp_path)
+    assert reference.input("ltp_csv").resolve() == (tmp_path / "input.csv").resolve()
+
+
+def test_a_changed_input_fails(tmp_path):
+    """An input that changed since pltax's run fails the test that uses it."""
+    reference = make_reference_with_input(tmp_path)
+    (tmp_path / "input.csv").write_bytes(b"A1\tFoo baz\tBacteria\n")
+    with pytest.raises(pytest.fail.Exception, match="input.csv does not match"):
+        reference.input("ltp_csv")
+
+
+def test_an_unlisted_input_fails(tmp_path):
+    """An input the manifest doesn't list fails with its name."""
+    reference = make_reference_with_input(tmp_path)
+    with pytest.raises(pytest.fail.Exception, match="ltp_parquet is not listed"):
+        reference.input("ltp_parquet")

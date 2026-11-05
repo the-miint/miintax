@@ -134,7 +134,7 @@ Appendix A gives the exact semantics.
 | D10 | The order of rows with equal lineages is arbitrary (unstable sort). | | M6. Sorting by lineage then id is a permitted deviation that changes no content. |
 | D11 | GTDB records with only a domain assigned reach the primary file. | rc2: 824 records, from `qc_failed` | M10 (Q12) |
 | D12 | Duplicate G-accessions are possible (RS_ and GB_ versions of one assembly, or a genome in both `qc_failed` and the metadata). None observed in rc2. | Unchecked | M8 |
-| D13 | Code with no effect on output: SILVA, the GenBank organism lookup, each LTP record's NCBI taxid, the SDSD01000000 correction, the placement parquet, GTDB 16S-from-tree. | Code reading; confirmed by the reference runs | Dropped in M3 |
+| D13 | Code with no effect on output: SILVA, the GenBank organism lookup, each LTP record's NCBI taxid, the SDSD01000000 correction, the placement parquet, GTDB 16S-from-tree, `niceify_gtdb` (rewrites `accession_gtdb`, which nothing reads), stripping `s__` from `qc_failed`'s `ncbi_species`, the taxid casts. | Code reading; confirmed by the reference runs | Dropped in M3 |
 | D14 | The synonym path uses the rank string literally. Dumps from before 2025 use `superkingdom`, so domain-level synonyms never match there. | Code reading | M13 |
 | D15 | The NCBI taxdump is loaded at import time from a cache relative to the current directory. | Created a stray `pltax/local-cache/` on 2026-11-04 | Removed by design (M1) |
 
@@ -178,10 +178,11 @@ Appendix A gives the exact semantics.
 miintax/
   __init__.py     public API: connect, build
   constants.py    RANKS, GENUS, SPECIES, TAGS, label regexes; defined in one place only
+  sql.py          helpers for generating SQL: literals, identifiers, error samples
   db.py           connect() and the extension version check
   lineage.py      SQL generators: parse lineages into structs, format structs into GG2 strings
                   and miint columns, taxon values, cutting a lineage below a rank, polyphyly
-  sources.py      read and normalize GTDB, LTP, NCBI names and the tree
+  sources.py      read and normalize GTDB, LTP and NCBI names; release shortcuts and cache
   exact.py        exact pass and NCBI-synonym pass
   tree.py         loading the tree table and the nearest-target search
   phylo.py        polyphyletic pass
@@ -218,9 +219,9 @@ STRUCT(domain, phylum, class, "order", family, genus, species,
 | `gtdb_raw` | accession, gtdb_taxonomy, subset (`bacteria`/`archaea`/`failed`) | M3 |
 | `ltp_raw` | accession, species, lineage | M3 |
 | `ncbi_names` | taxid, name, name_class, rank | M3 |
-| `tree` | node_index, parent_index, name, branch_length, is_tip (the `read_newick` schema) | M3 |
-| `gtdb_lineage` | id (`G#########`), accession, subset, lin | M3 |
-| `ltp_lineage` | id, lin | M3 |
+| `tree` | node_index, parent_index, name, branch_length, edge_id, is_tip (the `read_newick` schema) | M3 |
+| `gtdb_lineage` | id (`G#########`), accession, subset, lineage, lin | M3 |
+| `ltp_lineage` | id, lineage, lin | M3 |
 | `polyphyly` | rank, taxon, is_poly | M4 |
 | `exact_candidates` | id, rank, method (`exact`/`ncbi_synonym`), lin, n_alternatives | M4 |
 | `exact_assignment` | id, rank, method, lin, n_alternatives | M4 |
@@ -260,32 +261,43 @@ STRUCT(domain, phylum, class, "order", family, genus, species,
 
 ### 4.7 Inputs and configuration
 
-- **`miintax build` takes explicit inputs**, as paths or URLs; URLs go through httpfs.
+- **`miintax build` takes explicit inputs**, as paths, or release shortcuts (Q5).
 
   | Option | Notes |
   |--------|-------|
   | `--gtdb-metadata` | repeatable |
   | `--gtdb-qc-failed` | optional |
+  | `--gtdb-release R` | instead of the two above: GTDB's release-R files, downloaded once |
   | `--ltp` | |
-  | `--taxdump` | a `.tar.gz` or an extracted directory |
-  | `--tree` | |
+  | `--ltp-release LTP_MM_YYYY` | instead of `--ltp`: that LTP release's csv, downloaded once |
+  | `--taxdump` | a `.tar.gz` or an extracted directory; omitted, miint's current dump |
+  | `--tree` | Newick only (Q6) |
   | `--output PREFIX` | |
   | `--database PATH` | default `PREFIX.duckdb` |
   | `--miint-extension PATH` | |
 
-  Whether to add release shortcuts is Q5.
+  A release shortcut (`--gtdb-release R`, `--ltp-release LTP_MM_YYYY`) reads its files
+  through httpfs once, and caches them as parquet in the miintax cache
+  (`$MIINTAX_CACHE_DIR`, else `${XDG_CACHE_HOME:-~/.cache}/miintax/`). Later runs read
+  from there. LTP's download URL is looked up in its release API (M3 plan).
 - **File type comes from the suffix.** `.parquet` is read with `read_parquet`. Anything
-  else is read as tab-separated text with an explicit dialect: header, `"` quoting, all
-  columns as VARCHAR. The dialect is never guessed.
+  else is read as tab-separated text with an explicit dialect: header, `"` as quote and
+  escape, all columns as VARCHAR. The dialect is never guessed. LTP's csv has no header.
 - **No state relative to the current directory and no side effects at import.** NCBI data
   is read through miint, which keeps its own cache.
-- **LTP encoding.** LTP is read as latin-1, which is identical to cp1252 except for code
-  points U+0080–U+009F. Reading fails if any of those appear.
+- **LTP encoding.** LTP is read as cp1252 (`encoding = 'windows-1252'`, through DuckDB's
+  `encodings` extension), exactly as pltax decoded it.
+  - A byte cp1252 leaves undefined fails, as it did in pltax.
+  - A parquet input holding U+0080–U+009F, which cp1252 never decodes to, fails as
+    well.
+  - Decided in M3's review; the original design read latin-1 and failed on any byte
+    from 0x80 to 0x9F.
 
 ### 4.8 Python and SQL
 
-- **SQL does all set operations.** Python generates SQL that repeats per rank, and runs
-  the stages in order.
+- **Prefer DuckDB.** Anything DuckDB does cleanly and easily is done there: I/O
+  (network included), parsing, set operations and checks. Python generates SQL that
+  repeats per rank, and runs the stages in order.
 - **One exception:** the nearest-target search in the polyphyletic pass is a bottom-up pass
   over the tree. It runs in Python over the `tree` table in linear time, about 40 lines.
   It relies on `read_newick` numbering nodes in postorder with siblings in Newick order;
@@ -509,7 +521,7 @@ A.1–A.2 is the specification.*
 
 ### M3: Sources
 
-*Plan: required (the input interface).*
+*Status: done (2026-11-05); reviewed and approved. Plan: required (the input interface).*
 
 - **Goal:** read and normalize every input exactly as pltax does.
 - **Scope:**
@@ -535,7 +547,388 @@ A.1–A.2 is the specification.*
 - **Exit:**
   - The unit and miint tiers are green.
   - Component parity: `gtdb_lineage` and `ltp_lineage` equal pltax's on real inputs.
-- **Questions:** Q5 (input interface), Q6 (jplace), Q17 (raw GTDB TSVs).
+- **Questions:** Q5, Q6 and Q17, decided 2026-11-05 (see §9). GTDB's `subset` is derived:
+  `failed` for rows from the qc_failed input, otherwise `archaea` or `bacteria` from the
+  lineage's domain. LTP's current download location was found through its release API
+  (below).
+
+#### M3 plan
+
+Approved 2026-11-05. Network I/O stays in DuckDB (httpfs and json), with no urllib.
+
+**Spot checks** (2026-11-05):
+- GTDB: `https://data.gtdb.ecogenomic.org/releases/release{R}/{R}.0/` holds
+  `bac120_metadata_r{R}.tsv.gz`, `ar53_metadata_r{R}.tsv.gz` and
+  `auxillary_files/qc_failed_r{R}.tsv` for r220, r226 and r232.
+- LTP:
+  - The site moved to `https://bioinfo.uib.es/ltp/`. pltax's URL
+    (`…/mmg/ltp/wp-content/uploads/ltp/LTP_{V}.csv`) now returns HTML with status 200.
+  - The public API `https://biocom.uib.es/opucheck-backend/api/releases` lists releases
+    and their files; `read_json` reads it in about 1 s.
+  - `…/api/releases/01_24_2` serves `LTP_10_2024.csv`, byte-identical to the manifest's
+    `ltp_csv` (sha256 `dd065dff…`).
+  - File ids are opaque.
+  - `LTP_02_2026` appears twice in the listing.
+  - Releases from 2026 on ship a differently named "LTPlus" csv.
+  - `LTP_12_2020`'s file is the lowercase `ltp_12_2020.csv`.
+- NCBI: `pub/taxonomy/taxdump.tar.gz` is the current dump. The dated monthly archives
+  (`taxdump_archive/taxdmp_YYYY-MM-01.zip`) are zip files, which miint doesn't read.
+- DuckDB:
+  - httpfs installs for duckdb 2.0.0.
+  - Reading r232's ar53 file by URL takes 18.9 s by default and 4.0 s with
+    `SET force_download = true`.
+  - The dead LTP URL read with the LTP dialect raises `File is not latin-1 encoded`.
+- Tree: `read_newick`'s 331,270 tip names equal those pltax gets from `bp`. miint's docs
+  don't promise postorder numbering.
+- LTP csv: tab, no header, `"` as quote and escape, latin-1, all VARCHAR reproduces
+  pltax's parquet cache row for row. Without quoting, 651 rows differ.
+- r232: all 1,052,365 GTDB rows have a G-id, all distinct. No `qc_failed` lineage
+  contains `Actinomycetia`, so that correction is kept but changes nothing in r232.
+
+##### API and behavior
+
+###### `miintax/lineage.py`
+- `parse_lineages(con, source, id_col, lineage_col, target, keep=())`:
+  - Each column in `keep` is carried through every CTE unchanged. The output is
+    `(id, *keep, lin)`.
+  - `source` may be a table name or a parenthesized query; it is inserted as given.
+  - The existing M2 behavior and tests are unchanged.
+
+###### `miintax/sources.py`: inputs
+
+Every reader takes a path or a URL. DuckDB reads either, and httpfs autoloads for
+`http(s)://`.
+
+**`g_accession(x)`:**
+- The SQL is `nullif('G' || regexp_extract(x, '_([0-9]{9})\.', 1), 'G')`.
+- This is pltax's `extract(...).pad_start(10, 'G')`: no match gives NULL.
+
+**`read_table(con, source)`** returns SQL for one input:
+- `.parquet` is read with `read_parquet(source)`.
+- Anything else is read with
+  `read_csv(source, delim='\t', header=true, quote='"', escape='"', all_varchar=true)`.
+  DuckDB decompresses `.gz` itself.
+- It runs DESCRIBE, then builds `SELECT "Orig Name" AS orig_name, …`: names are
+  lowercased and spaces become `_`.
+
+**`load_gtdb(con, metadata, qc_failed=None)`:**
+1. Creates `gtdb_raw(accession, gtdb_taxonomy, subset)` as a UNION ALL, in pltax's order:
+   - the qc_failed rows first, with `subset = 'failed'`;
+   - then each metadata input, in the order given.
+   - For metadata rows, `subset` comes from `split_part(gtdb_taxonomy, ';', 1)`:
+     `d__Archaea` gives `archaea` and `d__Bacteria` gives `bacteria`.
+   - Any other domain raises, naming up to 5 accessions.
+   - A missing `accession` or `gtdb_taxonomy` column raises, naming the source and the
+     columns found. An HTML page read as GTDB fails here.
+2. Creates `gtdb_lineage(id, accession, subset, lineage, lin)` by calling
+   `parse_lineages` over this query:
+   ```sql
+   (SELECT g_accession(accession) AS id, accession, subset,
+           CASE WHEN subset = 'failed'
+                THEN regexp_replace(gtdb_taxonomy, 'Actinomycetia', 'Actinomycetes')  -- first only
+                ELSE gtdb_taxonomy END AS lineage
+    FROM gtdb_raw)
+   ```
+   with `keep=("accession", "subset", "lineage")`.
+3. Logs the row count for each subset. Logs a warning with counts for NULL ids and for
+   duplicate ids, and keeps those rows (pltax does the same; M8 turns this into an
+   invariant).
+
+**`load_ltp(con, source)`:**
+1. Creates `ltp_raw(accession, species, lineage)`:
+   - a `.parquet` source has pltax's cache layout: `accession_ltp`,
+     `lineage_ltp_species`, `lineage_ltp`. miintax's own LTP cache uses the same layout;
+   - anything else is LTP's csv, read with
+     `read_csv(source, delim='\t', header=false, quote='"', escape='"', encoding='windows-1252', auto_detect=false, columns={5 named VARCHAR columns})`.
+     A different column count, such as an HTML page has, fails in DuckDB.
+2. **Encoding guard.** Characters U+0080–U+009F mean the file wasn't decoded as cp1252.
+   - For a csv, DuckDB's cp1252 decoder refuses cp1252's undefined bytes itself.
+     `load_ltp` re-raises its error as a `ValueError` naming the file. (The plan read
+     latin-1; M3's review switched to cp1252.)
+   - For a parquet input, which is already decoded, a SQL check raises a `ValueError`
+     naming up to 5 accessions.
+3. Creates `ltp_lineage(id, lineage, lin)` by calling `parse_lineages` with
+   `keep=("lineage",)` over this query:
+   ```sql
+   (SELECT accession AS id,
+           CASE WHEN accession = 'KF303137' THEN '<KF303137 lineage>'                 -- D6: drops species
+                ELSE regexp_replace(regexp_replace(
+                       regexp_replace(lineage, ' Bacteria', 'Bacteria') || ';' || species,
+                       'Bdellovibrionota;Bdellovibrionota', 'Bdellovibrionota'),     -- AJ288899
+                       'Actinomycetota;;Thermoleophilia', 'Actinomycetota;Thermoleophilia')  -- HQ223108
+           END AS lineage
+    FROM ltp_raw)
+   ```
+   - Each `regexp_replace` without `'g'` replaces only the first match, like polars'
+     `str.replace`.
+   - `||` gives NULL if either part is NULL, like `concat_str`.
+   - The corrections are kept as a data tuple in the module, one entry per accession
+     with a comment.
+
+**`load_ncbi(con, taxdump=None)`** creates `ncbi_names(taxid, name, name_class, rank)`
+from `ncbi_names_query(taxdump)`:
+```sql
+SELECT n.taxid, n.name, n.name_class, t.rank
+FROM read_ncbi_taxdump_names(src) n JOIN read_ncbi_taxdump(src) t ON t.node_index = n.taxid
+```
+- `taxdump=None` calls both readers with no argument: miint's current dump, cached by
+  miint.
+- This needs miint.
+
+###### `miintax/sources.py`: release shortcuts
+
+The base URLs are module constants and also keyword parameters. Tests point them at local
+directories laid out like the servers, so the same SQL runs with no network and no
+monkeypatching.
+
+**`gtdb_release_urls(release, base=GTDB_BASE)`** returns
+`{"metadata": [bac120, ar53], "qc_failed": …}`, following the GTDB pattern above.
+
+**`ltp_release_url(con, release, listing=LTP_RELEASES, downloads=LTP_RELEASES)`:**
+- `LTP_RELEASES` is `https://biocom.uib.es/opucheck-backend/api/releases`. It is both
+  the listing and the prefix of every file URL.
+- The two parameters are separate because a local stand-in can't have one path be both
+  a file and a directory.
+- Reads the listing with `read_json(listing)`, and each release's file ids and names
+  with `[f.id FOR f IN r.files]`. DuckDB 2.0 rejects the old `x -> …` lambda syntax.
+- Requires exactly one release with that id. The release must contain exactly one file
+  whose name, ignoring case, is `{release}.csv`.
+- Returns `{downloads}/{file id}`.
+- A missing or duplicated release raises, listing the candidates; `LTP_02_2026` is one.
+- A release without that csv raises and lists its files, so an LTPlus csv isn't accepted
+  silently. Supporting LTPlus is a later decision.
+
+**`cache_table(con, query, path)`** returns SQL reading `path`:
+- If `path` exists, it returns `read_parquet(path)` and touches nothing else.
+- Otherwise it runs `SET force_download = true`, then
+  `COPY (query) TO '<path>.part' (FORMAT parquet)`, then `Path.replace` renames the file
+  to `path`. The final name never holds a partial file. A leftover `.part` is
+  overwritten by the next attempt, so the code deletes nothing.
+- **What is cached** is the table as read with miintax's dialect, not the original
+  bytes: the same idea as pltax's parquet caches.
+
+**Cache layout:** under `cache_dir`, else `$MIINTAX_CACHE_DIR`, else
+`${XDG_CACHE_HOME:-~/.cache}/miintax`:
+- `gtdb/r{R}/{bac120_metadata,ar53_metadata,qc_failed}_r{R}.parquet`, each holding
+  `read_table`'s output;
+- `ltp/{release}.parquet`, in pltax's LTP cache layout (`accession_ltp`,
+  `lineage_ltp_species`, `lineage_ltp`, `_unused1`, `_unused2`).
+
+**`load_gtdb_release(con, release, cache_dir=None, base=GTDB_BASE)`** caches the three
+GTDB files, then
+calls `load_gtdb` on the cached parquet files.
+
+**`load_ltp_release(con, release, cache_dir=None, listing=…, downloads=…)`** resolves
+`ltp_release_url`, caches
+the csv read (cp1252, with the encoding guard applied while caching), then calls
+`load_ltp` on the cached parquet file.
+
+###### `miintax/tree.py`
+- `load_tree(con, path)`:
+  - Creates `tree` from `read_newick(path)`, with columns `node_index, parent_index,
+    name, branch_length, edge_id, is_tip`. `.gz` is allowed.
+  - Then calls `check_tree(con, "tree")` and logs the node and tip counts.
+- `check_tree(con, table)` raises `ValueError`, naming up to 5 offending nodes, unless:
+  - `node_index` is exactly 0…n−1 (the count, min and max agree, and there are no
+    duplicates);
+  - exactly one root (`parent_index IS NULL`) exists, and it is n−1;
+  - every non-root node has `parent_index > node_index`, so children come before parents
+    (the bottom-up pass in M5 relies on this);
+  - tip names are non-NULL and unique. This is a planned deviation: pltax's `find`
+    silently took the first match.
+
+##### Tests (red phase)
+
+Fixture files are written to `tmp_path`; no data files are committed. Each test's
+docstring states what behavior it pins and why.
+
+**`tests/test_sources.py`** (unit):
+- **`g_accession`:**
+  - `RS_GCF_001405615.1` gives `G001405615`;
+  - `GB_GCA_020721425.1` and a qc_failed-style `GCA_…` are handled the same way;
+  - `foo` gives NULL.
+- **`read_table`:**
+  - headers `Accession` and `GTDB taxonomy` become `accession` and `gtdb_taxonomy`;
+  - a `"`-quoted field containing a tab;
+  - a `.tsv.gz` file;
+  - a `.parquet` file;
+  - numbers stay VARCHAR.
+- **`load_gtdb`:**
+  - the union of qc_failed and two metadata files, with qc_failed rows first;
+  - the subsets `failed`, `archaea` and `bacteria`;
+  - an unexpected domain raises and names the accession;
+  - a missing column raises and names the source;
+  - an HTML file given as metadata raises;
+  - `Actinomycetia` is replaced only at its first occurrence and only in qc_failed;
+  - `gtdb_raw` keeps the uncorrected string;
+  - duplicate ids are kept and logged (checked with `caplog`). This is D12, pinned for
+    the faithful port.
+- **`load_ltp`**, one test per step:
+  - only the first ` Bacteria` is fixed;
+  - the species is appended, and the lineage is NULL if the species or the lineage is
+    NULL;
+  - AJ288899;
+  - HQ223108;
+  - KF303137 loses its species (`# pltax defect D6: changes in M13`);
+  - the encoding guard raises on a 0x93 byte and names the accession;
+  - an NBSP (0xA0) is read as U+00A0;
+  - an HTML file given as LTP raises;
+  - the parquet input gives the same `ltp_raw` and `ltp_lineage` as the csv;
+  - `ltp_lineage` has the columns `(id, lineage, lin)`.
+- **`load_ncbi`:** with no taxdump, the generated SQL calls the readers with no arguments.
+  This is a string-level test of the SQL builder, so it runs no network code.
+
+**`tests/test_releases.py`** (unit; "remote" means a local directory or file standing in
+for a base URL):
+- `gtdb_release_urls(232)` gives exactly the three real URLs. `base=` changes only the
+  base.
+- **`ltp_release_url` against a local `releases` JSON** shaped like the real listing,
+  including the duplicate `LTP_02_2026`, an LTPlus-only release and the lowercase
+  `ltp_12_2020.csv`:
+  - `LTP_10_2024` gives `<api>/releases/01_24_2`;
+  - `LTP_12_2020` matches despite the case;
+  - an unknown release raises and lists the known ids;
+  - a duplicated id raises;
+  - a release without `{release}.csv` raises and lists its files.
+- **`cache_table`:**
+  - The first call writes `path` and returns a reader of it.
+  - A second call with a query that would fail (pointing at a missing file) still
+    succeeds, which shows that the cache is reused.
+  - A failing query leaves no file at `path`.
+- **Cache root:** `cache_dir`, then `MIINTAX_CACHE_DIR`, then `XDG_CACHE_HOME`, in that
+  order (env set with `monkeypatch`).
+- **`load_gtdb_release` and `load_ltp_release` end to end** against a local server
+  layout:
+  - each gives the same tables as `load_gtdb` or `load_ltp` on the same files directly;
+  - each writes the documented cache paths.
+
+**`tests/test_tree.py`:**
+- **Unit, `check_tree` on hand-built tables:**
+  - a valid 7-node tree passes;
+  - a gap in the indexes, a child numbered after its parent, two roots, a root that isn't
+    n−1, a NULL tip name and duplicate tip names each raise, naming the nodes.
+- **miint tier:**
+  - `read_newick` on `((a:1,b:2)x:1,(c:1,d:1)y:2)r;` gives the indexes
+    a0 b1 x2 c3 d4 y5 r6. That is postorder with siblings in Newick order. It is a
+    characterization test: it should pass on arrival, and it pins the order M5 relies
+    on.
+  - `load_tree` on that file creates `tree` with the read_newick columns.
+  - `load_ncbi` on a tiny taxdump directory gives exactly the expected rows. The
+    directory holds `nodes.dmp` and `names.dmp` in NCBI's `\t|\t` format, with taxid 1
+    (root), 2 (Bacteria, superkingdom) and 1224 (Pseudomonadota, phylum, plus the
+    synonym Proteobacteria).
+
+**`tests/test_reference.py`:** `ParityReference.input(name)` resolves the manifest's
+`inputs[name].path` against the reference root and checks its sha256. A changed file and
+an unlisted name each fail.
+
+**`tests/test_lineage.py`:** `parse_lineages(..., keep=("lineage",))` gives
+`(id, lineage, lin)`, and the kept values are unchanged.
+
+**`tests/test_parity_sources.py`** (parity tier):
+- `gtdb_lineage` built from inputs `gtdb_qc_failed`, `gtdb_ar53_metadata` and
+  `gtdb_bac120_metadata` equals pltax's `components/gtdb_lineage.parquet` on
+  `(id, lineage, lin)`, with 1,052,365 rows.
+- `ltp_lineage` built from `ltp_csv`, and again from `ltp_parquet`, equals
+  `components/ltp_lineage.parquet` on `(id, lineage, lin)`, with 20,286 rows.
+- With the miint tier as well:
+  - `load_tree` on input `tree` gives 662,539 nodes and 331,270 tips and passes the
+    checks;
+  - `load_ncbi` on input `ncbi_taxdump` gives 4,121,680 rows.
+
+##### Planned deviations from pltax
+
+- Duplicate tip names are rejected.
+- Downloads are cached as parquet in the user's cache directory, not `./local-cache`
+  (D15).
+- No dated taxdump shortcut, because NCBI's archives are zip files and miint can't read
+  them.
+- These no-effect steps are not ported (added to D13):
+  - `niceify_gtdb`;
+  - stripping `s__` from qc_failed's `ncbi_species`;
+  - the taxid casts;
+  - the column constraint.
+
+**One-off check** (Q17), recorded here rather than tested. Done 2026-11-05, before green,
+with the planned dialect written out as `read_csv` options:
+- The raw r232 files are in `../gtdb-r232/`, with their sha256 sums in `SHA256SUMS`.
+  GTDB publishes no `MD5SUM` there; the file sizes equal the servers' content-lengths.
+- Each file equals pltax's parquet cache on (accession, gtdb_taxonomy), row for row, with
+  the same column count:
+  - qc_failed: 151,024 rows, 26 columns;
+  - ar53: 22,343 rows, 113 columns;
+  - bac120: 878,998 rows, 113 columns.
+- Green repeated the check through `read_table`, with the same result.
+
+#### M3 result
+
+- **Green (2026-11-05):**
+  - **Tests:** the unit tier has 115 passed and 14 skipped with their reasons. With both
+    variables set, 129 pass in 10 s.
+  - **Component parity holds:**
+    - `gtdb_lineage` built from the three r232 parquet inputs equals pltax's on
+      (id, lineage, lin), all 1,052,365 rows;
+    - `ltp_lineage` built from the csv, and from pltax's parquet cache, equals pltax's,
+      all 20,286 rows;
+    - the reference tree loads and passes `check_tree` (662,539 nodes, 331,270 tips);
+    - `ncbi_names` on the reference taxdump has 4,121,680 rows.
+  - **Mutation check:** without `"` quoting in the LTP reader, LTP parity fails on 651
+    rows. For example, AB107768's lineage keeps its quotes, and its domain becomes NULL.
+  - **Live shortcut checks**, run against the real servers with a scratch cache:
+    - `load_ltp_release(con, "LTP_10_2024")` takes 2.6 s. Its `ltp_raw` and
+      `ltp_lineage` equal those built from the manifest's `ltp_csv`.
+    - `load_gtdb_release(con, 232)` takes 146 s the first time, mostly downloading and
+      converting 289 MB. Its `gtdb_raw` equals the one built from `../gtdb-r232/`.
+    - A second run of both, from the cache, takes 0.5 s.
+    - The cache holds every column, as pltax's did; r232's bac120 file is 306 MB.
+- **Refactor:**
+  - SQL helpers that `lineage.py`, `sources.py` and `tree.py` all used moved to
+    `miintax/sql.py`: `literal`, `identifier`, and `sample`, which names the rows at
+    fault in an error.
+  - CLAUDE.md gains the data locations, the release cache, and the DuckDB 2.0 notes found
+    in M3.
+- **Deviations from the plan:**
+  - **LTP lookup parameters:** `ltp_release_url` and `load_ltp_release` take
+    `listing=` and `downloads=` rather than one `api=`. The reason is above.
+  - **csv encoding guard:** DuckDB's own; it can name the file but not the accessions.
+  - **`ncbi_names_query`:** added so the default-download path is testable without the
+    network.
+  - **LTP reader sniffing:** `auto_detect = false`, so the dialect is fully explicit.
+    With sniffing on, an HTML page failed with a confusing "Error when sniffing file".
+    Parity confirms the rows are unchanged.
+  - **Row order:** the test checks which rows `gtdb_raw` holds, not their order, because
+    DuckDB doesn't promise table order. The union still lists the inputs in pltax's
+    order.
+  - **Files:** `load_tree` lives in `tree.py`, which §4.3 also gives the search.
+- **`/code-review` (medium):** 10 findings, each verified.
+  - **Fixed, with tests:**
+    - `read_newick` names an unlabeled tip `''`, never NULL, so the unnamed-tip check
+      could not fire. `check_tree` now rejects `''` too.
+    - Caching reset `force_download` to its default. It now restores the caller's value.
+    - A GTDB release that failed to read raised errors that didn't name the release, of
+      a different type than the LTP shortcut's. Both now raise `ValueError` naming the
+      release.
+    - The cache didn't record where a file came from, so a run against a mirror or a
+      test directory could reuse another source's files. The source URL (or LTP
+      listing) is now stored in the parquet's key-value metadata, and a mismatch is
+      refused.
+    - `ltp_release_url` matched releases and files in Python and crashed on a file
+      without a name. The lookup is now one SQL query over `read_json`, which also
+      handles NULL names and compares ids as text.
+  - **Fixed without tests,** no behavior change:
+    - The domain tag in `load_gtdb`'s subset now comes from `TAGS`.
+    - The tests use `miintax.sql.literal` instead of a copy.
+  - **Known limitation, not fixed:** a GTDB file given directly as a URL is read twice
+    (DESCRIBE, then the load), without `force_download`. The release shortcuts are the
+    fast path: one read into the cache.
+  - **Decided by the user, fixed with tests:** LTP was read as latin-1, so a release
+    with a cp1252-only character (bytes 0x80–0x9F) would fail where pltax read it.
+    - It is now read as `windows-1252` through DuckDB's `encodings` extension, which
+      installs and loads automatically on 2.0.0.
+    - The decoding is exactly pltax's: 0x93 reads as `“`, and an undefined byte such as
+      0x81 raises.
+    - LTP 10_2024 has no bytes from 0x80 to 0x9F, so parity is unchanged.
+    - §4.7 is updated.
 
 ### M4: Exact pass (faithful)
 
@@ -689,8 +1082,8 @@ explained.*
 | Q2 | M0 | **Decided:** yes, dump pltax's intermediate tables (§6, M0). |
 | Q3 | M1 | **Decided:** `ruff format` and `ruff check`. |
 | Q4 | M1 | **Decided:** Python 3.12 or later. |
-| Q5 | M3 | Inputs as explicit paths and URLs only, or also release shortcuts such as `--gtdb-release 232`? |
-| Q6 | M3 | Tree input: Newick only, or jplace as well? |
+| Q5 | M3 | **Decided:** explicit paths, plus release shortcuts that download once into a cache. Tests mock the network (M3 plan). |
+| Q6 | M3 | **Decided:** Newick only. |
 | Q7 | M6 | Format of the `lineage` column: miint's `d__X;p__Y` or GG2's `d__X; p__Y`? |
 | Q8 | M6 | Write parquet of the taxonomy and provenance tables as well as the TSVs? Keep the database file by default? |
 | Q9 | M6/M7 | Keep the internal base-plus-suffix struct, or store full labels internally after the port? |
@@ -701,7 +1094,7 @@ explained.*
 | Q14 | M14 | Pin a miint version (community release or local build)? |
 | Q15 | process | **Decided:** merge after M7, then after each reviewed milestone. |
 | Q16 | process | **Decided:** commit each phase, then squash into one milestone commit after review. |
-| Q17 | M3 | Download GTDB's raw r232 TSVs so reading them is checked against the parquet caches pltax made from them? |
+| Q17 | M3 | **Decided:** a one-off check. The raw r232 TSVs go in `../gtdb-r232/` and are compared with the caches once; the result is recorded in M3. |
 
 ## Appendix A: pltax semantics (the specification for M2–M6)
 

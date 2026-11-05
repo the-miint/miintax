@@ -405,3 +405,30 @@ def test_polyphyly_at_species_uses_the_full_epithet(con):
         "SELECT taxon, is_poly FROM polyphyly WHERE rank = 'species' ORDER BY taxon"
     ).fetchall()
     assert rows == [("Foo bar", False), ("Foo bar subsp. baz", True)]
+
+
+# --- carrying columns through --------------------------------------------------------
+
+
+def test_parse_lineages_keeps_columns(con):
+    """Sources keep the accession, subset and lineage string next to the struct, for
+    provenance and for parity with pltax's tables. keep= carries them through
+    unchanged, in order, before lin."""
+    con.execute(
+        """CREATE TABLE src AS SELECT * FROM (VALUES (1, 'x1', 'd__A;p__B_C'))
+           t(id, extra, lineage)"""
+    )
+    parse_lineages(con, "src", "id", "lineage", "parsed", keep=("extra", "lineage"))
+    cursor = con.execute("SELECT * FROM parsed")
+    assert [d[0] for d in cursor.description] == ["id", "extra", "lineage", "lin"]
+    [(id_, extra, lineage, struct)] = cursor.fetchall()
+    assert (id_, extra, lineage) == (1, "x1", "d__A;p__B_C")
+    assert (struct["phylum"], struct["phylum_poly"]) == ("B", "C")
+
+
+def test_parse_lineages_accepts_a_query_as_its_source(con):
+    """Sources parse a corrected lineage computed in a query, without a staging table."""
+    parse_lineages(
+        con, "(SELECT 1 AS id, 'd__A' AS lineage)", "id", "lineage", "parsed"
+    )
+    assert column(con, "lin['domain']") == ["A"]

@@ -61,12 +61,23 @@ MIINT_EXTENSION=~/ResearchWork/software/duckdb-miint/build/release/extension/mii
   tables) and `manifest.json` (sha256 sums of every input). **Never modify it.** A new
   reference goes in a new directory.
 - **Inputs** (GTDB caches, LTP, taxdump, tree) live in the parent directory; the manifest
-  gives their exact paths. Don't add data files to this repository.
+  gives their exact paths. Don't add data files to this repository. Tests write their
+  own small fixture files in `tmp_path`.
+  - Parity tests get an input with the `parity_input` fixture, which takes the
+    manifest's input name (for example `ltp_csv`).
+  - The untracked `LTP_10_2024.csv` in this directory is one of these inputs. Keep it.
+- **Raw GTDB r232 TSVs**, kept for the one-off check that miintax reads them as pltax's
+  caches: `../gtdb-r232/`, with their sums in `SHA256SUMS`.
+- **Release cache:** the release shortcuts cache downloads as parquet in
+  `$MIINTAX_CACHE_DIR`, else `${XDG_CACHE_HOME:-~/.cache}/miintax`. Tests never touch
+  the network: they point the shortcuts' base URLs at local directories.
 
 ## Code conventions
 
-- SQL does all set operations. Python generates SQL that repeats per rank and runs the
-  stages in order (DESIGN.md §4.8).
+- **Prefer DuckDB.** If something can be done cleanly and easily in DuckDB, do it there,
+  not in Python. This covers I/O, including the network (httpfs, `read_json`; no
+  urllib or requests), parsing, set operations and checks. Python generates the SQL
+  that repeats per rank and runs the stages in order (DESIGN.md §4.8).
 - Ranks and tags come only from `miintax.constants`.
 - Every test's docstring says what behavior it pins and why it matters.
 - Code, comments and docstrings never cite DESIGN.md's section or risk markers
@@ -82,3 +93,11 @@ MIINT_EXTENSION=~/ResearchWork/software/duckdb-miint/build/release/extension/mii
   `con.execute(...).fetchone()` or `.fetchall()`.
 - `regexp_extract` returns `''`, not NULL, when there is no match or a group doesn't
   take part in the match. pltax (polars) returns NULL in both cases.
+- DuckDB 2.0 rejects the arrow lambda (`x -> …`). Use `lambda x: …` or a list
+  comprehension, `[f.id FOR f IN files]`.
+- LTP is cp1252. `read_csv(..., encoding = 'windows-1252')` decodes it exactly as
+  pltax did. It needs DuckDB's `encodings` extension, which installs and loads
+  automatically. Undefined bytes (0x81, 0x8D, 0x8F, 0x90, 0x9D) raise. With
+  `encoding = 'latin-1'`, DuckDB refuses every byte from 0x80 to 0x9F.
+- Remote reads are much faster with `SET force_download = true`, which downloads whole
+  files instead of making range requests.
