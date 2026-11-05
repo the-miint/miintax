@@ -7,14 +7,14 @@ name = "miintax"
 version = "0.1.0.dev0"
 description = "Build the Greengenes2 backbone taxonomy with DuckDB and duckdb-miint"
 requires-python = ">=3.12"
-# duckdb is pinned to the DuckDB version miint is built against (DESIGN.md §4.2).
+# duckdb is pinned to the DuckDB version miint is built against.
 dependencies = ["duckdb==2.0.0"]
 
 [project.optional-dependencies]
 dev = ["pytest", "ruff"]
 
 [tool.setuptools]
-# pltax/ stays in the tree as the port's reference until M7; it is not packaged.
+# pltax/ stays in the tree as the port's reference; it is not packaged.
 packages = ["miintax"]
 
 [tool.pytest.ini_options]
@@ -23,6 +23,7 @@ testpaths = ["tests"]
 addopts = "-ra --strict-markers"
 markers = [
   "miint: needs a miint extension; set MIINT_EXTENSION",
+  "parity: needs the pltax parity reference; set MIINTAX_PARITY_DIR",
 ]
 
 [tool.ruff]

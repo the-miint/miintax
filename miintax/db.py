@@ -1,4 +1,4 @@
-"""Connect to DuckDB with duckdb-miint loaded (DESIGN.md §4.2)."""
+"""Connect to DuckDB with duckdb-miint loaded."""
 
 import os
 import re

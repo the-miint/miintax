@@ -69,6 +69,9 @@ MIINT_EXTENSION=~/ResearchWork/software/duckdb-miint/build/release/extension/mii
   stages in order (DESIGN.md §4.8).
 - Ranks and tags come only from `miintax.constants`.
 - Every test's docstring says what behavior it pins and why it matters.
+- Code, comments and docstrings never cite DESIGN.md's section or risk markers
+  (`§4.2`, `A.1`, `R2`, …). Say the thing itself. The defect tags above are the one
+  exception; each is removed by the milestone that fixes its defect.
 - Formatting and linting: ruff, using the configuration in `pyproject.toml`.
 
 ## DuckDB notes

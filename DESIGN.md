@@ -177,7 +177,7 @@ Appendix A gives the exact semantics.
 ```
 miintax/
   __init__.py     public API: connect, build
-  constants.py    RANKS, TAGS, label regexes; defined in one place only
+  constants.py    RANKS, GENUS, SPECIES, TAGS, label regexes; defined in one place only
   db.py           connect() and the extension version check
   lineage.py      SQL generators: parse lineages into structs, format structs into GG2 strings
                   and miint columns, taxon values, cutting a lineage below a rank, polyphyly
@@ -189,6 +189,7 @@ miintax/
   cli.py          `miintax build` (later `check` and `diff`)
 tests/
   conftest.py     fixtures for each tier (§5.1)
+  reference.py    the parity reference, checked against manifest.json
   test_*.py
 DESIGN.md  CLAUDE.md  README.md  pyproject.toml
 ```
@@ -431,7 +432,8 @@ Approved and committed as `M0: design document`.
 
 ### M2: Lineage parsing and formatting (faithful)
 
-*Plan: not required; Appendix A.1–A.2 is the specification.*
+*Status: done (2026-11-05); reviewed and approved. Plan: not required; Appendix
+A.1–A.2 is the specification.*
 
 - **Goal:** SQL that reproduces pltax's `lineage_to_struct`, `struct_to_lineage` and
   `get_polyphyletic_labels`.
@@ -464,6 +466,46 @@ Approved and committed as `M0: design document`.
   - Component parity: structs for every GTDB r232 row and every LTP row equal pltax's.
 - **Risk:** pltax's regexes (Rust) and DuckDB's (RE2) behave differently somewhere,
   especially on Unicode. Component parity on the full data is the check.
+- **Result:**
+  - After the review fixes, the unit tier has 59 passed and 5 skipped with their
+    reasons. With both variables set, 64 pass in under 3 s.
+  - Component parity holds on the full data:
+    - all 1,052,365 GTDB r232 lineages and all 20,286 LTP lineages parse to pltax's
+      structs;
+    - the polyphyly table equals pltax's (242,175 rows);
+    - formatting pltax's final structs reproduces all 29,625 lines of its primary file.
+  - The parity tests can fail: with the trim limited to ASCII whitespace, LTP parity
+    fails on 58 rows.
+  - Checked before writing the SQL: DuckDB's `.` doesn't match a newline and `$`
+    anchors only at the end of the text, as in polars. `split_part`, `concat` and `||`
+    treat NULLs as polars' counterparts do.
+  - `ruff check` and `ruff format --check` are clean.
+- **`/code-review` (medium):** 9 findings, each verified.
+  - **Fixed, with tests:**
+    - The parity fixture raised a bare `KeyError` for a name the manifest doesn't
+      list. It now fails with the name.
+    - The fixture's checks moved to `tests/reference.py` (`ParityReference`), which has
+      unit tests that need no reference data. The fixture also read the manifest again
+      for every test, hashed whole files in memory, and cached verified files by name
+      only. Now there is one reference object per directory, and files are hashed as a
+      stream.
+    - `lineage.py` wrote `'genus'` and `'species'` as literals. `GENUS` and `SPECIES`
+      now come from `constants.py`, so a misspelt rank is an import error.
+    - The unit tier didn't show that species polyphyly keys on the whole epithet, unlike
+      `taxon_value`. A test now does, and `build_polyphyly` says why.
+    - Test inputs held invisible non-breaking, em and ideographic spaces. They are now
+      written as `\u` escapes; the strings are unchanged.
+  - **Refuted, measured:** two findings proposed fewer regex calls, by one
+    `regexp_extract` per rank for both groups and by `substr` in place of `remove_tag`'s
+    regex. `parse_lineages` takes 0.36 s on all 1,052,365 GTDB lineages; `substr` saves
+    0.1 s and gives the same structs. Neither is worth moving the code away from pltax's.
+- **Deviations:**
+  - The label regexes live in `constants.py`, as §4.3 says, and not in `lineage.py`.
+  - `remove_tag` tests `x <> tag` where pltax compares lengths. For a value that
+    starts with the tag, the two are equivalent.
+  - At the user's request, code, tests and `pyproject.toml` no longer cite this
+    document's section or risk markers; CLAUDE.md states the rule. Defect tags such as
+    `# pltax defect D8: changes in M13` stay until their fix milestone.
 
 ### M3: Sources
 

@@ -1,4 +1,4 @@
-"""Loading miint through miintax.db.connect (DESIGN.md §4.2)."""
+"""Loading miint through miintax.db.connect."""
 
 import re
 
