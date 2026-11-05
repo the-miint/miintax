@@ -1,0 +1,786 @@
+# miintax design
+
+Status: approved (2026-11-04). Work happens on branch `miintax`.
+
+## 1. Summary
+
+miintax builds the Greengenes2 (GG2) backbone taxonomy. It combines GTDB's genome taxonomy
+with LTP's type-strain 16S taxonomy into one taxonomy that uses GTDB names, covering the tips
+of the GG2 placement tree. Its output is the input to tax2tree decoration.
+
+miintax replaces pltax, which is written in polars. The replacement is built on DuckDB and
+duckdb-miint ("miint"). tax2tree itself is being implemented natively in miint as separate
+work.
+
+### Goals
+
+- **G1 Faithful port.** Reproduce pltax's behavior on DuckDB and miint, and prove it by
+  comparing outputs against pltax's (§5.3).
+- **G2 Correctness.** Fix the known defects (§3.3). Each fix is a separate change whose
+  effect on the output is explained.
+- **G3 Determinism and auditability.** Every choice is a deterministic function of the
+  inputs. Every record carries its provenance. Ambiguity is recorded, never resolved
+  silently.
+- **G4 Version independence.** No code is tied to a particular GTDB, LTP or NCBI release.
+- **G5 Maintainability.** Small modules, fast tests, explicit data contracts, and a
+  CLAUDE.md that lets an agent work in this codebase effectively.
+- **G6 Reuse.** Identify the general-purpose pieces and move them into miint (M14).
+
+### Non-goals
+
+- tax2tree, which is going into miint.
+- Building the tree or placing sequences (uDance, DEPP, `tree_resolve_placement`).
+- SILVA. pltax loads it but never uses it, so it is dropped. Integrating it would be a new
+  milestone.
+- Mitochondria and chloroplast handling, naive Bayes classifier training, and release
+  packaging.
+- pltax's command-line interface (`--gtdb-version` etc.). miintax takes explicit inputs
+  instead (§4.7).
+
+## 2. Process
+
+### 2.1 Milestone workflow
+
+1. **Interrogation.** Before any work on a milestone, Claude asks its open questions,
+   plus any new ones. Work starts only once they are answered.
+2. **Plan**, for milestones marked *Plan: required*. The plan is written into the
+   milestone's section here and approved before the red phase.
+3. **Red.** Write tests that fail, run them, and confirm each fails for the intended
+   reason. Commit as `M<n> red: …` (work in progress). **Stop and summarize.**
+4. **Green.** Write the minimum code that passes. Commit as `M<n> green: …`.
+   **Stop and summarize.**
+5. **Refactor.** Clean up while the tests stay green. Commit as `M<n> refactor: …`.
+   **Stop and summarize.**
+6. **Code review** (Q1, decided). Claude runs `/code-review` on the milestone diff and
+   fixes or reports each finding, then the user reviews the diff.
+7. **Commit** (Q16, decided). The phase commits are squashed into one milestone commit
+   with the subject `M<n>: <title>` and the Co-Authored-By trailer. The same commit
+   updates this document: the milestone's status, deviations and measured results.
+8. **Merge** (Q15, decided). `miintax` merges into `main` after M7. From M8 on, each
+   milestone merges once it has been reviewed.
+
+M0 produces no code and has no test phases.
+
+### 2.2 Phase summary format
+
+- **Done:** what changed (files, functions, tests).
+- **Verified:** the commands run and their results.
+- **Problems:** anything unexpected, including failures that weren't anticipated.
+- **Deviations:** every departure from the plan or this document, with the reason.
+- **Next:** the next phase.
+
+### 2.3 Rules
+
+These are the user's rules; CLAUDE.md repeats them.
+
+- Never `rm` or otherwise delete without explicit permission.
+- Never change an expected test value without permission. Each fix milestone (M9–M13)
+  lists the expected values it is allowed to change.
+- Fail loudly. Nothing is skipped silently, and a skipped test tier states why.
+- The faithful-port milestones (M2–M6) reproduce pltax's behavior, defects included.
+  A defect is fixed only in its own milestone (§3.3). Tests that pin a defect say so in
+  the form `# pltax defect D5: changes in M12`.
+
+## 3. Background: pltax
+
+### 3.1 Data flow
+
+```
+GTDB bac120 + ar53 metadata ─┐
+GTDB qc_failed ──────────────┴─► GTDB lineages ──► polyphyly table
+                                       │                 │
+LTP csv ─► LTP lineages ─► exact pass (with NCBI synonyms) ─► polyphyletic pass ─► LTP assignments
+NCBI taxdump ─────────────────────┘                     ▲
+placement tree ─────────────────────────────────────────┘
+LTP assignments + GTDB lineages ─► primary (LTP and GTDB records that are tree tips)
+LTP assignments + LTP lineages  ─► secondary (LTP records with gaps filled from LTP's own labels)
+primary + secondary ─► tax2tree
+```
+
+### 3.2 Algorithm in brief
+
+Appendix A gives the exact semantics.
+
+1. **Parse** each lineage string into seven ranks. Each rank holds a *base* label and an
+   optional *suffix*; for GTDB's `Bacillota_A` the base is `Bacillota` and the suffix is
+   `A`.
+2. **Polyphyly.** A base label is *polyphyletic* at a rank if any GTDB record carries it
+   with a suffix.
+3. **Exact pass.** From species up to domain, an LTP record whose label is not
+   polyphyletic in GTDB takes the full GTDB lineage of a record with that label, cut off
+   below the matched rank. If the label doesn't match directly, NCBI synonyms of the same
+   taxon are tried.
+4. **Polyphyletic pass.** From species up to domain, an unresolved LTP record whose label
+   is polyphyletic in GTDB takes the lineage of a nearby GTDB genome in the tree, if that
+   genome carries the same base label.
+5. **Output.**
+   - *Primary*: LTP and GTDB records that are tree tips.
+   - *Secondary*: LTP records with gaps. The gaps are filled from LTP's own labels, and a
+     record is kept only if it ends up complete through species.
+
+### 3.3 Defect registry
+
+| ID | Defect | Evidence | Fixed in |
+|----|--------|----------|----------|
+| D1 | The exact pass picks an arbitrary GTDB record for a label that has more than one parent lineage (`.unique`). | GTDB r226: 1,216 species labels, all involving `qc_failed`, whose taxonomy is stale. Example: Agathobacter faecis under p__Bacillota_A vs p__Bacillota. | M9, M10 |
+| D2 | A polyphyletic genus with no GTDB genome in the tree falls back to LTP's own higher-rank label, which can contradict where GTDB places the genus. | rc2: 17 records. Example: Tumebacillus ginsengisoli in f__Alicyclobacillaceae, while GTDB has f__Tumebacillaceae. | M11 |
+| D3 | The NCBI synonym path picks arbitrarily among several synonyms that are distinct GTDB taxa. | ref1 vs ref2 differ on 228 records. 222 are *Pseudomonas* records placed in g__Chryseomonas or g__Serpens; 5 flip between Kinneretia and Pelomonas. | M9 |
+| D4 | The nearest-tip search isn't restricted to the record's label. Targets are every GTDB tip carrying any polyphyletic label at that rank, and the match is dropped afterwards if the labels differ. | From reading the code; not measured. | M12 |
+| D5 | Nearest-tip selection compares children by the distance below each child and ignores the edge to the child itself, so it isn't the nearest tip. | `cache_nearest_tip` sorts children by their own cached distance. | M12 |
+| D6 | The KF303137 manual correction runs after the species is appended to the lineage, so it deletes the species. | rc2 output: `s__` | M13 |
+| D7 | The `data/*-corrections.ndjson` files are never applied, so typos remain. | LTP 10_2024 still has "Yersinia rochesterensi", "Halomonas bachuensi", "Pseudomonas neuropathic". | M13 |
+| D8 | Non-breaking spaces in LTP names. 60 rows have them; in 2 rows they are UTF-8 bytes read as cp1252, producing `Â`. A non-breaking space inside a name fails the label regex, so the rank becomes NULL. | LTP 10_2024, e.g. OP696622 | M13 |
+| D9 | The secondary file puts LTP labels under GTDB parents that disagree with GTDB naming, so tax2tree sees the same label under two parents. | Consequence of D2. | M11 (M8 detects it) |
+| D10 | The order of rows with equal lineages is arbitrary (unstable sort). | | M6. Sorting by lineage then id is a permitted deviation that changes no content. |
+| D11 | GTDB records with only a domain assigned reach the primary file. | rc2: 824 records, from `qc_failed` | M10 (Q12) |
+| D12 | Duplicate G-accessions are possible (RS_ and GB_ versions of one assembly, or a genome in both `qc_failed` and the metadata). None observed in rc2. | Unchecked | M8 |
+| D13 | Code with no effect on output: SILVA, the GenBank organism lookup, each LTP record's NCBI taxid, the SDSD01000000 correction, the placement parquet, GTDB 16S-from-tree. | Code reading; confirmed by the reference runs | Dropped in M3 |
+| D14 | The synonym path uses the rank string literally. Dumps from before 2025 use `superkingdom`, so domain-level synonyms never match there. | Code reading | M13 |
+| D15 | The NCBI taxdump is loaded at import time from a cache relative to the current directory. | Created a stray `pltax/local-cache/` on 2026-11-04 | Removed by design (M1) |
+
+## 4. Architecture
+
+### 4.1 Relationship to duckdb-miint
+
+- miintax is its own repository and depends on miint at runtime.
+- **Promotion rule:** a function moves to miint when nothing about it is specific to GG2,
+  meaning integrating any two taxonomies would need it. Candidates:
+  - lineage parse and format;
+  - splitting a label into base and suffix;
+  - polyphyly detection;
+  - nearest tip carrying a given label;
+  - the invariant checks.
+- Until a function is promoted, it is written in miintax with the semantics the miint
+  version would have, so promotion (M14) is a swap verified by unchanged output.
+- **miint functions used:** `read_newick`, `read_ncbi_taxdump`, `read_ncbi_taxdump_names`,
+  and httpfs for remote inputs.
+
+### 4.2 Runtime and dependencies
+
+- Python 3.12 or later (Q4). The `duckdb` package is pinned to the DuckDB version miint is
+  built against, currently 2.0.0 (source commit `d54cbbe3df`). Pinning miint itself is Q14.
+- **Loading miint**, in `miintax.db.connect(database, extension=None)`:
+  - With a path (argument or `MIINT_EXTENSION`), `LOAD` it with unsigned extensions
+    allowed.
+  - Local builds are stamped with DuckDB's commit hash rather than its version tag, so
+    they fail DuckDB's version check. `connect()` reads the stamp from the load error,
+    compares it to `pragma_version().source_id`, and retries with
+    `allow_extensions_metadata_mismatch` only if they are equal. Otherwise it raises,
+    naming both versions.
+  - Without a path: `INSTALL miint FROM community; LOAD miint`.
+- No other runtime dependencies. Development: pytest and a formatter (Q3). Conda env:
+  `miintax`.
+
+### 4.3 Package layout
+
+```
+miintax/
+  __init__.py     public API: connect, build
+  constants.py    RANKS, TAGS, label regexes; defined in one place only
+  db.py           connect() and the extension version check
+  lineage.py      SQL generators: parse lineages into structs, format structs into GG2 strings
+                  and miint columns, taxon values, cutting a lineage below a rank, polyphyly
+  sources.py      read and normalize GTDB, LTP, NCBI names and the tree
+  exact.py        exact pass and NCBI-synonym pass
+  tree.py         loading the tree table and the nearest-target search
+  phylo.py        polyphyletic pass
+  output.py       assignments, primary and secondary, TSV writer, provenance
+  cli.py          `miintax build` (later `check` and `diff`)
+tests/
+  conftest.py     fixtures for each tier (§5.1)
+  test_*.py
+DESIGN.md  CLAUDE.md  README.md  pyproject.toml
+```
+
+### 4.4 Data model
+
+Every stage is a table in one DuckDB database, in memory or in a file. Each stage reads only
+tables from earlier stages. Intermediate tables are kept so they can be inspected in the
+DuckDB shell.
+
+**Internal lineage struct.** This copies pltax's struct so the port can be checked against
+it. Whether to keep it after M7 is Q9.
+
+```
+STRUCT(domain, phylum, class, "order", family, genus, species,
+       domain_poly, phylum_poly, class_poly, order_poly, family_poly, genus_poly, species_poly)  -- all VARCHAR
+```
+
+- A rank field holds the base label (`Bacillota`). `species` holds the epithet only
+  (`faecis`).
+- A `*_poly` field holds the suffix without its underscore (`A`, `Y_123`). It is NULL if
+  the label has no suffix.
+
+| Table | Columns | Built in |
+|-------|---------|----------|
+| `gtdb_raw` | accession, gtdb_taxonomy, subset (`bacteria`/`archaea`/`failed`) | M3 |
+| `ltp_raw` | accession, species, lineage | M3 |
+| `ncbi_names` | taxid, name, name_class, rank | M3 |
+| `tree` | node_index, parent_index, name, branch_length, is_tip (the `read_newick` schema) | M3 |
+| `gtdb_lineage` | id (`G#########`), accession, subset, lin | M3 |
+| `ltp_lineage` | id, lin | M3 |
+| `polyphyly` | rank, taxon, is_poly | M4 |
+| `exact_candidates` | id, rank, method (`exact`/`ncbi_synonym`), lin, n_alternatives | M4 |
+| `exact_assignment` | id, rank, method, lin, n_alternatives | M4 |
+| `phylo_assignment` | id, rank, matched_gtdb_id, lin, n_alternatives | M5 |
+| `ltp_assignment` | id, lin, method, rank, n_alternatives, matched_gtdb_id | M6 |
+| `taxonomy_primary`, `taxonomy_secondary` | id, domain, phylum, class, "order", family, genus, species, strain, lineage | M6 |
+| `provenance` | id, source (`ltp`/`gtdb`), method, rank, n_alternatives, matched_gtdb_id | M6 |
+
+### 4.5 Output contract
+
+- **Taxonomy tables** use the miint lineage schema, the same columns as
+  `read_ncbi_lineage` and `taxonomy_lineage`:
+  - `domain, phylum, class, "order", family, genus, species, strain`, all VARCHAR;
+  - bare names with GTDB suffixes kept (`Bacillota_A`);
+  - `species` as the binomial (`Agathobacter faecis`);
+  - NULL where a rank is absent; `strain` is always NULL.
+
+  They also have `id` and a formatted `lineage` column; the format of `lineage` is Q7.
+- **Legacy files**, consumed by today's tax2tree: `<prefix>.primary.tsv` and
+  `<prefix>.secondary.tsv`.
+  - Each line is `id<TAB>d__X; p__Y; c__…; s__Genus epithet`, with no header.
+  - Rows are sorted by lineage, then id.
+  - Byte-for-byte compatible with pltax apart from the order of tied rows (D10).
+- **Provenance** for every record (§4.6). Whether it is also written to a file is Q8.
+
+### 4.6 Determinism and ambiguity
+
+- Every choice is a deterministic function of the inputs. Ties are broken by a stated
+  rule: the smallest lineage struct, then id.
+- Wherever pltax chose arbitrarily, miintax records `n_alternatives > 1`. Until M9 decides
+  the actual policy, the port keeps a single deterministic choice.
+- Provenance per LTP record:
+  - `method`: `exact`, `ncbi_synonym`, `phylogenetic`, or NULL when unassigned;
+  - `rank`: where it matched;
+  - `n_alternatives`;
+  - `matched_gtdb_id` for phylogenetic matches.
+
+### 4.7 Inputs and configuration
+
+- **`miintax build` takes explicit inputs**, as paths or URLs; URLs go through httpfs.
+
+  | Option | Notes |
+  |--------|-------|
+  | `--gtdb-metadata` | repeatable |
+  | `--gtdb-qc-failed` | optional |
+  | `--ltp` | |
+  | `--taxdump` | a `.tar.gz` or an extracted directory |
+  | `--tree` | |
+  | `--output PREFIX` | |
+  | `--database PATH` | default `PREFIX.duckdb` |
+  | `--miint-extension PATH` | |
+
+  Whether to add release shortcuts is Q5.
+- **File type comes from the suffix.** `.parquet` is read with `read_parquet`. Anything
+  else is read as tab-separated text with an explicit dialect: header, `"` quoting, all
+  columns as VARCHAR. The dialect is never guessed.
+- **No state relative to the current directory and no side effects at import.** NCBI data
+  is read through miint, which keeps its own cache.
+- **LTP encoding.** LTP is read as latin-1, which is identical to cp1252 except for code
+  points U+0080–U+009F. Reading fails if any of those appear.
+
+### 4.8 Python and SQL
+
+- **SQL does all set operations.** Python generates SQL that repeats per rank, and runs
+  the stages in order.
+- **One exception:** the nearest-target search in the polyphyletic pass is a bottom-up pass
+  over the tree. It runs in Python over the `tree` table in linear time, about 40 lines.
+  It relies on `read_newick` numbering nodes in postorder with siblings in Newick order;
+  the code checks the first property and the M3 tests pin both. It is a candidate for
+  miint (M14).
+
+### 4.9 Errors and logging
+
+- Validation errors raise and name the ids or values at fault.
+- Each stage logs its counts through the standard `logging` module, e.g. matches per rank
+  and method, as pltax does.
+
+## 5. Testing
+
+### 5.1 Tiers
+
+| Tier | Needs | Content | Budget |
+|------|-------|---------|--------|
+| unit | nothing; in-memory DuckDB | SQL and Python on small fixtures written inside each test | under 10 s for the whole tier |
+| miint | `MIINT_EXTENSION` | readers (`read_newick`, taxdump), `connect()` | under 30 s |
+| component parity | `MIINTAX_PARITY_DIR` | each stage's tables against pltax's intermediate tables on real inputs | minutes |
+| end-to-end parity | `MIINTAX_PARITY_DIR` | the full build against `ref1` (§5.3) | minutes |
+
+A tier whose requirement is missing is skipped with a stated reason, the same pattern as
+miint's `require-env`. The parity tiers check the sha256 sums in `manifest.json` before
+running.
+
+### 5.2 Test intent
+
+Every test states what it pins down and why that matters (the user's Rule 7). A test that
+pins a pltax defect says so and names the milestone that changes it.
+
+### 5.3 Parity
+
+- **Reference:** `../miintax-parity/`, holding two pltax runs on identical inputs plus
+  `manifest.json` and `README.md`.
+- **Definition** (M6 exit). Let *U* be pltax's unstable ids (ids that differ between ref1
+  and ref2), and *A* be the ids miintax flags with `n_alternatives > 1`. Then:
+  1. Every primary and secondary line for an id outside *U* ∪ *A* is identical to ref1.
+  2. The id sets match outside *U* ∪ *A*.
+  3. *U* ⊆ *A*. Every place pltax was unstable must be one miintax recognizes as
+     ambiguous; otherwise we haven't found the source of the instability.
+- **Component parity** applies the same definition to intermediate tables. It uses a
+  one-time dump of pltax's intermediate tables taken from a third pltax run (§6, M0).
+
+### 5.4 Measuring fixes (M9–M13)
+
+Each fix milestone's exit report includes:
+- the invariant report from M8 before and after;
+- `miintax diff` against the previous milestone's output, with every changed record
+  explained by its provenance.
+
+## 6. Milestones
+
+Each milestone lists its goal, scope, deliverables, failing tests to write first, exit
+criteria, whether it needs a plan, and its open questions.
+
+### M0: Baseline, reference outputs, design
+
+*Status: done (2026-11-04). Plan: not required. No code, so no test phases.*
+
+Done:
+- Baseline commit `8340342` on `main` (pltax snapshot), and branch `miintax`.
+- Conda env `miintax`: Python 3.12, duckdb 2.0.0, pytest. The local miint build loads
+  (same DuckDB commit).
+- Reference outputs in `../miintax-parity/` with a manifest of input sha256 sums.
+- Cross-checks:
+  - DuckDB reads the LTP csv identically to pltax (20,286 rows).
+  - miint's taxdump parse is identical to pltax's skbio parse (4,121,680 rows).
+  - The tree is numbered in postorder.
+
+- (Q2) pltax's intermediate tables are in `../miintax-parity/components/`, made by
+  `dump_components.py` from a third run:
+  - `gtdb_lineage`: 1,052,365 rows;
+  - `ltp_lineage`, `ltp_after_exact` and `ltp_after_polyphyletic`: 20,286 rows each;
+  - `polyphyly`: 242,175 rows;
+  - that run's outputs, `ref3.*`.
+
+  ref3 differs from ref1 on 223 primary ids, all inside the unstable set, so a third
+  run found no new instability.
+
+Approved and committed as `M0: design document`.
+
+### M1: Project skeleton
+
+*Plan: not required.*
+
+- **Goal:** an installable, empty `miintax` package with tests running and the agent
+  context in place.
+- **Scope:**
+  - `pyproject.toml`: name `miintax`, dependency `duckdb==2.0.0`, `test` extra,
+    `miintax` console script, pytest configuration (`testpaths = tests`, markers per tier).
+  - Remove `pyrightconfig.json`.
+  - `constants.py`, `db.py`, `tests/conftest.py`, CLAUDE.md, README.md.
+  - `pltax/` stays until M7, outside `testpaths`.
+- **Red tests:**
+  - `RANKS` order and `TAGS`, which every later stage depends on.
+  - `connect(extension=<missing path>)` raises and names the path.
+  - The version-stamp check: a matching stamp is accepted; a different one raises and
+    names both versions. This is tested as a pure function on the error text.
+  - miint tier: `connect()` exposes `read_newick`.
+- **Exit:** the unit and miint tiers are green, and you have reviewed CLAUDE.md.
+- **Questions:** Q3 (formatter and linter), Q4 (minimum Python version).
+
+### M2: Lineage parsing and formatting (faithful)
+
+*Plan: not required; Appendix A.1–A.2 is the specification.*
+
+- **Goal:** SQL that reproduces pltax's `lineage_to_struct`, `struct_to_lineage` and
+  `get_polyphyletic_labels`.
+- **Deliverables** (`lineage.py`):
+  - `parse_lineages(con, source, id_col, lineage_col, target)`;
+  - expressions that format a struct to a GG2 string and to miint columns;
+  - `taxon_value(rank)`, `scrub_below(rank)`, `build_polyphyly(con)`.
+- **Red tests:**
+  - Port these cases from pltax's `test_expr`:
+    - extracting a label, general and species;
+    - extracting a suffix, general and species;
+    - removing a tag (`s__` alone becomes NULL; a different rank's tag is left in place);
+    - splitting short lineages (missing ranks become NULL);
+    - `lineage_to_struct`, 4 cases including RUG191;
+    - `struct_to_lineage`, 4 cases including the binomial whose genus part is corrected;
+    - `get_polyphyletic_labels`.
+  - New cases:
+    - Unicode whitespace stripped at both ends, including non-breaking space;
+    - DuckDB's `regexp_extract` returning `''` where polars returns NULL;
+    - species uses the first token of the epithet;
+    - a NULL struct formats as `d__; p__; …; s__`;
+    - an empty bare name becomes NULL;
+    - genus NULL with a species epithet present formats as `s__ epithet`, a pltax quirk
+      that is kept.
+  - Not ported: `add_tag`, `add_poly`, `niceify_gtdb` (unused); `get_ncbi_taxid` and
+    `get_genbank_*` (no effect on output, D13); the constant-manager, cache and NCBI tests
+    (replaced by DuckDB or miint).
+- **Exit:**
+  - The unit tier is green.
+  - Component parity: structs for every GTDB r232 row and every LTP row equal pltax's.
+- **Risk:** pltax's regexes (Rust) and DuckDB's (RE2) behave differently somewhere,
+  especially on Unicode. Component parity on the full data is the check.
+
+### M3: Sources
+
+*Plan: required (the input interface).*
+
+- **Goal:** read and normalize every input exactly as pltax does.
+- **Scope:**
+  - GTDB metadata and `qc_failed` from tsv, tsv.gz or parquet. Column names lowercased
+    with spaces replaced by underscores. In `qc_failed`, the first `Actinomycetia` becomes
+    `Actinomycetes`. The G-accession is derived from the accession.
+  - The LTP csv:
+    - the encoding guard;
+    - the first ` Bacteria` becomes `Bacteria`;
+    - the species is appended to the lineage;
+    - the lineage-error corrections;
+    - the KF303137 correction, keeping D6.
+  - NCBI names plus each node's rank, through miint. The tree, through `read_newick`.
+  - The no-effect code (D13) is left out, with a note here.
+- **Red tests:**
+  - A small fixture file for each reader.
+  - G-accessions: `RS_GCF_001405615.1` becomes `G001405615`; an accession that doesn't
+    match the pattern gives NULL.
+  - One test per correction.
+  - The encoding guard raises.
+  - Loading the tree rejects numbering that isn't postorder or contiguous.
+  - miint tier: `read_newick` numbers nodes in postorder with siblings in Newick order.
+- **Exit:**
+  - The unit and miint tiers are green.
+  - Component parity: `gtdb_lineage` and `ltp_lineage` equal pltax's on real inputs.
+- **Questions:** Q5 (input interface), Q6 (jplace), Q17 (raw GTDB TSVs).
+
+### M4: Exact pass (faithful)
+
+*Plan: required (the set-based reformulation and how alternatives are counted).*
+
+- **Goal:** reproduce the exact and NCBI-synonym passes as set operations (Appendix A.3),
+  choosing deterministically and counting alternatives.
+- **Red tests:**
+  - Port `test_ltp_into_gtdb_exact`.
+  - New:
+    - a label with two parent lineages gives `n_alternatives = 2` (D1, an
+      Agathobacter-like fixture);
+    - a single synonym match;
+    - two synonym matches that are different GTDB taxa give `n_alternatives = 2` (D3, a
+      Pseudomonas-like fixture);
+    - a polyphyletic label is excluded from the exact pass;
+    - the lineage is cut below the matched rank;
+    - an exact match beats a synonym match at the same rank, and a more specific rank
+      beats either;
+    - synonyms use the rank string literally (D14);
+    - every GTDB lineage has a domain, which the equivalence argument in A.3 relies on.
+- **Exit:**
+  - The unit tier is green.
+  - Component parity: the LTP state after the exact pass equals pltax's, outside *A*.
+
+### M5: Polyphyletic pass (faithful)
+
+*Plan: required (the tree helper, rank-by-rank iteration, the Python/SQL boundary).*
+
+- **Goal:** reproduce the polyphyletic pass, quirks included (Appendix A.4).
+- **Red tests:**
+  - Port `test_cache_nearest_tip` and the two placement tests from `test_integrate`
+    (LC→GE and LC→GD).
+  - Quirks, each marked as such:
+    - the edge to a child is ignored when choosing among children (D5);
+    - ties go to the first child;
+    - the nearest target can carry a different label and is then rejected (D4);
+    - targets are the union over all candidate labels, so ranks are processed in order.
+- **Exit:**
+  - The unit tier is green.
+  - Component parity: the final LTP state equals pltax's, outside *A*.
+  - Runtime of the tree pass measured.
+
+### M6: Outputs, CLI, end-to-end parity
+
+*Plan: required (output contract, CLI).*
+
+- **Goal:** produce the primary and secondary tables and TSVs, the provenance table and
+  `miintax build`, and meet the parity definition in §5.3.
+- **Red tests:**
+  - Secondary fill, with an AB245375-like fixture.
+  - Primary combines LTP and GTDB and is restricted to tree tips.
+  - The exact TSV byte format.
+  - Taxonomy tables in the miint schema.
+  - CLI argument errors.
+  - The end-to-end parity test.
+- **Exit:**
+  - Parity holds with zero unexplained differences.
+  - Runtime and memory recorded; pltax took 56–76 s and 4.2–4.5 GB.
+- **Questions:** Q7 (`lineage` format), Q8 (extra outputs), Q9 (internal struct).
+
+### M7: Retire pltax
+
+*Plan: not required.*
+
+- **Scope:**
+  - Delete `pltax/`, which needs your permission.
+  - Move `data/*.ndjson` to `miintax/data/`; they stay unused until M13.
+  - Update the docs.
+- **Exit:** every tier is green, and nothing in the repository uses polars, skbio or bp.
+  Then merge `miintax` into `main` (Q15).
+
+### M8: Invariants and diff tooling
+
+*Plan: required.*
+
+- **Goal:** measure output quality before changing behavior.
+- **`miintax check`** reports these invariants over primary ∪ secondary:
+  - **I1:** each label (rank and full label) has exactly one parent label;
+  - **I2:** each id appears once per file (D12);
+  - **I3:** every id is a tree tip;
+  - **I4:** no gaps between assigned ranks;
+  - **I5:** two builds are identical.
+- **`miintax diff OLD NEW`** reports changes rank by rank, joined with provenance.
+- **Red tests:** a fixture that violates each invariant, and diff fixtures.
+- **Exit:** the invariant report for the M6 build is recorded here. It is the baseline for
+  M9–M13.
+- **Question:** Q10 (fail or warn).
+
+### M9–M13: Fixes
+
+*Each: Plan required. Each lists the expected test values it may change. Exit: the
+invariant report and a `diff` against the previous milestone, with every changed record
+explained.*
+
+- **M9 Ambiguity policy** (D1, D3): what to do when there is more than one candidate
+  (Q11).
+- **M10 qc_failed policy** (D1's source, D11): how much `qc_failed` lineages count, and
+  whether domain-only records are kept (Q12).
+- **M11 Consensus parent for polyphyletic genera** (D2, D9). Decided: assign GTDB's
+  consensus parent lineage.
+- **M12 Nearest-tip semantics** (D4, D5): restrict the search to the record's label, and
+  decide what "nearest" means (Q13).
+- **M13 Corrections and normalization** (D6, D7, D8, D14):
+  - corrections become data that states the original value it expects, so a stale
+    correction fails loudly;
+  - apply the typo corrections;
+  - normalize non-breaking spaces;
+  - treat `superkingdom` and `domain` as the same rank.
+
+### M14: Move reusable pieces into duckdb-miint
+
+*Plan: required. Coordinated with the tax2tree work.*
+
+- **Scope:** lineage parse and format, base/suffix splitting, polyphyly, the nearest
+  labeled tip, and the invariant checks become miint functions (C++ or SQL macros), done
+  in the miint repository under its own review loop. miintax then switches to them.
+- **Exit:** miintax's output is identical to M13's.
+
+## 7. Making Claude effective
+
+- CLAUDE.md covers:
+  - purpose and output contract;
+  - commands (env, test tiers, build);
+  - the rules in §2.3;
+  - the milestone process;
+  - where reference data lives;
+  - a pointer to the defect registry.
+- The fast unit tier gives quick feedback, and test intent is written down.
+- Intermediate tables in the database file can be inspected in the DuckDB shell.
+- Provenance explains any record.
+- This document is the source of truth and is updated in each milestone's commit.
+
+## 8. Risks
+
+| ID | Risk | Mitigation |
+|----|------|------------|
+| R1 | The DuckDB and miint versions must match. | Version-checked loading (§4.2); pinned `duckdb`. |
+| R2 | Regex and Unicode behave differently in polars (Rust) and DuckDB (RE2). | Component parity on the full real inputs from M2 onward. |
+| R3 | pltax's arbitrary choices limit what parity can check. | The unstable set, `n_alternatives`, and the rule *U* ⊆ *A*. |
+| R4 | miint's functions change while tax2tree is being built. | miintax uses only three miint functions (§4.1). Pinning miint is Q14. |
+| R5 | The faithful port keeps the defects through M6. | Accepted; the defect registry tracks them. |
+| R6 | Performance of the Python tree pass (662,539 nodes, 7 ranks). | Expected to take seconds; measured in M5. |
+| R7 | Reference inputs live outside git. | The manifest has sha256 sums, and the parity tiers verify them first. |
+
+## 9. Open questions
+
+| Q | Milestone | Question |
+|---|-----------|----------|
+| Q1 | process | **Decided:** Claude runs `/code-review`, then the user reviews (§2.1). |
+| Q2 | M0 | **Decided:** yes, dump pltax's intermediate tables (§6, M0). |
+| Q3 | M1 | Formatter and linter: ruff, black 24 (as miint uses), or none? |
+| Q4 | M1 | Minimum Python version: 3.12? |
+| Q5 | M3 | Inputs as explicit paths and URLs only, or also release shortcuts such as `--gtdb-release 232`? |
+| Q6 | M3 | Tree input: Newick only, or jplace as well? |
+| Q7 | M6 | Format of the `lineage` column: miint's `d__X;p__Y` or GG2's `d__X; p__Y`? |
+| Q8 | M6 | Write parquet of the taxonomy and provenance tables as well as the TSVs? Keep the database file by default? |
+| Q9 | M6/M7 | Keep the internal base-plus-suffix struct, or store full labels internally after the port? |
+| Q10 | M8 | When an invariant is violated, should the build fail or report? |
+| Q11 | M9 | Policy for ambiguous matches: reject and fall through, choose by the tree, or take what the alternatives have in common? |
+| Q12 | M10 | Policy for `qc_failed`, and whether to keep GTDB records that have only a domain? |
+| Q13 | M12 | What does "nearest" mean: shortest path in the tree, or the smallest enclosing clade (what pltax effectively does)? |
+| Q14 | M14 | Pin a miint version (community release or local build)? |
+| Q15 | process | **Decided:** merge after M7, then after each reviewed milestone. |
+| Q16 | process | **Decided:** commit each phase, then squash into one milestone commit after review. |
+| Q17 | M3 | Download GTDB's raw r232 TSVs so reading them is checked against the parquet caches pltax made from them? |
+
+## Appendix A: pltax semantics (the specification for M2–M6)
+
+### A.1 Parsing a lineage (`lineage_to_struct`)
+
+For rank *i* (domain = 1 … species = 7):
+
+1. Take field *i* of the lineage split on `;`. It is NULL if the lineage has fewer fields.
+2. Strip Unicode `White_Space` from both ends. This is what Rust's `str::trim` removes,
+   which is what polars' `strip_chars()` calls.
+3. **Remove the tag** (`d__`, `p__`, …, `s__`):
+   - NULL stays NULL;
+   - a value that doesn't start with the tag is left unchanged;
+   - a value longer than the tag loses the tag;
+   - a value equal to the tag becomes NULL.
+4. **Extract the base and suffix.**
+   - **Ranks other than species** use `^([a-zA-Z0-9-]+)(_[A-Z0-9_]+)?$`. The base is
+     group 1 and the suffix is group 2 without its leading `_`.
+   - **Species** uses `^([a-zA-Z0-9-]+)(_[A-Z0-9_]+)? ([a-zA-Z0-9 .-]+)(_[A-Z0-9_]+)?$`.
+     The base is group 3, the epithet, which may contain spaces (`subsp.`). The suffix is
+     group 4. The genus written inside the species string is discarded.
+   - Leftmost-first matching, so `foo bar baz_A_1` gives the epithet `bar baz` and suffix
+     `A_1`.
+   - No match, or a group that doesn't take part in the match, gives NULL.
+   - In DuckDB, `regexp_extract` returns `''` in those cases. Every group that can match
+     is non-empty, so `nullif(…, '')` is exact.
+
+### A.2 Formatting (`struct_to_lineage`)
+
+- **Ranks other than species:** `tag + base`, plus `'_' + suffix` when the suffix is set.
+  NULLs are skipped, so a NULL base gives the bare tag.
+- **Species:** `s__ + genus base [+ '_' + genus suffix] + ' ' + first token of epithet
+  [+ '_' + species suffix]`.
+  - If the epithet is NULL, the result is just `s__`.
+  - If the genus is NULL but the epithet is set, the result is `s__ epithet`.
+  - The genus part always comes from the genus rank, which is how it gets corrected.
+- The seven parts are joined with `'; '`.
+- **Bare names for the miint schema:** the part after the tag, with `''` turned into NULL.
+  This can be reversed exactly as `tag + coalesce(bare, '')`.
+
+### A.3 Exact pass
+
+- **Taxon value** at a rank: the base label. At species it is
+  `genus_base || ' ' || first token of the epithet`, which is NULL if either part is NULL.
+- **Polyphyletic taxa** at a rank: for every GTDB row, group by the label; the label is
+  polyphyletic if any row has a suffix. At species the label is
+  `genus_base || ' ' || epithet`, using the full epithet, and the suffix considered is the
+  species suffix only.
+- **Monophyletic candidates** at a rank: GTDB rows (bac120, ar53 and qc_failed, whether
+  or not they are in the tree) whose taxon value is not polyphyletic. pltax keeps an
+  arbitrary row for each taxon value. The port keeps the smallest lineage after cutting
+  below the rank, and counts the distinct cut lineages as `n_alternatives`.
+- **Exact match:** the LTP taxon value equals a monophyletic taxon value. The record gets
+  that GTDB lineage with every rank below the matched rank (and its suffix) set to NULL.
+- **Synonym match**, tried only when there is no exact match at the rank:
+  1. Find NCBI taxa whose node rank equals the rank name literally and which have any
+     name, of any class, equal to the LTP taxon value.
+  2. Take every name of those taxa.
+  3. Keep the names that equal a monophyletic taxon value.
+
+  pltax takes an arbitrary match. The port takes the smallest and records
+  `n_alternatives`.
+- **Why a set-based version gives the same result.** pltax loops from species up to
+  domain. A record takes part at a rank only if it hasn't matched yet, which pltax checks
+  as "domain is NULL". A record's candidates at a rank depend only on its own taxon value
+  and on the GTDB and NCBI tables, not on other records. So the result is: assign the most
+  specific rank that has a candidate, preferring exact over synonym at that rank.
+
+  The only exception would be a matched GTDB lineage with a NULL domain, which pltax would
+  treat as still unmatched. M4 asserts that every GTDB lineage has a domain.
+
+### A.4 Polyphyletic pass
+
+Starting from the state after the exact pass, `resolved = ∅`. For each rank from species
+up to domain:
+
+1. Add to `resolved` every record whose lineage after the exact pass has this rank set.
+2. **Candidates** are the LTP records not in `resolved` whose taxon value equals a
+   polyphyletic GTDB label at this rank that is carried by at least one GTDB genome that
+   is a tree tip.
+3. **Targets** are every such GTDB tip, across all candidate labels (D4).
+4. **Selecting a target.** Bottom-up over the tree, a tip that is a target selects itself
+   at distance 0.
+   - An internal node selects from the child whose own selected distance is smallest,
+     ignoring the edge to that child (D5). Ties go to the first child in Newick order.
+   - The node's distance is that child's distance plus the child's edge length.
+5. **Matching.** For each candidate that is a tree tip, walk up its ancestors starting
+   from its parent. The first ancestor that has a selected target supplies it.
+   - Accept the match only if that target's GTDB taxon value at this rank equals the
+     candidate's LTP taxon value.
+   - An accepted record gets the target's GTDB lineage cut below this rank and is added
+     to `resolved`.
+6. **Order matters.** The targets depend on which records are still unresolved, so ranks
+   must be processed in order.
+7. If a target accession has more than one GTDB row (D12), pltax would duplicate the
+   record. The port takes the smallest lineage and records `n_alternatives`.
+
+The final LTP lineage is the polyphyletic match if there is one, otherwise the exact or
+synonym match, otherwise all NULL.
+
+### A.5 Sources
+
+- **GTDB:**
+  - Rows are `qc_failed` ∪ ar53 ∪ bac120, with column names lowercased and spaces replaced
+    by underscores.
+  - In `qc_failed` the first `Actinomycetia` becomes `Actinomycetes`.
+  - `id = 'G' + the nine digits` matched by `_([0-9]{9})\.` in the accession, or NULL if
+    there is no match.
+  - The lineage is parsed from `gtdb_taxonomy`.
+- **LTP:**
+  - The file is tab-separated with no header, in cp1252, with columns accession, species,
+    lineage.
+  - In the lineage, the first ` Bacteria` becomes `Bacteria`, then
+    `lineage = lineage || ';' || species`, which is NULL if either is NULL.
+  - Corrections, in order:
+    1. replace the first `Bdellovibrionota;Bdellovibrionota` with `Bdellovibrionota`
+       (AJ288899);
+    2. replace the first `Actinomycetota;;Thermoleophilia` with
+       `Actinomycetota;Thermoleophilia` (HQ223108);
+    3. set the KF303137 lineage to
+       `Bacteria;Bacteroidota;Flavobacteriia;Flavobacteriales;Flavobacteriaceae;Aestuariibaculum`,
+       which drops its species (D6).
+  - `id = accession`.
+- **NCBI:** names of every class, joined to their node's rank.
+
+### A.6 Outputs
+
+- **Primary:**
+  - LTP records with their final lineage, all NULL if unassigned;
+  - plus GTDB records with their own lineage;
+  - restricted to ids that are tree tips;
+  - formatted per A.2 and sorted.
+- **Secondary:**
+  1. Take LTP records whose final lineage has any NULL rank.
+  2. Fill those ranks with the base names from LTP's own lineage. Suffixes are not filled,
+     so they stay NULL at filled ranks.
+  3. Keep a record only if all seven ranks are then set.
+  4. Restrict to tree tips, format and sort.
+
+## Appendix B: The pltax reference runs
+
+See `../miintax-parity/manifest.json`.
+
+- **Inputs:** GTDB r232 (pltax parquet caches), LTP 10_2024, the NCBI taxdump from
+  2024-09-13, and the 2026.04.01 placement tree.
+- **Output:** 29,625 primary and 4,897 secondary lines per run.
+- **Instability:** 228 primary and 227 secondary ids differ between the two runs.
+- **Cost:** 56–76 s and 4.2–4.5 GB of memory per run.
+
+## Appendix C: Glossary
+
+- **Base label:** a label without its GTDB suffix. `Bacillota` is the base of
+  `Bacillota_A`.
+- **Suffix** (pltax: *polylabel*): GTDB's marker for one part of a split taxon, such as
+  `A` in `Bacillota_A`.
+- **Polyphyletic label:** a base label that GTDB uses with at least one suffix at that
+  rank.
+- **Taxon value:** the string compared when matching at a rank. It is the base label,
+  except at species, where it is the genus base plus the first token of the epithet.
+- **Cutting below a rank** (pltax: *scrub*): setting every more specific rank and its
+  suffix to NULL.
+- **Primary and secondary:** the two taxonomy files that both go to tax2tree (§3.2).
+- **G-accession:** a Web of Life genome id, `G` plus nine digits.
+- **n_alternatives:** the number of distinct lineages a choice was made from. Above 1
+  means the choice was ambiguous.
