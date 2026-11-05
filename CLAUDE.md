@@ -91,6 +91,9 @@ MIINT_EXTENSION=~/ResearchWork/software/duckdb-miint/build/release/extension/mii
   `lin['order']` on structs.
 - In DuckDB 2.0, relations (`con.sql(...)`) have no `fetchone()`. Use
   `con.execute(...).fetchone()` or `.fetchall()`.
+- In DuckDB 2.0, `con.sql(...)` raises `ResourceInUseException` while an `execute()`
+  result is unfinished, for example right after `execute(...).fetchone()`. Another
+  `con.execute(...)` is fine. In miintax code, use `con.execute` throughout.
 - `regexp_extract` returns `''`, not NULL, when there is no match or a group doesn't
   take part in the match. pltax (polars) returns NULL in both cases.
 - DuckDB 2.0 rejects the arrow lambda (`x -> …`). Use `lambda x: …` or a list

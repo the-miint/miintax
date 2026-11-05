@@ -178,25 +178,31 @@ def scrub_below(lin, rank):
     )
 
 
+def each_rank(select):
+    """The UNION ALL of the queries select(rank), one for each rank."""
+    return " UNION ALL ".join(select(rank) for rank in RANKS)
+
+
 def build_polyphyly(con, source, target):
     """Create table target(rank, taxon, is_poly) from the lin column of source. A taxon
     is polyphyletic at a rank when any record carries it with a suffix there. At
     species the taxon is genus and full epithet, and only the species suffix counts."""
-    selects = []
-    for rank in RANKS:
+
+    def select(rank):
         if rank == SPECIES:
             # Not taxon_value: pltax keys species polyphyly on the whole epithet,
             # so 'bar subsp. baz' and 'bar' are different taxa here.
             taxon = f"{_get('lin', GENUS)} || ' ' || {_get('lin', SPECIES)}"
         else:
             taxon = _get("lin", rank)
-        selects.append(
+        return (
             f"SELECT {literal(rank)} AS rank, {taxon} AS taxon, "
             f"{_get('lin', POLY[rank])} AS poly FROM {source}"
         )
+
     con.execute(
         f"""CREATE TABLE {target} AS
         SELECT rank, taxon, bool_or(poly IS NOT NULL) AS is_poly
-        FROM ({" UNION ALL ".join(selects)})
+        FROM ({each_rank(select)})
         GROUP BY rank, taxon"""
     )

@@ -124,7 +124,7 @@ Appendix A gives the exact semantics.
 |----|--------|----------|----------|
 | D1 | The exact pass picks an arbitrary GTDB record for a label that has more than one parent lineage (`.unique`). | GTDB r226: 1,216 species labels, all involving `qc_failed`, whose taxonomy is stale. Example: Agathobacter faecis under p__Bacillota_A vs p__Bacillota. | M9, M10 |
 | D2 | A polyphyletic genus with no GTDB genome in the tree falls back to LTP's own higher-rank label, which can contradict where GTDB places the genus. | rc2: 17 records. Example: Tumebacillus ginsengisoli in f__Alicyclobacillaceae, while GTDB has f__Tumebacillaceae. | M11 |
-| D3 | The NCBI synonym path picks arbitrarily among several synonyms that are distinct GTDB taxa. | ref1 vs ref2 differ on 228 records. 222 are *Pseudomonas* records placed in g__Chryseomonas or g__Serpens; 5 flip between Kinneretia and Pelomonas. | M9 |
+| D3 | The NCBI synonym path picks arbitrarily among several synonyms that are distinct GTDB taxa. | ref1 vs ref2 differ on 228 records. 222 are *Pseudomonas* records placed in g__Chryseomonas or g__Serpens; 5 flip between Kinneretia and Pelomonas. Each run sends the whole group one way. All 311 ambiguous synonym matches start from a genus GTDB has split, not renamed, and both choices are wrong for most of them: the type strains of 258 of the 304 *Pseudomonas* records are in g__Aquipseudomonas (§3.4). | M9 |
 | D4 | The nearest-tip search isn't restricted to the record's label. Targets are every GTDB tip carrying any polyphyletic label at that rank, and the match is dropped afterwards if the labels differ. | From reading the code; not measured. | M12 |
 | D5 | Nearest-tip selection compares children by the distance below each child and ignores the edge to the child itself, so it isn't the nearest tip. | `cache_nearest_tip` sorts children by their own cached distance. | M12 |
 | D6 | The KF303137 manual correction runs after the species is appended to the lineage, so it deletes the species. | rc2 output: `s__` | M13 |
@@ -137,6 +137,85 @@ Appendix A gives the exact semantics.
 | D13 | Code with no effect on output: SILVA, the GenBank organism lookup, each LTP record's NCBI taxid, the SDSD01000000 correction, the placement parquet, GTDB 16S-from-tree, `niceify_gtdb` (rewrites `accession_gtdb`, which nothing reads), stripping `s__` from `qc_failed`'s `ncbi_species`, the taxid casts. | Code reading; confirmed by the reference runs | Dropped in M3 |
 | D14 | The synonym path uses the rank string literally. Dumps from before 2025 use `superkingdom`, so domain-level synonyms never match there. | Code reading | M13 |
 | D15 | The NCBI taxdump is loaded at import time from a cache relative to the current directory. | Created a stray `pltax/local-cache/` on 2026-11-04 | Removed by design (M1) |
+| D16 | When a record's species doesn't match, the exact pass falls back to its genus name, assuming the species is still in that genus. Where GTDB has moved the species to another genus and kept the old genus for the rest, the record gets the wrong genus. The result is the same every run, so comparing pltax runs can't reveal it. | GTDB r232 and LTP 10_2024: 241 of 1,470 unambiguous genus-level exact matches, and 23 of 35 unambiguous genus-level synonym matches, disagree with GTDB's classification of the same type strain. Example: Halomonas olivaria, whose type strain GTDB and NCBI both place in *Vreelandella* (§3.4). | M9 (proposed, Q11) |
+
+### 3.4 Name matching versus type strains
+
+Found on 2026-11-05, during M4, with an exploratory query rather than a test. Inputs:
+GTDB r232 (the bac120 and ar53 metadata; `qc_failed` was not checked), LTP 10_2024, and
+the 2024-09-13 taxdump.
+
+**What "correct" means here.** LTP records are type strains, and the backbone's goal is
+GTDB's taxonomy for them. GTDB classifies genomes. Where GTDB has a genome of the same
+type strain, GTDB's lineage for that genome is the answer by definition. Name matching
+and synonyms stand in for it.
+
+**The link from an LTP record to its type-strain genome:**
+1. the LTP binomial is looked up in `ncbi_names` at rank `species`, any name class,
+   giving an NCBI species taxid;
+2. GTDB genomes with that `ncbi_species_taxid` and
+   `gtdb_type_designation_ncbi_taxa = 'type strain of species'` are its type-strain
+   genomes;
+3. their `gtdb_taxonomy` is GTDB's classification.
+
+It covers 17,097 of 20,286 LTP records (84%). For 59 of them, the type-strain genomes fall
+in more than one GTDB genus.
+
+**The exact pass against it,** for assignments with `n_alternatives = 1` whose
+type-strain genomes give one genus:
+
+| Assignment | Compared | Same genus as the type strain |
+|---|---|---|
+| species, exact | 12,757 | 12,756 |
+| species, synonym | 714 | 713 |
+| genus, exact | 1,470 | 1,229 (84%) |
+| genus, synonym | 35 | 12 (34%) |
+
+- Species-level matching agrees almost perfectly. That shows the link is consistent with
+  the names. It isn't independent evidence: both rest on NCBI's taxids and GTDB's type
+  designations.
+- **The fallback to the genus is where it fails (D16).** In all 241 genus-exact
+  disagreements, the type strain's GTDB genus has a different name, not just a suffix.
+  The largest groups:
+  - Halomonas → Vreelandella (12);
+  - Bifidobacterium → Bombiscardovia or Galliscardovia (19);
+  - Erythrobacter → Alteraurantiacibacter (10);
+  - Lactococcus → Pseudolactococcus (10).
+
+**D3 starts from split genera, not renamed ones.** The 1,354 synonym assignments, by
+whether the LTP label exists in GTDB at the matched rank:
+
+| LTP label at that rank | Assignments | Ambiguous |
+|---|---|---|
+| not in GTDB (renamed) | 1,001 | 1 |
+| in GTDB but polyphyletic (split) | 353 | 311 |
+
+- Every ambiguous genus-level synonym match starts from a genus GTDB has split. An NCBI
+  synonym of a split genus names just one piece of the split, often a small one.
+- ***Pseudomonas*** (304 records):
+  - the species don't match, because GTDB r232 places them in other genera
+    (*Aquipseudomonas fluorescens*);
+  - `Pseudomonas` is polyphyletic (`_M`, `_O`, `_P`, `_S`, `_T`);
+  - NCBI taxon 286 lists Chryseomonas and Serpens as synonyms, and GTDB keeps both as
+    monophyletic genera.
+
+  The GTDB genus of their type strains: Aquipseudomonas 258; no type-strain genome 31;
+  Stutzerimonas 4; Metapseudomonas 3; Chryseomonas 3; Pseudomonas 2; Aquipseudomonas
+  and Chryseomonas 1; Halopseudomonas 1; Azomonas 1. None is in Serpens.
+- ***Roseateles*** (7 records): NCBI taxon 93681 absorbed Kinneretia, Mitsuaria,
+  Paucibacter and Pelomonas. GTDB r232 splits Roseateles into 5 parts and Paucibacter
+  into 3, which leaves Kinneretia and Pelomonas as the monophyletic targets. The type
+  strains: Paucibacter_A 3, Roseateles 2, Paucibacter 1, Pelomonas 1. None is in
+  Kinneretia.
+- **Species synonyms are safe and genus synonyms aren't.** A species name is tied to its
+  type strain, so a species synonym names the same organism. A genus synonym is a
+  judgment about which species the genus contains, and GTDB often disagrees.
+
+**Still to check before relying on it:**
+- that each LTP 16S sits next to its type-strain genome in the GG2 tree, the independent
+  check (mismatched or contaminated 16S deposits exist);
+- the 59 records whose type-strain genomes disagree;
+- `qc_failed`'s metadata.
 
 ## 4. Architecture
 
@@ -223,6 +302,8 @@ STRUCT(domain, phylum, class, "order", family, genus, species,
 | `gtdb_lineage` | id (`G#########`), accession, subset, lineage, lin | M3 |
 | `ltp_lineage` | id, lineage, lin | M3 |
 | `polyphyly` | rank, taxon, is_poly | M4 |
+| `monophyletic` | rank, taxon, lin: each distinct GTDB lineage cut below the rank, for taxa that aren't polyphyletic | M4 |
+| `ltp_taxa` | id, rank, taxon: each LTP record's taxon at each rank it has | M4 |
 | `exact_candidates` | id, rank, method (`exact`/`ncbi_synonym`), lin, n_alternatives | M4 |
 | `exact_assignment` | id, rank, method, lin, n_alternatives | M4 |
 | `phylo_assignment` | id, rank, matched_gtdb_id, lin, n_alternatives | M5 |
@@ -250,7 +331,8 @@ STRUCT(domain, phylum, class, "order", family, genus, species,
 ### 4.6 Determinism and ambiguity
 
 - Every choice is a deterministic function of the inputs. Ties are broken by a stated
-  rule: the smallest lineage struct, then id.
+  rule: the smallest lineage struct, then id. The exact pass orders by the GG2 string
+  first, then the struct, so the choice can be read off the output (M4).
 - Wherever pltax chose arbitrarily, miintax records `n_alternatives > 1`. Until M9 decides
   the actual policy, the port keeps a single deterministic choice.
 - Provenance per LTP record:
@@ -932,7 +1014,8 @@ with the planned dialect written out as `read_csv` options:
 
 ### M4: Exact pass (faithful)
 
-*Plan: required (the set-based reformulation and how alternatives are counted).*
+*Status: done (2026-11-05); reviewed and approved. Plan: required (the set-based
+reformulation and how alternatives are counted).*
 
 - **Goal:** reproduce the exact and NCBI-synonym passes as set operations (Appendix A.3),
   choosing deterministically and counting alternatives.
@@ -953,6 +1036,335 @@ with the planned dialect written out as `read_csv` options:
 - **Exit:**
   - The unit tier is green.
   - Component parity: the LTP state after the exact pass equals pltax's, outside *A*.
+
+#### M4 plan
+
+Approved 2026-11-05.
+
+##### Context
+
+M4 ports pltax's exact pass (`ltp_into_gtdb_exact`, `pltax/pltax/_integrate.py` lines
+52–209), which runs in two steps:
+- each LTP record is matched to a GTDB lineage by its taxon value, from species up to
+  domain;
+- where no GTDB taxon matches exactly, it is matched through NCBI synonyms.
+
+pltax runs this as a loop over ranks and picks arbitrarily when there are several
+candidates. Those arbitrary picks are defects D1 and D3, and the cause of all 228
+unstable ids. miintax computes the same result with set operations, chooses
+deterministically, and records `n_alternatives`, so ambiguity is visible.
+
+**State when this plan was written** (2026-11-05):
+- branch `miintax` at `06b37bc`, "M3: Sources";
+- M0–M3 done and squashed;
+- 137 tests pass;
+- this plan's first step saves it into DESIGN.md before the context is compacted.
+
+**Spec:** DESIGN.md Appendix A.3 ("Exact pass") and the M4 section; determinism in §4.6;
+parity in §5.3; defects D1, D3 and D14 in §3.3.
+
+**Prototype result** (2026-11-05, an in-memory run of exactly the SQL below on pltax's
+component tables and the reference taxdump):
+- **Lineages:** outside A (the ids with `n_alternatives > 1`), they equal pltax's
+  `components/ltp_after_exact.parquet` for all 20,286 LTP records.
+- **Rank and method:** they equal pltax's processing messages. The only difference was a
+  NULL-versus-`''` artifact for the record with no messages.
+- **Assignments:** 18,928 exact, 3 of them ambiguous; 1,354 synonym, 312 of them
+  ambiguous; 4 records unassigned.
+- **A by rank and method:** |A| = 315, made of 311 genus synonyms, 2 genus exact, 1
+  species exact, and 1 species synonym.
+- **Unstable ids:** all 228 (`miintax-parity/unstable.primary.ids`) were assigned by
+  pltax in the exact pass, and all 228 are in A.
+- **Domains:** no GTDB lineage lacks a domain, which the equivalence argument in A.3
+  needs.
+- **D14:** the 2024-09-13 taxdump has rank `superkingdom`, not `domain`, so domain-level
+  synonyms never match. This is pinned.
+- **Speed:** the exact pass takes 0.4 s, with 186,062 candidates.
+
+##### Process (unchanged rules; see CLAUDE.md and DESIGN.md §2)
+
+0. **Before compaction** (right after this plan is approved):
+   - write this plan into DESIGN.md as "#### M4 plan" under M4, and set the status to
+     "plan approved";
+   - update memory (`miintax-migration.md`: next is M4 red; the plan is in DESIGN.md);
+   - commit `M4 plan: exact pass as set operations`;
+   - **stop** so the user can compact.
+1. **Red:**
+   - write the tests below;
+   - check that they fail for the right reason;
+   - commit `M4 red: …`;
+   - **stop** with a summary (Done / Verified / Problems / Deviations / Next).
+2. **Green:**
+   - implement;
+   - run all tiers and ruff;
+   - commit `M4 green: …`;
+   - **stop**.
+3. **Refactor:**
+   - clean up;
+   - record the result and deviations in DESIGN.md's M4 section;
+   - commit;
+   - **stop**.
+4. **Review:**
+   - run `/code-review medium 06b37bc..HEAD`;
+   - verify each finding, and fix with review red/green commits;
+   - then the user's review;
+   - squash into `M4: Exact pass` with a backup branch `m4-phases-backup`, and the status
+     set to done.
+
+Standing rules:
+- Prefer DuckDB.
+- Never `rm`, and never change an expected test value without permission.
+- No DESIGN section markers in code. Defect tags in tests are allowed:
+  - `# pltax defect D1: changes in M9`;
+  - `# pltax defect D3: changes in M9`;
+  - `# pltax defect D14: changes in M13`.
+- Test docstrings say what each test pins and why.
+
+##### Files
+
+| File | Change |
+|------|--------|
+| `miintax/exact.py` | new: `exact_pass(con)` and the SQL for each table below |
+| `tests/test_exact.py` | new: unit tier (no miint needed: `ncbi_names` is built by hand) |
+| `tests/test_parity_exact.py` | new: parity tier, also marked miint (it needs `load_ncbi`) |
+| `DESIGN.md` | §4.4 table contract (`monophyletic`, `ltp_taxa`); the M4 section plan, result and deviations |
+
+Reused:
+- `miintax.lineage`: `build_polyphyly`, `taxon_value`, `scrub_below`, `format_gg2`,
+  `FIELDS`, `LINEAGE_TYPE`, `parse_lineages`;
+- `miintax.constants.RANKS`;
+- `miintax.sql`: `literal`, `identifier`, `sample`;
+- `miintax.sources.load_ncbi`, in the parity test;
+- in tests: `tests/reference.py` (`from_pltax`, `assert_same_rows`), and the `con`,
+  `parity_file`, `parity_input` and `miint_extension` fixtures.
+
+##### Design: `miintax/exact.py`
+
+`exact_pass(con)` reads `gtdb_lineage(id, …, lin)`, `ltp_lineage(id, …, lin)` and
+`ncbi_names(taxid, name, name_class, rank)`. It creates the following tables, all kept
+for inspection.
+
+**Checks first**, each raising `ValueError` naming up to 5 ids via `sample`:
+- every GTDB lineage has a domain, which the equivalence argument in A.3 needs;
+- LTP ids are unique, since pltax's join validated 1:1.
+
+1. **`polyphyly`**: `build_polyphyly(con, "gtdb_lineage", "polyphyly")`, from M2.
+2. **`monophyletic(rank, taxon, lin)`**: for each rank r, the distinct rows of
+   `(r, taxon_value(lin, r), scrub_below(lin, r))` over all GTDB rows, keeping rows where
+   - the taxon is not NULL, and
+   - the taxon is `NOT IN (SELECT taxon FROM polyphyly WHERE rank = r AND is_poly AND
+     taxon IS NOT NULL)`.
+
+   This is pltax's `monophyletic_exact`, but keeping every distinct cut lineage rather
+   than an arbitrary row per taxon.
+3. **`ltp_taxa(id, rank, taxon)`**: `taxon_value(lin, r)` for each LTP record and rank,
+   where it is not NULL.
+4. **`exact_candidates(id, rank, method, lin, n_alternatives)`**: distinct
+   (id, rank, method, lin):
+   - `exact`: `ltp_taxa` joined to `monophyletic` on (rank, taxon);
+   - `ncbi_synonym`: `ltp_taxa t JOIN ncbi_names a ON a.name = t.taxon AND a.rank =
+     t.rank JOIN ncbi_names b ON b.taxid = a.taxid JOIN monophyletic m ON m.rank =
+     t.rank AND m.taxon = b.name`.
+     - The rank string is used literally, which is D14.
+     - All name classes count, and names match case-sensitively, as in pltax.
+   - `n_alternatives` is `count(*) OVER (PARTITION BY id, rank, method)`.
+   - Every candidate at every rank is kept, which M9's policy work can use.
+5. **`exact_assignment(id, rank, method, lin, n_alternatives)`**: per id, the candidates
+   at the winning (rank, method).
+   - The winner is the most specific rank, and at that rank `exact` before
+     `ncbi_synonym`. In SQL: `QUALIFY dense_rank() OVER (PARTITION BY id ORDER BY
+     list_position(RANKS, rank) DESC, method = 'ncbi_synonym') = 1`.
+   - `lin = first(lin ORDER BY format_gg2(lin), lin)`, so the chosen lineage is the
+     candidate whose GG2 string sorts first.
+   - `n_alternatives = count(DISTINCT lin)`.
+   - Unassigned LTP records have no row.
+6. **Logging:** the number assigned per rank and method (as pltax logged per rank), the
+   number ambiguous, and the number unassigned.
+
+The rank order comes from `RANKS`; its SQL list literal is built in Python.
+
+**Deviations, recorded in DESIGN.md at refactor:**
+- **The choice among alternatives** is "first by GG2 string, then struct". §4.6's
+  wording was "smallest lineage struct". This only affects ids in A, and M9 replaces it.
+- **`n_alternatives` counts distinct cut structs.** This is conservative: it can count
+  differences the output doesn't show, such as an infraspecific epithet.
+- **New intermediate tables** `monophyletic` and `ltp_taxa`, added to §4.4.
+
+##### Tests
+
+**`tests/test_exact.py`** (unit tier):
+
+Helpers:
+- `gtdb_lineage` and `ltp_lineage` are built with `parse_lineages` from
+  `(id, lineage string)`;
+- `ncbi_names` is built by hand: `CREATE TABLE ncbi_names (taxid BIGINT, name VARCHAR,
+  name_class VARCHAR, rank VARCHAR)` plus rows;
+- `assignment(con)` returns `{id: (rank, method, lin, n_alternatives)}`.
+
+Each test's docstring says what it pins.
+- **Port of pltax's `test_ltp_into_gtdb_exact`**, with fixtures from
+  `pltax/pltax/tests/test_integrate.py` `setUp`, written as untagged lineage strings:
+  - LTP:
+    - LA `dA;pA;cA;oA;fA;gA;gA sA`
+    - LB `dA;pB;cB;oB;fB;gB;gB sB`
+    - LC `…;fB;gC;gC sC`
+    - LD `…;fB;gC;gC sD`
+    - LE `…;oB;fX;gX;gX sX`
+  - GTDB:
+    - GA `dA;pXA;cA;oA;fA;gA;gA sA`
+    - GB `dA;pXB;cB;oB;fB;gB_A;gB_A sB`
+    - GC `…;fB;gC;gC sC_A`
+    - GD `…;gC;gC sC_B`
+    - GE `…;gC;gC sC_C`
+  - Expected (pltax's expected structs):
+    - LA: species `gA sA` under `pXA`;
+    - LB: species, with genus `gB` and genus suffix `A` kept;
+    - LC and LD: genus `gC`, species NULL;
+    - LE: order `oB`, family and below NULL.
+  - All of these have method `exact`.
+- **The lineage is cut below the matched rank:** every rank below it and its suffix are
+  NULL; the matched rank's suffix is kept.
+- **A polyphyletic label is excluded from the exact pass:** GTDB `gX` and `gX_A` make an
+  LTP `gX` match at family instead.
+- **D1** (`# pltax defect D1: changes in M9`): an Agathobacter-like case. GTDB has the
+  same species under `p__Bacillota` and under `p__Bacillota_A`. The LTP species gets
+  `n_alternatives = 2`, and `lin` is the alternative whose GG2 string sorts first.
+- **Counting:** two GTDB genomes with the same genus but different species give a
+  genus-level match with `n_alternatives = 1`, because cut lineages are compared.
+- **A single synonym match:** an LTP genus absent from GTDB, whose NCBI taxon has a
+  synonym that is a monophyletic GTDB genus, gets `ncbi_synonym` at genus, with 1
+  alternative.
+- **D3** (`# pltax defect D3: changes in M9`): a Pseudomonas-like case.
+  - LTP genus `Pseudomonas` is polyphyletic in GTDB (`Pseudomonas` and `Pseudomonas_E`).
+  - Its NCBI taxon's names include `Chryseomonas` and `Serpens`, both monophyletic GTDB
+    genera.
+  - Result: `ncbi_synonym` at genus, `n_alternatives = 2`.
+- **Precedence:**
+  - At one rank where both an exact and a synonym candidate exist, `exact` wins.
+  - A synonym at species beats an exact match at genus.
+- **D14** (`# pltax defect D14: changes in M13`): an NCBI domain taxon with rank
+  `superkingdom`, whose synonym is the GTDB domain. An LTP record matching only at domain
+  through that synonym stays unassigned, because the rank string `domain` is compared
+  literally.
+- **Synonyms of any name class count:** the LTP name is an NCBI `synonym` and the GTDB
+  name is the `scientific name`, as pltax used every class.
+- **NULL never matches:** an LTP record without a genus or species can't match there.
+- **Unassigned records** have no row in `exact_assignment`.
+- **Every candidate is kept:** `exact_candidates` holds candidates at all ranks, each
+  with its own `n_alternatives`.
+- **Checks:**
+  - a GTDB row without a domain makes `exact_pass` raise, naming its id;
+  - a duplicated LTP id raises.
+
+**`tests/test_parity_exact.py`** (parity and miint tiers, since it needs `load_ncbi`):
+- **Setup:**
+  - `gtdb_lineage` and `ltp_lineage` from pltax's components
+    (`components/gtdb_lineage.parquet`, `components/ltp_lineage.parquet`), as
+    `accession_greengenes2 AS id` with `from_pltax(...) AS lin`, which isolates M4 from
+    M3;
+  - `load_ncbi(con, parity_input("ncbi_taxdump"))`;
+  - `exact_pass(con)`.
+- **Comparison** with `components/ltp_after_exact.parquet`:
+  - pltax's struct is mapped to NULL when its domain is NULL (unassigned);
+  - rank and method are taken from the last processing message:
+    `nullif(regexp_extract(msg, 'Exact (\w+) match', 1), '')`, and the "using the same
+    NCBI tax ID" suffix means `ncbi_synonym`. Some records have "Unable to determine
+    NCBI tax ID" first, so only the last message counts;
+  - NULL means unassigned, on both sides;
+  - `assert_same_rows` over (id, lin, rank, method) for ids not in A.
+- **Unstable ids:** every id in `unstable.primary.ids` that pltax assigned in the exact
+  pass (all 228) has `n_alternatives > 1`.
+
+##### Verification
+
+```bash
+PY=~/miniconda3/envs/miintax/bin/python
+cd /Users/dtmcdonald/ResearchWork/2023/2023.07.31-new-gg2-taxonomy
+$PY -m pytest -p no:cacheprovider -q --rootdir pltax -c pltax/pyproject.toml pltax/tests   # unit
+MIINTAX_PARITY_DIR=$PWD/miintax-parity \
+MIINT_EXTENSION=/Users/dtmcdonald/ResearchWork/software/duckdb-miint/build/release/extension/miint/miint.duckdb_extension \
+  $PY -m pytest -p no:cacheprovider -q --rootdir pltax -c pltax/pyproject.toml pltax/tests  # all tiers
+cd pltax && ~/miniconda3/envs/miintax/bin/ruff check . && ~/miniconda3/envs/miintax/bin/ruff format --check .
+```
+- **Mutation checks**, run during green:
+  - making synonyms win over exact matches at the same rank must break parity;
+  - dropping the polyphyly exclusion must break parity.
+- **Expected counts**, recorded in DESIGN.md:
+  - 20,282 assigned and 4 unassigned;
+  - |A| = 315;
+  - all 228 unstable ids are in A.
+
+#### M4 result
+
+- **Red (2026-11-05):** 26 tests, 24 in `tests/test_exact.py` (unit tier) and 2 in
+  `tests/test_parity_exact.py` (parity and miint tiers). Both files failed only on the
+  missing module. With a stand-in `exact_pass` that did nothing, each test failed at its
+  own assertion, so the parity setup was shown to work before green.
+- **Green:**
+  - **Tests:** 163 pass on all tiers in about 19 s. The unit tier has 146 passed and 17
+    skipped with their reasons.
+  - **Component parity holds.** Outside the 315 ambiguous records, every LTP record gets
+    the lineage, rank and method pltax gave it in `ltp_after_exact`. All 228 unstable ids
+    are ambiguous.
+  - **Counts** match pltax's processing messages for every rank and method:
+    - 18,928 exact (3 ambiguous) and 1,354 synonym (312 ambiguous);
+    - 4 unassigned;
+    - *A* by rank and method: 311 genus synonym, 2 genus exact, 1 species exact,
+      1 species synonym.
+  - **Mutation checks:** letting a synonym beat an exact match at the same rank, or
+    dropping the polyphyly exclusion, each fail both parity tests, and the unit tests
+    aimed at them.
+  - **Speed:** 0.34 s on the full inputs, with 239,481 `monophyletic` rows, 141,719
+    `ltp_taxa` rows and 186,062 candidates.
+- **Refactor:**
+  - `lineage.each_rank` builds the per-rank `UNION ALL` for `build_polyphyly` and the
+    exact pass.
+  - §4.4, §4.6 and A.3 now describe what was built.
+  - CLAUDE.md notes that `con.sql()` fails while an `execute()` result is unfinished.
+- **Finding:** checking the exact pass against GTDB's classification of the same type
+  strains found D16, and showed that D3 starts from genera GTDB has split (§3.4). Q11
+  has a proposal for M9.
+- **Deviations from the plan:**
+  - **Choice among alternatives:** by GG2 string, then struct, where §4.6 said "the
+    smallest lineage struct". This affects only ids in *A*, and M9 replaces it.
+  - **`n_alternatives` counts distinct cut structs,** so a difference the output doesn't
+    show, such as an infraspecific epithet, still counts. A test pins this.
+  - **New tables:** `monophyletic` and `ltp_taxa` (§4.4).
+  - **Cut-below test:** it checks that the suffixes above the matched rank are kept and
+    everything below is NULL. The plan said the matched rank's own suffix is kept, which
+    the exact pass can't show outside one species-level quirk: a label with a suffix is
+    polyphyletic, so it is never matched.
+  - **Extra tests:**
+    - two lineages that format the same still count as two alternatives;
+    - names match case-sensitively;
+    - the tables keep their columns;
+    - D14's test also runs with the rank named `domain`, to show the rank string decides.
+  - **Pinned counts:** the parity tests pin the counts above, as well as DESIGN.md.
+  - **Error messages:** `gtdb_lineage: lineages without a domain: <ids>` and
+    `ltp_lineage: duplicate ids: <ids>`.
+  - **Parity setup:** each parity test loads the taxdump itself, about 4 s each. Sharing
+    it would need module-scoped versions of the tier fixtures in `conftest.py`.
+- **`/code-review` (medium):** 6 findings, each verified against the code and the
+  reference data.
+  - **Fixed, with tests:**
+    - The synonym path reached a record's own name, so `exact_candidates` listed every
+      exact match a second time as `ncbi_synonym`: 79,435 of 186,062 rows on the
+      reference. The record's own name is now left out; `exact_candidates` has 106,627
+      rows. Assignments and parity are unchanged. One expected value in
+      `test_every_candidate_is_kept` changed, with the user's permission.
+    - pltax took a taxon's other names only at the rank being matched; the port took
+      them at any rank. `load_ncbi` gives every name its node's rank, so the reference
+      can't show a difference (no taxid has two ranks), but the filter now matches
+      pltax.
+    - An LTP record without an id was accepted, where pltax's join dropped it silently.
+      It is now refused.
+  - **Fixed without a test,** no behavior change: `exact_assignment` takes
+    `n_alternatives` from `exact_candidates` instead of counting again.
+  - **Documented, not changed:** species polyphyly is keyed on the whole epithet but
+    species are matched on its first token. This is faithful to pltax and can't happen
+    with GTDB data (A.3).
+  - **Dismissed:** computing each rank's position per row is cheap (the pass takes
+    0.32 s), and a precomputed column would change the tables' contract.
 
 ### M5: Polyphyletic pass (faithful)
 
@@ -1024,8 +1436,9 @@ with the planned dialect written out as `read_csv` options:
 invariant report and a `diff` against the previous milestone, with every changed record
 explained.*
 
-- **M9 Ambiguity policy** (D1, D3): what to do when there is more than one candidate
-  (Q11).
+- **M9 Ambiguity policy** (D1, D3, D16): what to do when there is more than one
+  candidate (Q11). The evidence in §3.4 points to the type strain's genome as the main
+  evidence, which goes beyond choosing among candidates.
 - **M10 qc_failed policy** (D1's source, D11): how much `qc_failed` lineages count, and
   whether domain-only records are kept (Q12).
 - **M11 Consensus parent for polyphyletic genera** (D2, D9). Decided: assign GTDB's
@@ -1088,7 +1501,7 @@ explained.*
 | Q8 | M6 | Write parquet of the taxonomy and provenance tables as well as the TSVs? Keep the database file by default? |
 | Q9 | M6/M7 | Keep the internal base-plus-suffix struct, or store full labels internally after the port? |
 | Q10 | M8 | When an invariant is violated, should the build fail or report? |
-| Q11 | M9 | Policy for ambiguous matches: reject and fall through, choose by the tree, or take what the alternatives have in common? |
+| Q11 | M9 | Policy for ambiguous matches: reject and fall through, choose by the tree, or take what the alternatives have in common? **Proposal (2026-11-05, from §3.4):** where the record's type strain has a genome in GTDB (84% of LTP 10_2024), take GTDB's lineage for it, keeping only the ranks its type-strain genomes agree on; otherwise an exact species match; otherwise the tree; genus-level names and synonyms last, if at all. Where candidates disagree, keep only the ranks they share. This changes the main evidence, not only how ties are broken, so M9 may need to be split. It needs `gtdb_type_designation_ncbi_taxa` and `ncbi_species_taxid` from the GTDB metadata, which `gtdb_raw` doesn't keep. |
 | Q12 | M10 | Policy for `qc_failed`, and whether to keep GTDB records that have only a domain? |
 | Q13 | M12 | What does "nearest" mean: shortest path in the tree, or the smallest enclosing clade (what pltax effectively does)? |
 | Q14 | M14 | Pin a miint version (community release or local build)? |
@@ -1143,20 +1556,26 @@ For rank *i* (domain = 1 … species = 7):
   polyphyletic if any row has a suffix. At species the label is
   `genus_base || ' ' || epithet`, using the full epithet, and the suffix considered is the
   species suffix only.
+  - The taxon value uses only the epithet's first token, so a species whose epithet has
+    a space (`sA subsp. x_B`) is polyphyletic under one key but matched under another, and
+    its suffix doesn't exclude it. GTDB epithets have no spaces (none in r232), so this
+    can't happen with GTDB data. The port keeps it.
 - **Monophyletic candidates** at a rank: GTDB rows (bac120, ar53 and qc_failed, whether
   or not they are in the tree) whose taxon value is not polyphyletic. pltax keeps an
-  arbitrary row for each taxon value. The port keeps the smallest lineage after cutting
-  below the rank, and counts the distinct cut lineages as `n_alternatives`.
+  arbitrary row for each taxon value. The port keeps every distinct lineage after cutting
+  below the rank (`monophyletic`), and counts them as `n_alternatives`.
 - **Exact match:** the LTP taxon value equals a monophyletic taxon value. The record gets
   that GTDB lineage with every rank below the matched rank (and its suffix) set to NULL.
 - **Synonym match**, tried only when there is no exact match at the rank:
   1. Find NCBI taxa whose node rank equals the rank name literally and which have any
      name, of any class, equal to the LTP taxon value.
-  2. Take every name of those taxa.
+  2. Take every name of those taxa at that rank. The port leaves out the record's own
+     name: it can only find the exact match again, which pltax had already ruled out.
   3. Keep the names that equal a monophyletic taxon value.
 
-  pltax takes an arbitrary match. The port takes the smallest and records
-  `n_alternatives`.
+  pltax takes an arbitrary match. The port takes the one whose GG2 string sorts first,
+  then the smallest struct, and records `n_alternatives`. This rule also applies to
+  several exact matches.
 - **Why a set-based version gives the same result.** pltax loops from species up to
   domain. A record takes part at a rank only if it hasn't matched yet, which pltax checks
   as "domain is NULL". A record's candidates at a rank depend only on its own taxon value
