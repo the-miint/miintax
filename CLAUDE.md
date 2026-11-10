@@ -31,7 +31,9 @@ any work.
 6. Work happens on branch `miintax`, which merges into `main` after M7.
 
 During the faithful port (M2–M6), reproduce pltax's behavior, defects included. Mark a
-test that pins a defect like `# pltax defect D5: changes in M12`.
+test that pins a defect like `# pltax defect D6: changes in M13`. The exception is the
+polyphyletic pass (M5b): there the user chose correctness over parity, and every
+difference from pltax is explained (DESIGN.md §3.5).
 
 ## Environment and commands
 
