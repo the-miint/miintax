@@ -356,12 +356,15 @@ miintax/
   exact.py        exact pass and NCBI-synonym pass
   tree.py         loading and checking the tree table
   phylo.py        polyphyletic pass, on miint's nearest-genome search; ltp_assignment
-  output.py       assignments, primary and secondary, TSV writer, provenance
-  cli.py          `miintax build` (later `check` and `diff`)
+  output.py       taxonomy tables (primary and secondary), provenance, TSV writer
+  build.py        build(): runs the stages in order, from the inputs to the outputs
+  cli.py          `miintax build`, on argparse (later `check` and `diff`)
 tests/
   conftest.py     fixtures for each tier (§5.1)
   reference.py    the parity reference, checked against manifest.json and SHA256SUMS
-  pass_inputs.py  pltax's test records, and builders for the passes' input tables
+  pass_inputs.py  pltax's test records and tree, builders for the passes' input tables,
+                  and a runner for the passes
+  input_files.py  writers for small input files: GTDB TSVs, LTP csv, taxdump .dmp
   test_*.py
 DESIGN.md  CLAUDE.md  README.md  pyproject.toml
 ```
@@ -375,7 +378,7 @@ creates views for them: `gtdb_tips` and `ltp_tips` (the GTDB and LTP ids that ar
 tips) and `phylo_label_tips` (the tips carrying a placed record's label).
 
 **Internal lineage struct.** This copies pltax's struct so the port can be checked against
-it. Whether to keep it after M7 is Q9.
+it. It is kept through M7 (Q9, decided in M6).
 
 ```
 STRUCT(domain, phylum, class, "order", family, genus, species,
@@ -405,8 +408,8 @@ STRUCT(domain, phylum, class, "order", family, genus, species,
 | `phylo_candidates` | rank, id, taxon, gtdb_id, gtdb_taxon, accepted | M5b |
 | `phylo_assignment` | id, rank, matched_gtdb_id, lin, n_alternatives | M5b |
 | `ltp_assignment` | id, lin, method, rank, n_alternatives, matched_gtdb_id | M5b |
-| `taxonomy_primary`, `taxonomy_secondary` | id, domain, phylum, class, "order", family, genus, species, strain, lineage | M6 |
-| `provenance` | id, source (`ltp`/`gtdb`), method, rank, n_alternatives, matched_gtdb_id | M6 |
+| `taxonomy_primary`, `taxonomy_secondary` | id, domain, phylum, class, "order", family, genus, species, strain, lineage: the records written to the two TSVs | M6 |
+| `provenance` | id, source (`ltp`/`gtdb`), method, rank, n_alternatives, matched_gtdb_id: one row per distinct id in `taxonomy_primary`; NULLs for GTDB records | M6 |
 
 ### 4.5 Output contract
 
@@ -417,13 +420,16 @@ STRUCT(domain, phylum, class, "order", family, genus, species,
   - `species` as the binomial (`Agathobacter faecis`);
   - NULL where a rank is absent; `strain` is always NULL.
 
-  They also have `id` and a formatted `lineage` column; the format of `lineage` is Q7.
+  They also have `id` and a formatted `lineage` column, in GG2's format
+  (`d__X; p__Y; …; s__Genus epithet`), the string the TSVs carry (Q7, decided in M6).
 - **Legacy files**, consumed by today's tax2tree: `<prefix>.primary.tsv` and
   `<prefix>.secondary.tsv`.
   - Each line is `id<TAB>d__X; p__Y; c__…; s__Genus epithet`, with no header.
   - Rows are sorted by lineage, then id.
   - Byte-for-byte compatible with pltax apart from the order of tied rows (D10).
-- **Provenance** for every record (§4.6). Whether it is also written to a file is Q8.
+- **Provenance** for every record (§4.6), in the database only (Q8, decided in M6).
+- **The database** is kept, by default at `<prefix>.duckdb`. It holds every stage, the
+  taxonomy tables and provenance. No parquet is written (Q8).
 
 ### 4.6 Determinism and ambiguity
 
@@ -450,10 +456,14 @@ STRUCT(domain, phylum, class, "order", family, genus, species,
   | `--ltp` | |
   | `--ltp-release LTP_MM_YYYY` | instead of `--ltp`: that LTP release's csv, downloaded once |
   | `--taxdump` | a `.tar.gz` or an extracted directory; omitted, miint's current dump |
-  | `--tree` | Newick only (Q6) |
-  | `--output PREFIX` | |
-  | `--database PATH` | default `PREFIX.duckdb` |
+  | `--tree` | Newick only (Q6); required |
+  | `--output PREFIX` | required; its directory must exist |
+  | `--database PATH` | default `PREFIX.duckdb`; `:memory:` keeps nothing; an existing file is refused |
   | `--miint-extension PATH` | |
+
+  Exactly one GTDB source and one LTP source are given; `--gtdb-qc-failed` comes only
+  with `--gtdb-metadata`. An argument error exits 2. A failure during the build prints
+  `miintax: error: …` and exits 1, leaving a partial database as it is.
 
   A release shortcut (`--gtdb-release R`, `--ltp-release LTP_MM_YYYY`) downloads its
   files once into the miintax cache (`$MIINTAX_CACHE_DIR`, else
@@ -526,12 +536,36 @@ pins a pltax defect says so and names the milestone that changes it.
 
 - **Reference:** `../miintax-parity/`, holding two pltax runs on identical inputs plus
   `manifest.json` and `README.md`.
-- **Definition** (M6 exit). Let *U* be pltax's unstable ids (ids that differ between ref1
-  and ref2), and *A* be the ids miintax flags with `n_alternatives > 1`. Then:
-  1. Every primary and secondary line for an id outside *U* ∪ *A* is identical to ref1.
-  2. The id sets match outside *U* ∪ *A*.
+- **Definition** (M6 exit; amended in M6's plan, 2026-11-10). Let:
+  - *U* be pltax's unstable ids, those that differ between ref1 and ref2
+    (`unstable.{primary,secondary}.ids`);
+  - *A* be the ids miintax flags as ambiguous: `n_alternatives > 1` in
+    `exact_assignment` **or** in `ltp_assignment`. The exact pass's flag counts too,
+    because M5b's review moved 7 unstable records (Pseudomonas 5, Roseateles 2) from an
+    ambiguous genus synonym to the tree, which leaves their final `n_alternatives` at 1;
+  - *P* be the LTP ids outside *A* whose final `(lin, rank, method)` differs from
+    pltax's final state (`components/ltp_after_polyphyletic.parquet`). These are the
+    polyphyletic pass's differences by decision, each in one of M5b's explained
+    categories (§3.5, pinned by `test_parity_phylo`).
+
+  Then, for both files:
+  1. Every line for an id outside *U* ∪ *A* ∪ *P* is byte-identical to ref1's.
+  2. The id sets match outside *U* ∪ *A* ∪ *P*.
   3. *U* ⊆ *A*. Every place pltax was unstable must be one miintax recognizes as
      ambiguous; otherwise we haven't found the source of the instability.
+
+  M6's prototype measured |*A*| = 351 (315 from the exact pass, 344 final) and |*P*| =
+  569, and *U* ⊆ *A* for both files:
+
+  | File | miintax | ref1 | Excluded ids, miintax / ref1 | Kept lines, byte-equal |
+  |---|---|---|---|---|
+  | primary | 29,625 | 29,625 | 836 / 836 | 28,789 |
+  | secondary | 4,944 | 4,897 | 821 / 774 | 4,123 |
+
+  The secondary file's 47 extra lines are all for ids in *P*: where the tree conflicts
+  with a record's name, its lineage is cut above genus, and the secondary fill
+  completes it. Lines are compared as sets, since ref1 orders tied lineages
+  arbitrarily (D10).
 - **Component parity** applies the same definition to intermediate tables. It uses a
   one-time dump of pltax's intermediate tables taken from a third pltax run (§6, M0).
 
@@ -1899,7 +1933,8 @@ the code, miint and the reference data.
 
 ### M6: Outputs, CLI, end-to-end parity
 
-*Plan: required (output contract, CLI).*
+*Status: plan approved (2026-11-10). Plan: required (output contract, CLI). The approved
+plan is below.*
 
 - **Goal:** produce the primary and secondary tables and TSVs, the provenance table and
   `miintax build`, and meet the parity definition in §5.3.
@@ -1913,7 +1948,134 @@ the code, miint and the reference data.
 - **Exit:**
   - Parity holds with zero unexplained differences.
   - Runtime and memory recorded; pltax took 56–76 s and 4.2–4.5 GB.
-- **Questions:** Q7 (`lineage` format), Q8 (extra outputs), Q9 (internal struct).
+- **Decided (2026-11-10):**
+  - **Q7:** the taxonomy tables' `lineage` is GG2's `d__X; p__Y; …`, from `format_gg2`,
+    the string the TSVs carry.
+  - **Q8:** `miintax build` writes the two TSVs and keeps the database, by default
+    `<prefix>.duckdb`, with every stage, the taxonomy tables and provenance.
+    `--database :memory:` keeps nothing. No parquet.
+  - **Q9:** the internal base-plus-suffix struct stays through M7.
+  - **Parity:** *P* is excluded and *A* widened (§5.3).
+
+#### M6 plan
+
+##### Measured by a prototype
+
+In memory, on the reference inputs: the raw `../gtdb-r232/` directory, `ltp_csv`,
+`ncbi_taxdump` and the tree, through `load_gtdb`, `load_ltp`, `load_ncbi`, `load_tree`,
+`exact_pass`, `phylo_pass` and the outputs below.
+- **Cost:** 10.4 s and a 2.95 GB peak RSS (`/usr/bin/time -l`), against pltax's 56–76 s
+  and 4.2–4.5 GB.
+- **Parity:** the numbers in §5.3.
+- **Order:** DuckDB's `ORDER BY lineage, id` equals a byte sort. ref1 is byte-sorted by
+  lineage only; within tied lineages its order differs from id order on 8,653 primary
+  and 48 secondary lines (D10).
+- **ref1's format:** `id\tlineage\n`, with no header, no quotes and a final newline;
+  12,002 GTDB lines and 17,623 LTP lines, which matches the 17,623 LTP records in the
+  tree.
+
+##### `miintax/output.py`
+
+- **`build_outputs(con)`** reads `ltp_assignment`, `gtdb_lineage`, `ltp_lineage` and
+  `tree`, and creates three tables.
+  - **`taxonomy_primary`** (`id, domain, phylum, class, "order", family, genus, species,
+    strain, lineage`):
+    - LTP records with `ltp_assignment.lin` (NULL if unassigned), UNION ALL GTDB records
+      with `gtdb_lineage.lin`, restricted to tree tips;
+    - rank columns from `bare_names(lin)`; `strain` is `NULL::VARCHAR`; `lineage` is
+      `format_gg2(lin)`;
+    - an unassigned LTP tip's lineage is `d__; p__; c__; o__; f__; g__; s__`, as pltax
+      wrote it. None are tips in the reference;
+    - a GTDB id with two rows gives two rows, as in pltax (D12, M8).
+  - **`taxonomy_secondary`**, the same columns, is pltax's fill (A.6):
+    1. LTP records whose final lin is NULL or has a NULL rank;
+    2. each NULL rank filled with the base name from `ltp_lineage.lin`. The `*_poly`
+       fields of `ltp_assignment.lin` are kept, so a filled rank gets no suffix;
+    3. kept only if all seven ranks are set;
+    4. restricted to tree tips.
+  - **`provenance(id, source, method, rank, n_alternatives, matched_gtdb_id)`:** one row
+    per distinct id in `taxonomy_primary`. LTP rows (`source = 'ltp'`) come from
+    `ltp_assignment`; GTDB rows have `source = 'gtdb'` and NULLs.
+- **`write_tsv(con, table, path)`:**
+  - `COPY (SELECT id, lineage FROM table ORDER BY lineage, id) TO path` as tab-separated
+    csv with no header;
+  - raises `ValueError` first, naming the ids, if an id or lineage holds a tab, a
+    newline or `"`, since tax2tree can't read quoted fields.
+- **`write_outputs(con, prefix)`** writes `<prefix>.primary.tsv` and
+  `<prefix>.secondary.tsv`, and logs their line counts.
+
+##### `miintax/build.py`
+
+`build(con, *, tree, gtdb_metadata=(), gtdb_qc_failed=None, gtdb_release=None, ltp=None,
+ltp_release=None, taxdump=None, cache_dir=None)`:
+- raises `ValueError` unless exactly one of `gtdb_metadata` and `gtdb_release` is
+  given, `gtdb_qc_failed` comes only with `gtdb_metadata`, and exactly one of `ltp` and
+  `ltp_release` is given;
+- runs `load_gtdb` or `load_gtdb_release`, `load_ltp` or `load_ltp_release`,
+  `load_ncbi`, `load_tree`, `exact_pass`, `phylo_pass` and `build_outputs`, in that
+  order, and logs the total time.
+
+`miintax/__init__.py` exports `connect` and `build`.
+
+##### `miintax/cli.py`
+
+`main(argv=None)` returns an exit code. argparse, with the subcommand `build` and the
+options in §4.7.
+- **Argument errors** go through `parser.error` (exit 2): both or neither GTDB source;
+  `--gtdb-qc-failed` without `--gtdb-metadata`; both or neither LTP source; an existing
+  database file ("remove it or pass --database"); an output directory that doesn't
+  exist.
+- **A failure during the build** (`ValueError`, `MiintUnavailable`, `FileNotFoundError`,
+  `duckdb.Error`) prints `miintax: error: …` and exits 1.
+- Logging at INFO to stderr.
+- `pyproject.toml`: `[project.scripts] miintax = "miintax.cli:main"`.
+
+##### Tests
+
+**Infrastructure,** with no expected values changed:
+- `PLTAX_TREE` and the pass runner move from `test_phylo.py` to `tests/pass_inputs.py`;
+- `pltax_final()` moves from `test_parity_phylo.py` to `tests/reference.py`;
+- `write_tsv`, `write_ltp` and `write_dmp` move from `test_sources.py` and
+  `test_releases.py` to a new `tests/input_files.py`.
+
+**`tests/test_output.py`** runs pltax's test records through the passes on `PLTAX_TREE`
+(`gd=0.01`). Final state: LA and LB species, exact; LC species, phylogenetic,
+`gC sC_B`; LD genus, exact; LE order, exact.
+- **Primary:** LTP and GTDB lines, tree tips only; a tree without LE and GE drops both.
+- **Secondary fill:** LE, cut at order, gets `f__fX; g__gX; s__gX sX` from LTP with no
+  suffixes; LD gets `s__gC sD`; complete records are absent; a record whose LTP lineage
+  can't complete the fill is dropped.
+- **Taxonomy tables:** the exact columns; GB's row is `gB_A` / `gB_A sB`, `strain`
+  NULL, `lineage` equal to `format_gg2`.
+- **TSV bytes:** the whole primary file, written out in the test: `id\tlineage\n`, no
+  header or quotes, ordered by lineage then id, tied lineages (GA, LA) by id. An empty
+  table gives an empty file; a lineage holding a tab raises.
+- **Provenance:** its columns, and the rows for LC (phylogenetic, GD), LD (exact) and a
+  GTDB id.
+- **`build()`** on tiny input files creates every table; `write_outputs` writes both
+  files.
+
+**`tests/test_cli.py`:** each argument error exits 2 with its message; `build --help`
+exits 0; a tiny end-to-end `main([...])` exits 0 and writes both TSVs and a database
+holding `taxonomy_primary`; `python -m miintax.cli build --help` runs in a subprocess.
+
+**`tests/test_parity_build.py`** (parity tier): `build()` on the raw reference inputs,
+then `write_outputs` into `tmp_path`. One test per file compares byte lines with ref1
+under §5.3's definition and pins the numbers there, with |*A*| = 351 and |*P*| = 569.
+
+At red both new modules fail to import; each test is run once against a stand-in from
+the scratchpad to show it fails at its own assertion.
+
+##### Green, refactor, review
+
+- **Green:** `output.py`, `build.py`, `cli.py`, `__init__` and the script; reinstall
+  editable; run all tiers; time `miintax build` on the reference inputs. Mutation
+  checks: suffixes filled in the secondary, no restriction to tips, sorting by lineage
+  only, quoting.
+- **Refactor:** tidy; an M6 result section (runtime, memory, parity, deviations); A.6;
+  the `miintax build` command in CLAUDE.md.
+- **Review:** `/code-review medium` on the milestone diff, then the user's review, then
+  the squash into `M6: Outputs, CLI, end-to-end parity` with `m6-phases-backup`.
 
 ### M7: Retire pltax
 
@@ -2010,9 +2172,9 @@ explained.*
 | Q4 | M1 | **Decided:** Python 3.12 or later. |
 | Q5 | M3 | **Decided:** explicit paths, plus release shortcuts that download once into a cache. Tests mock the network (M3 plan). |
 | Q6 | M3 | **Decided:** Newick only. |
-| Q7 | M6 | Format of the `lineage` column: miint's `d__X;p__Y` or GG2's `d__X; p__Y`? |
-| Q8 | M6 | Write parquet of the taxonomy and provenance tables as well as the TSVs? Keep the database file by default? |
-| Q9 | M6/M7 | Keep the internal base-plus-suffix struct, or store full labels internally after the port? |
+| Q7 | M6 | **Decided (2026-11-10):** GG2's `d__X; p__Y`, the string the TSVs carry (`format_gg2`). |
+| Q8 | M6 | **Decided (2026-11-10):** no parquet. `miintax build` writes the two TSVs and keeps the database, by default `<prefix>.duckdb`; `--database :memory:` keeps nothing. |
+| Q9 | M6/M7 | **Decided (2026-11-10):** keep the internal base-plus-suffix struct through M7. |
 | Q10 | M8 | When an invariant is violated, should the build fail or report? |
 | Q11 | M9 | Policy for ambiguous matches: reject and fall through, choose by the tree, or take what the alternatives have in common? **Proposal (2026-11-05, from §3.4):** where the record's type strain has a genome in GTDB (84% of LTP 10_2024), take GTDB's lineage for it, keeping only the ranks its type-strain genomes agree on; otherwise an exact species match; otherwise the tree; genus-level names and synonyms last, if at all. Where candidates disagree, keep only the ranks they share. This changes the main evidence, not only how ties are broken, so M9 may need to be split. It needs `gtdb_type_designation_ncbi_taxa` and `ncbi_species_taxid` from the GTDB metadata, which `gtdb_raw` doesn't keep. |
 | Q12 | M10 | Policy for `qc_failed`, and whether to keep GTDB records that have only a domain? |
