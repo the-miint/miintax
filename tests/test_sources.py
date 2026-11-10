@@ -7,13 +7,13 @@ import logging
 import duckdb
 import pytest
 
+from miintax.db import connect
 from miintax.sources import (
     g_accession,
     load_gtdb,
     load_ltp,
     load_ncbi,
     ncbi_names_query,
-    read_table,
 )
 
 BAC = (
@@ -68,78 +68,24 @@ def test_g_accession(con, accession, expected):
     assert con.execute(sql, [accession]).fetchone()[0] == expected
 
 
-# --- reading one input -----------------------------------------------------------------
-
-
-def test_read_table_normalizes_column_names(con, tmp_path):
-    """qc_failed's header says 'Accession' and 'GTDB taxonomy' where the metadata files
-    say 'accession' and 'gtdb_taxonomy'. pltax lowercased names and replaced spaces with
-    '_', so both read the same way."""
-    path = write_tsv(
-        tmp_path / "qc.tsv",
-        ["Accession", "GTDB taxonomy", "NCBI species"],
-        [["a", "b", "c"]],
-    )
-    assert columns(con, read_table(con, str(path))) == [
-        "accession",
-        "gtdb_taxonomy",
-        "ncbi_species",
-    ]
-
-
-def test_read_table_honours_quotes(con, tmp_path):
-    """The dialect is explicit and is polars': '"' quotes a field, which may then hold a
-    tab, and '""' inside it is a literal quote. The raw r232 files read this way equal
-    pltax's caches."""
-    path = tmp_path / "q.tsv"
-    path.write_text('accession\tnote\na\t"x\ty"\nb\t"say ""hi"""\n')
-    query = f"SELECT note FROM ({read_table(con, str(path))}) ORDER BY accession"
-    assert rows(con, query) == [("x\ty",), ('say "hi"',)]
-
-
-def test_read_table_reads_gzip(con, tmp_path):
-    """GTDB publishes its metadata as .tsv.gz."""
-    path = write_tsv(
-        tmp_path / "m.tsv.gz", ["accession", "gtdb_taxonomy"], [["a", BAC]]
-    )
-    assert rows(con, read_table(con, str(path))) == [("a", BAC)]
-
-
-def test_read_table_reads_parquet(con, tmp_path):
-    """pltax's caches, and miintax's, are parquet. Their column names are normalized
-    the same way."""
-    path = tmp_path / "m.parquet"
-    con.execute(
-        f"""COPY (SELECT 'a' AS "Accession", 'x' AS "GTDB taxonomy")
-            TO '{path}' (FORMAT parquet)"""
-    )
-    assert columns(con, read_table(con, str(path))) == ["accession", "gtdb_taxonomy"]
-
-
-def test_read_table_keeps_text_as_text(con, tmp_path):
-    """Nothing is inferred from text: a value like 0012 stays '0012'."""
-    path = write_tsv(tmp_path / "m.tsv", ["accession", "ncbi_taxid"], [["a", "0012"]])
-    query = f"SELECT ncbi_taxid, typeof(ncbi_taxid) FROM ({read_table(con, str(path))})"
-    assert rows(con, query) == [("0012", "VARCHAR")]
-
-
 # --- GTDB ------------------------------------------------------------------------------
 
 
 def gtdb_files(tmp_path, bacteria=(("GB_GCA_000000003.1", ACTINO),)):
-    """qc_failed (with its own header style), ar53 and bac120 inputs."""
+    """qc_failed (with its own header style), ar53 and bac120 inputs, under GTDB's
+    file names: miint tells a metadata file's domain from its name."""
     qc = write_tsv(
-        tmp_path / "qc_failed.tsv",
+        tmp_path / "qc_failed_r232.tsv",
         ["Accession", "GTDB taxonomy", "NCBI species"],
         [["GCA_000000001.1", ACTINO, "s__G s"]],
     )
     ar53 = write_tsv(
-        tmp_path / "ar53.tsv.gz",
+        tmp_path / "ar53_metadata_r232.tsv.gz",
         ["accession", "gtdb_taxonomy"],
         [["RS_GCF_000000002.1", ARC]],
     )
     bac120 = write_tsv(
-        tmp_path / "bac120.tsv.gz",
+        tmp_path / "bac120_metadata_r232.tsv.gz",
         ["accession", "gtdb_taxonomy"],
         [list(row) for row in bacteria],
     )
@@ -148,8 +94,8 @@ def gtdb_files(tmp_path, bacteria=(("GB_GCA_000000003.1", ACTINO),)):
 
 def test_load_gtdb_unions_the_inputs_with_their_subsets(con, tmp_path):
     """GTDB's records are qc_failed plus the archaeal and bacterial metadata. The subset
-    is 'failed' for qc_failed rows, and the domain for the others, so the qc_failed
-    policy (M10) can find them."""
+    is 'failed' for qc_failed rows, and the domain for the others, so a later policy
+    for qc_failed's stale taxonomy can find them."""
     metadata, qc_failed = gtdb_files(tmp_path)
     load_gtdb(con, metadata, qc_failed)
     assert sorted(rows(con, "SELECT accession, subset FROM gtdb_raw")) == [
@@ -181,18 +127,44 @@ def test_an_unexpected_domain_raises(con, tmp_path):
 
 def test_a_missing_column_raises(con, tmp_path):
     """An input without accession or gtdb_taxonomy fails, naming the file."""
-    bad = write_tsv(tmp_path / "bad.tsv", ["acc", "gtdb_taxonomy"], [["a", BAC]])
-    with pytest.raises(ValueError, match=r"bad\.tsv.*accession"):
+    bad = write_tsv(
+        tmp_path / "bac120_metadata_r232.tsv", ["acc", "gtdb_taxonomy"], [["a", BAC]]
+    )
+    with pytest.raises(ValueError, match=r"bac120_metadata_r232\.tsv.*accession"):
         load_gtdb(con, [str(bad)])
+
+
+def test_a_metadata_file_not_named_for_a_domain_raises(con, tmp_path):
+    """GTDB's metadata comes as bac120_* and ar53_* files, and miint, which reads them,
+    tells the domain from the name. Any other name fails, naming the file."""
+    other = write_tsv(
+        tmp_path / "metadata.tsv", ["accession", "gtdb_taxonomy"], [["a", BAC]]
+    )
+    with pytest.raises(ValueError, match=r"metadata\.tsv"):
+        load_gtdb(con, [str(other)])
+
+
+def test_a_release_directory_reads_like_its_files(con, tmp_path):
+    """A directory holding one release's files, such as a copy of GTDB's release or
+    miint's cache of it, can be given for both the metadata and qc_failed. It gives the
+    same tables as the files given one by one."""
+    metadata, qc_failed = gtdb_files(tmp_path)
+    load_gtdb(con, [str(tmp_path)], str(tmp_path))
+    by_directory = sorted(rows(con, "SELECT * FROM gtdb_lineage"), key=str)
+    with connect() as other:
+        load_gtdb(other, metadata, qc_failed)
+        assert by_directory == sorted(
+            rows(other, "SELECT * FROM gtdb_lineage"), key=str
+        )
 
 
 def test_an_html_page_given_as_metadata_raises(con, tmp_path):
     """A web server can answer a dead download URL with an HTML page and status 200, as
     LTP's old URL now does. Read as GTDB metadata, it fails instead of loading
     nonsense."""
-    page = tmp_path / "page.tsv"
+    page = tmp_path / "bac120_metadata_r232.tsv"
     page.write_text("<!doctype html>\n<html lang='en'>\n</html>\n")
-    with pytest.raises(ValueError, match=r"page\.tsv"):
+    with pytest.raises(ValueError, match=r"bac120_metadata_r232\.tsv"):
         load_gtdb(con, [str(page)])
 
 

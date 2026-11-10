@@ -19,6 +19,9 @@ from miintax.sql import identifier, literal
 POLY = {rank: f"{rank}_poly" for rank in RANKS}
 FIELDS = (*RANKS, *POLY.values())
 
+# The ranks as an SQL list, most general first: list_position gives specificity.
+RANK_LIST = "[" + ", ".join(literal(rank) for rank in RANKS) + "]"
+
 # The internal lineage struct: base labels by rank, then each rank's suffix.
 LINEAGE_TYPE = "STRUCT(" + ", ".join(f'"{name}" VARCHAR' for name in FIELDS) + ")"
 

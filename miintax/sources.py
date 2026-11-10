@@ -1,8 +1,9 @@
 """Reading the inputs: GTDB metadata and qc_failed, LTP and NCBI names, by path or URL,
-plus release shortcuts that read GTDB's and LTP's files once into a parquet cache.
+plus release shortcuts that download GTDB's and LTP's files once into a cache.
 
-A faithful port of pltax's GTDB and LTP readers. Every read goes through DuckDB; httpfs
-handles URLs.
+A faithful port of pltax's GTDB and LTP readers. Every read goes through DuckDB. miint
+reads GTDB's files, and downloads and caches a GTDB release; LTP's are read by DuckDB,
+httpfs handling URLs, and cached as parquet.
 """
 
 import logging
@@ -69,28 +70,16 @@ def g_accession(x):
 # --- one input -------------------------------------------------------------------------
 
 
-def _reader(source):
-    """The DuckDB reader for one input: parquet by suffix, otherwise tab-separated text
-    with an explicit dialect (header, '"' as quote and escape, everything VARCHAR)."""
-    path = literal(source)
-    if str(source).endswith(".parquet"):
-        return f"read_parquet({path})"
-    return (
-        f"read_csv({path}, delim = '\t', header = true, quote = '\"', escape = '\"', "
-        "all_varchar = true)"
-    )
-
-
-def _read(con, source):
-    """SQL selecting every column of source, names lowercased with spaces replaced by
-    '_', and the normalized names."""
-    reader = _reader(source)
+def _normalized(con, reader, what):
+    """SQL selecting every column of reader, a table function call, with names
+    lowercased and spaces replaced by '_', and the normalized names. what names the
+    input in an error."""
     try:
         names = [
             row[0] for row in con.execute(f"DESCRIBE SELECT * FROM {reader}").fetchall()
         ]
     except duckdb.Error as error:
-        raise ValueError(f"cannot read {source}: {error}") from error
+        raise ValueError(f"cannot read {what}: {error}") from error
     normalized = [name.lower().replace(" ", "_") for name in names]
     columns = ", ".join(
         f"{identifier(a)} AS {identifier(b)}"
@@ -99,21 +88,24 @@ def _read(con, source):
     return f"SELECT {columns} FROM {reader}", normalized
 
 
-def read_table(con, source):
-    """SQL selecting every column of one input file (path or URL), with normalized
-    column names."""
-    return _read(con, source)[0]
-
-
 # --- GTDB ------------------------------------------------------------------------------
 
 
-def _gtdb_input(con, source, failed):
-    query, columns = _read(con, source)
+def _gtdb_reader(argument, failed):
+    """miint's reader of GTDB's qc_failed if failed, else of its metadata, called with
+    argument (source := … or release := …)."""
+    if failed:
+        return f"read_gtdb_qc_failed({argument})"
+    return f"read_gtdb_metadata({argument})"
+
+
+def _gtdb_input(con, reader, what, failed):
+    """SQL for one GTDB input as (accession, gtdb_taxonomy, subset)."""
+    query, columns = _normalized(con, reader, what)
     for column in ("accession", "gtdb_taxonomy"):
         if column not in columns:
             raise ValueError(
-                f"{source} has no column {column!r}; found: {', '.join(columns)}"
+                f"{what} has no column {column!r}; found: {', '.join(columns)}"
             )
     if failed:
         subset = "'failed'"
@@ -129,17 +121,34 @@ def _gtdb_input(con, source, failed):
 
 def load_gtdb(con, metadata, qc_failed=None):
     """Create gtdb_raw(accession, gtdb_taxonomy, subset) from qc_failed and the GTDB
-    metadata files, and gtdb_lineage(id, accession, subset, lineage, lin) from it.
+    metadata, and gtdb_lineage(id, accession, subset, lineage, lin) from it.
+
+    Each input is a file, a URL, or a directory holding one release's files, read by
+    miint. A metadata file is named for its domain, as GTDB names them
+    (bac120_metadata_r232.tsv.gz, ar53_metadata_r232.tsv.gz).
 
     subset is 'failed' for qc_failed rows, otherwise the metadata row's domain. In
     qc_failed only, the first 'Actinomycetia' becomes 'Actinomycetes', as pltax did.
     Duplicate and missing G-ids are logged and kept."""
     inputs = ([(qc_failed, True)] if qc_failed else []) + [(m, False) for m in metadata]
+    names = ", ".join(str(source) for source, _ in inputs)
+    _load_gtdb(
+        con,
+        [
+            (_gtdb_reader(f"source := {literal(source)}", failed), str(source), failed)
+            for source, failed in inputs
+        ],
+        f"GTDB ({names})",
+    )
+
+
+def _load_gtdb(con, inputs, what):
+    """load_gtdb on inputs, each (miint reader call, its name for errors, whether it
+    reads qc_failed). what names them all in an error."""
     if not inputs:
         raise ValueError("no GTDB inputs")
-    parts = [_gtdb_input(con, source, failed) for source, failed in inputs]
-    names = ", ".join(str(source) for source, _ in inputs)
-    _create(con, "gtdb_raw", " UNION ALL ".join(parts), f"GTDB ({names})")
+    parts = [_gtdb_input(con, reader, name, failed) for reader, name, failed in inputs]
+    _create(con, "gtdb_raw", " UNION ALL ".join(parts), what)
 
     outside = sample(con, "SELECT accession FROM gtdb_raw WHERE subset IS NULL")
     if outside:
@@ -269,18 +278,6 @@ def load_ncbi(con, taxdump=None):
 # --- release shortcuts -----------------------------------------------------------------
 
 
-def gtdb_release_urls(release, base=GTDB_BASE):
-    """The URLs of a GTDB release's metadata files and its qc_failed file."""
-    root = f"{base}/release{release}/{release}.0"
-    return {
-        "metadata": [
-            f"{root}/bac120_metadata_r{release}.tsv.gz",
-            f"{root}/ar53_metadata_r{release}.tsv.gz",
-        ],
-        "qc_failed": f"{root}/auxillary_files/qc_failed_r{release}.tsv",
-    }
-
-
 def ltp_release_url(con, release, listing=LTP_RELEASES, downloads=LTP_RELEASES):
     """The download URL of an LTP release's csv, looked up in LTP's release listing.
 
@@ -383,21 +380,32 @@ def cache_table(con, query, path, source=None):
 
 
 def load_gtdb_release(con, release, cache_dir=None, base=GTDB_BASE):
-    """load_gtdb on a GTDB release's files, each read once into the cache."""
-    urls = gtdb_release_urls(release, base)
-    directory = cache_root(cache_dir) / "gtdb" / f"r{release}"
+    """load_gtdb on a GTDB release, such as 232 or '214.1'. miint downloads its files
+    from base, which has GTDB's layout and is served over HTTP(S), and keeps them as
+    served in the gtdb directory of the cache, where later runs read them.
 
-    def cached(url):
-        name = url.rsplit("/", 1)[-1].split(".", 1)[0]
-        path = directory / f"{name}.parquet"
-        return _cached(con, path, lambda: read_table(con, url), source=url)
-
+    miint's settings for the server and the cache are changed for this read only; the
+    caller's are restored afterwards."""
+    settings = {
+        "miint_gtdb_url": str(base),
+        "miint_gtdb_cache_dir": str(cache_root(cache_dir) / "gtdb"),
+    }
+    previous = {
+        name: con.execute(f"SELECT current_setting({literal(name)})").fetchone()[0]
+        for name in settings
+    }
+    argument = f"release := {literal(str(release))}"
+    inputs = [
+        (_gtdb_reader(argument, True), f"GTDB release {release} qc_failed", True),
+        (_gtdb_reader(argument, False), f"GTDB release {release} metadata", False),
+    ]
     try:
-        metadata = [cached(url) for url in urls["metadata"]]
-        qc_failed = cached(urls["qc_failed"])
-    except (duckdb.Error, ValueError) as error:
-        raise ValueError(f"cannot read GTDB release {release}: {error}") from error
-    load_gtdb(con, metadata, qc_failed)
+        for name, value in settings.items():
+            con.execute(f"SET {name} = {literal(value)}")
+        _load_gtdb(con, inputs, f"GTDB release {release}")
+    finally:
+        for name, value in previous.items():
+            con.execute(f"SET {name} = {literal(value)}")
 
 
 def load_ltp_release(

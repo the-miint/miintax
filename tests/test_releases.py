@@ -1,25 +1,29 @@
-"""Release shortcuts: GTDB and LTP files chosen by release, read once through DuckDB and
-cached as parquet. "Remote" here is a local directory laid out like the server; DuckDB
-reads it with the same SQL, so no test touches the network."""
+"""Release shortcuts: GTDB and LTP files chosen by release, downloaded once and cached.
+miint downloads and caches GTDB's files; LTP's are read through DuckDB and cached as
+parquet. "Remote" here is a local directory laid out like the server, which DuckDB
+reads with the same SQL, or for GTDB, which miint downloads over HTTP only, the same
+directory served on the loopback interface. No test touches the network."""
 
+import functools
 import gzip
+import http.server
 import json
+import threading
 
 import duckdb
 import pytest
 
+from miintax.db import connect
 from miintax.sources import (
     GTDB_BASE,
     LTP_RELEASES,
     cache_root,
     cache_table,
-    gtdb_release_urls,
     load_gtdb,
     load_gtdb_release,
     load_ltp,
     load_ltp_release,
     ltp_release_url,
-    read_table,
 )
 
 BAC = (
@@ -54,25 +58,51 @@ def same_tables(a, b, *tables):
 # --- GTDB ------------------------------------------------------------------------------
 
 
-def test_gtdb_release_urls():
-    """GTDB's layout, checked for r220, r226 and r232: metadata at the release root and
-    qc_failed under auxillary_files (GTDB's spelling)."""
-    root = "https://data.gtdb.ecogenomic.org/releases/release232/232.0"
+def test_gtdb_base_is_gtdbs_release_server(con):
+    """miintax reads GTDB releases from GTDB's own server by default, the server miint
+    also uses by default. miint knows the layout of a release under it."""
     assert GTDB_BASE == "https://data.gtdb.ecogenomic.org/releases"
-    assert gtdb_release_urls(232) == {
-        "metadata": [
-            f"{root}/bac120_metadata_r232.tsv.gz",
-            f"{root}/ar53_metadata_r232.tsv.gz",
-        ],
-        "qc_failed": f"{root}/auxillary_files/qc_failed_r232.tsv",
-    }
-    assert gtdb_release_urls(232, base="/srv")["qc_failed"] == (
-        "/srv/release232/232.0/auxillary_files/qc_failed_r232.tsv"
-    )
+    default = con.execute("SELECT current_setting('miint_gtdb_url')").fetchone()[0]
+    assert default == GTDB_BASE
+
+
+class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    """Serves files from a directory, without logging each request."""
+
+    def log_message(self, format, *args):
+        pass
+
+
+@pytest.fixture
+def serve():
+    """A function serving a directory over HTTP on the loopback interface and returning
+    (its URL, the server). miint downloads a GTDB release only over HTTP(S), so this
+    stands in for GTDB's server. Every server is shut down after the test."""
+    servers = []
+
+    def start(directory):
+        handler = functools.partial(QuietHandler, directory=str(directory))
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        servers.append(server)
+        return f"http://127.0.0.1:{server.server_port}", server
+
+    yield start
+    for server in servers:
+        server.shutdown()
+        server.server_close()
+
+
+GTDB_FILES = (
+    "bac120_metadata_r232.tsv.gz",
+    "ar53_metadata_r232.tsv.gz",
+    "auxillary_files/qc_failed_r232.tsv",
+)
 
 
 def gtdb_server(tmp_path):
-    """A local directory laid out like GTDB's release 232."""
+    """A local directory laid out like GTDB's release 232: metadata at the release root
+    and qc_failed under auxillary_files (GTDB's spelling)."""
     base = tmp_path / "gtdb"
     release = base / "release232" / "232.0"
     (release / "auxillary_files").mkdir(parents=True)
@@ -94,18 +124,63 @@ def gtdb_server(tmp_path):
     return str(base)
 
 
-def test_load_gtdb_release_reads_like_load_gtdb_and_caches(tmp_path):
-    """A release shortcut gives the same tables as the same files given as paths, and
-    leaves one parquet per file in the cache, so later runs need no network."""
-    base = gtdb_server(tmp_path)
-    cache = tmp_path / "cache"
-    urls = gtdb_release_urls(232, base=base)
-    with duckdb.connect() as a, duckdb.connect() as b:
+def assert_reads_like_the_files(cache, base, local):
+    """Assert load_gtdb_release on base gives the same tables as load_gtdb on the
+    release's files in local, the directory base serves."""
+    release = f"{local}/release232/232.0"
+    metadata = [f"{release}/{name}" for name in GTDB_FILES[:2]]
+    with connect() as a, connect() as b:
         load_gtdb_release(a, 232, cache_dir=cache, base=base)
-        load_gtdb(b, urls["metadata"], urls["qc_failed"])
+        load_gtdb(b, metadata, f"{release}/{GTDB_FILES[2]}")
         same_tables(a, b, "gtdb_raw", "gtdb_lineage")
-    for name in ("bac120_metadata_r232", "ar53_metadata_r232", "qc_failed_r232"):
-        assert (cache / "gtdb" / "r232" / f"{name}.parquet").is_file(), name
+
+
+def test_load_gtdb_release_reads_like_load_gtdb_and_caches(tmp_path, serve):
+    """A release shortcut gives the same tables as the same files given as paths. miint
+    keeps each file, as served, in the gtdb directory of miintax's cache, so later runs
+    read the cache and need no network: here the server is gone by then."""
+    local = gtdb_server(tmp_path)
+    base, server = serve(local)
+    cache = tmp_path / "cache"
+    assert_reads_like_the_files(cache, base, local)
+    for name in GTDB_FILES:
+        cached = cache / "gtdb" / "232.0" / name.rsplit("/", 1)[-1]
+        assert cached.is_file(), name
+    # Closed, not just stopped, so a request is refused rather than left waiting.
+    server.shutdown()
+    server.server_close()
+    assert_reads_like_the_files(cache, base, local)
+
+
+def test_load_gtdb_release_leaves_miints_settings_as_they_were(con, tmp_path, serve):
+    """load_gtdb_release points miint's GTDB server and cache at its own for its read
+    only; the caller's settings are restored."""
+    base, _ = serve(gtdb_server(tmp_path))
+    con.execute("SET miint_gtdb_url = 'https://mirror.example/gtdb'")
+    con.execute(f"SET miint_gtdb_cache_dir = '{tmp_path / 'callers'}'")
+    load_gtdb_release(con, 232, cache_dir=tmp_path / "cache", base=base)
+    settings = con.execute(
+        "SELECT current_setting('miint_gtdb_url'), "
+        "current_setting('miint_gtdb_cache_dir')"
+    ).fetchone()
+    assert settings == ("https://mirror.example/gtdb", str(tmp_path / "callers"))
+
+
+def test_load_gtdb_release_restores_miints_settings_after_a_failure(con, tmp_path):
+    """The settings are restored when the release can't be read, too."""
+    base = tmp_path / "empty"
+    base.mkdir()
+    before = con.execute(
+        "SELECT current_setting('miint_gtdb_url'), "
+        "current_setting('miint_gtdb_cache_dir')"
+    ).fetchone()
+    with pytest.raises(ValueError, match="GTDB release 232"):
+        load_gtdb_release(con, 232, cache_dir=tmp_path / "cache", base=str(base))
+    after = con.execute(
+        "SELECT current_setting('miint_gtdb_url'), "
+        "current_setting('miint_gtdb_cache_dir')"
+    ).fetchone()
+    assert after == before
 
 
 # --- LTP -------------------------------------------------------------------------------
@@ -236,7 +311,7 @@ def test_cache_table_writes_once_then_reuses(con, tmp_path):
     cache: here the source no longer exists and the call still succeeds."""
     source = write_tsv(tmp_path / "m.tsv", ["accession"], [["a"]])
     path = tmp_path / "cache" / "m.parquet"
-    reader = cache_table(con, read_table(con, str(source)), path)
+    reader = cache_table(con, f"SELECT * FROM read_csv('{source}')", path)
     assert path.is_file()
     assert rows(con, reader) == [("a",)]
     missing = f"SELECT * FROM read_csv('{tmp_path / 'gone.tsv'}')"
@@ -276,7 +351,7 @@ def test_cache_table_leaves_force_download_as_it_was(con, tmp_path, before):
     setting is restored, whatever it was."""
     con.execute(f"SET force_download = {str(before).lower()}")
     source = write_tsv(tmp_path / "m.tsv", ["accession"], [["a"]])
-    cache_table(con, read_table(con, str(source)), tmp_path / "m.parquet")
+    cache_table(con, f"SELECT * FROM read_csv('{source}')", tmp_path / "m.parquet")
     setting = con.execute("SELECT current_setting('force_download')").fetchone()[0]
     assert setting is before
 
@@ -290,17 +365,14 @@ def test_a_failed_gtdb_release_names_the_release(con, tmp_path):
         load_gtdb_release(con, 232, cache_dir=tmp_path / "cache", base=str(base))
 
 
-def test_a_cache_written_from_another_gtdb_source_is_refused(tmp_path):
-    """The cache records where each file came from. A run asking for the same release
-    from another source (a mirror, a test directory) fails rather than silently reading
-    the other source's files."""
-    first = gtdb_server(tmp_path / "first")
-    second = gtdb_server(tmp_path / "second")
-    cache = tmp_path / "cache"
-    with duckdb.connect() as con:
-        load_gtdb_release(con, 232, cache_dir=cache, base=first)
-    with duckdb.connect() as con, pytest.raises(ValueError, match="written from"):
-        load_gtdb_release(con, 232, cache_dir=cache, base=second)
+def test_a_failed_gtdb_release_names_the_release_once(con, tmp_path):
+    """The error names the release and the file that failed once, rather than
+    repeating the release in nested messages."""
+    base = tmp_path / "empty"
+    base.mkdir()
+    with pytest.raises(ValueError) as failure:
+        load_gtdb_release(con, 232, cache_dir=tmp_path / "cache", base=str(base))
+    assert str(failure.value).count("GTDB release 232") == 1, failure.value
 
 
 def test_a_cache_written_from_another_ltp_listing_is_refused(tmp_path):

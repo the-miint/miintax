@@ -1,5 +1,5 @@
-"""The pltax parity reference, with each file checked against manifest.json, and the
-helpers that compare miintax's tables with pltax's."""
+"""The pltax parity reference, with each file checked against manifest.json or a
+SHA256SUMS file, and the helpers that compare miintax's tables with pltax's."""
 
 import hashlib
 import json
@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from miintax.constants import RANKS
+from miintax.sql import literal
 
 
 class ParityReference:
@@ -34,12 +35,12 @@ class ParityReference:
         }
         self._verified = set()
 
-    def _check(self, path, sha256):
+    def _check(self, path, sha256, listed_in):
         if path not in self._verified:
             with path.open("rb") as f:
                 digest = hashlib.file_digest(f, "sha256").hexdigest()
             if digest != sha256:
-                pytest.fail(f"{path} does not match its sha256 in {self.manifest}")
+                pytest.fail(f"{path} does not match its sha256 in {listed_in}")
             self._verified.add(path)
         return path
 
@@ -49,7 +50,7 @@ class ParityReference:
             pytest.fail(
                 f"{name} is not listed as an output or component in {self.manifest}"
             )
-        return self._check(self.root / name, self._expected[name])
+        return self._check(self.root / name, self._expected[name], self.manifest)
 
     def input(self, name):
         """The path of the input the manifest calls name (e.g. 'ltp_csv'), relative to
@@ -57,7 +58,40 @@ class ParityReference:
         if name not in self._inputs:
             pytest.fail(f"{name} is not listed as an input in {self.manifest}")
         relative, sha256 = self._inputs[name]
-        return self._check(self.root / relative, sha256)
+        return self._check(self.root / relative, sha256, self.manifest)
+
+    def directory(self, relative):
+        """The path of the directory `relative` to the reference directory, once it
+        holds exactly the files its SHA256SUMS lists, each matching its sum. Hidden
+        files, such as Finder's .DS_Store, are ignored.
+
+        This is for inputs the manifest doesn't list, such as GTDB's raw release files
+        in ../gtdb-r232, which miint reads as a whole directory: a file added there
+        would be read too."""
+        path = self.root / relative
+        sums = path / "SHA256SUMS"
+        if not sums.is_file():
+            pytest.fail(f"{sums} not found")
+        expected = {}
+        for line in sums.read_text().splitlines():
+            if line.strip():
+                digest, name = line.split(maxsplit=1)
+                # sha256sum marks a file hashed in binary mode with '*'.
+                expected[name.removeprefix("*")] = digest
+        present = {
+            entry.name
+            for entry in path.iterdir()
+            if not entry.name.startswith(".") and entry.name != "SHA256SUMS"
+        }
+        unlisted = sorted(present - expected.keys())
+        if unlisted:
+            pytest.fail(f"{path} holds files not listed in {sums}: {unlisted}")
+        missing = sorted(expected.keys() - present)
+        if missing:
+            pytest.fail(f"{path} lacks files listed in {sums}: {missing}")
+        for name, digest in sorted(expected.items()):
+            self._check(path / name, digest, sums)
+        return path
 
 
 def from_pltax(struct):
@@ -66,6 +100,22 @@ def from_pltax(struct):
     fields = [f"'{rank}': {struct}['{rank}']" for rank in RANKS]
     fields += [f"'{rank}_poly': {struct}['{rank}_polylabel']" for rank in RANKS]
     return "{" + ", ".join(fields) + "}"
+
+
+def load_pltax_lineages(con, parity_file):
+    """Create gtdb_lineage and ltp_lineage(id, lin) from pltax's own GTDB and LTP
+    structs (r232 and 10_2024), so that differences in reading the sources can't show
+    up in a pass's parity. parity_file is the fixture of that name."""
+    for table, struct in (
+        ("gtdb_lineage", "lineage_gtdb_struct"),
+        ("ltp_lineage", "lineage_ltp_struct"),
+    ):
+        path = parity_file(f"components/{table}.parquet")
+        con.execute(
+            f"""CREATE TABLE {table} AS
+                SELECT accession_greengenes2 AS id, {from_pltax(struct)} AS lin
+                FROM read_parquet({literal(path)})"""
+        )
 
 
 def assert_same_rows(con, ours, theirs):

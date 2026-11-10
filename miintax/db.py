@@ -17,7 +17,15 @@ MIINT_REPOSITORY = "https://ftp.microbio.me/pub/miint"
 
 # Every miint function miintax calls, sorted. A miint without one of them fails in
 # connect(), naming it, instead of inside a query later.
-MIINT_FUNCTIONS = ("read_ncbi_taxdump", "read_ncbi_taxdump_names", "read_newick")
+MIINT_FUNCTIONS = (
+    "read_gtdb_metadata",
+    "read_gtdb_qc_failed",
+    "read_ncbi_taxdump",
+    "read_ncbi_taxdump_names",
+    "read_newick",
+    "tree_ancestors",
+    "tree_nearest_tip",
+)
 
 # DuckDB's whole message when the version stamp is the only metadata mismatch. DuckDB
 # adds any other mismatch (platform, C API) after this sentence, and the full-match

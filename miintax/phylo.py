@@ -1,0 +1,250 @@
+"""The polyphyletic pass: an LTP record whose label GTDB splits into pieces (gA sA_A,
+gA sA_B) takes the lineage of a piece where the GG2 tree agrees with its name.
+
+Each LTP record in the tree has one nearest GTDB genome, found by miint's
+tree_nearest_tip: the nearest genome in the smallest clade around the record that holds
+any. At each rank, a record is a candidate if its label there is split by GTDB, some
+genome in the tree carries that label, and the record has neither an exact match at
+that rank nor a placement at a more specific one. A candidate is placed only if its
+nearest genome carries its label. It then takes that genome's lineage, cut below the
+rank. pltax searched only the genomes of split labels, and placed records in a piece
+of their label even where the tree put them with another taxon.
+
+An NCBI synonym match counts as an exact match only at species. A species synonym names
+the same type strain, but a genus synonym is a judgment about which species the genus
+holds, and where GTDB splits the genus it usually names a piece the record isn't in. So
+a synonym match above species leaves its own rank open to the tree, and stands where
+the tree doesn't place the record. The ranks above it stay resolved.
+
+Whether a candidate is placed depends only on its own nearest genome, so the ranks
+need no loop: a record's candidacies stop at the most specific rank where it is placed.
+
+Reads gtdb_lineage(id, lin), ltp_lineage(id, lin), tree (read_newick's schema), and
+the exact pass's polyphyly, ltp_taxa and exact_assignment. Creates the views gtdb_tips,
+ltp_tips and phylo_label_tips, and the tables nearest_genome, gtdb_tip_taxa,
+phylo_candidates, phylo_assignment and ltp_assignment, which are kept for inspection.
+"""
+
+import logging
+import time
+
+from miintax.constants import RANKS, SPECIES
+from miintax.lineage import (
+    RANK_LIST,
+    each_rank,
+    format_gg2,
+    scrub_below,
+    taxon_value,
+)
+from miintax.sql import literal
+
+log = logging.getLogger(__name__)
+
+
+def _at_rank(rank, value):
+    """SQL for value(r), for the rank r named by the SQL expression rank."""
+    cases = " ".join(f"WHEN {literal(r)} THEN {value(r)}" for r in RANKS)
+    return f"CASE {rank} {cases} END"
+
+
+def _search(con):
+    """nearest_genome(id, gtdb_id, distance, n_tied, lca_index): each LTP record in the
+    tree, its nearest GTDB genome in the smallest clade around it that holds one, the
+    distance between them, how many genomes tie at that distance (the one with the
+    smallest name is taken) and the clade's node."""
+    con.execute(
+        "CREATE VIEW gtdb_tips AS SELECT name FROM tree "
+        "WHERE is_tip AND name IN (SELECT id FROM gtdb_lineage)"
+    )
+    con.execute(
+        "CREATE VIEW ltp_tips AS SELECT name FROM tree "
+        "WHERE is_tip AND name IN (SELECT id FROM ltp_lineage)"
+    )
+    con.execute(
+        """CREATE TABLE nearest_genome AS
+        SELECT query AS id, target AS gtdb_id, distance, n_tied, lca_index
+        FROM tree_nearest_tip('tree', 'gtdb_tips', 'ltp_tips', scope := 'clade')"""
+    )
+
+
+def _build_tip_taxa(con):
+    """gtdb_tip_taxa(id, rank, taxon): each taxon of each GTDB genome in the tree, one
+    row per GTDB row."""
+
+    def select(rank):
+        return (
+            f"SELECT id, {literal(rank)} AS rank, {taxon_value('lin', rank)} AS taxon "
+            "FROM tips"
+        )
+
+    con.execute(
+        f"""CREATE TABLE gtdb_tip_taxa AS
+        WITH tips AS (
+            SELECT id, lin FROM gtdb_lineage WHERE id IN (SELECT name FROM gtdb_tips)
+        )
+        SELECT id, rank, taxon FROM ({each_rank(select)}) WHERE taxon IS NOT NULL"""
+    )
+
+
+def _build_candidates(con):
+    """phylo_candidates(rank, id, taxon, gtdb_id, gtdb_taxon, accepted): each record's
+    candidacies, at ranks up to the most specific one where it is placed.
+
+    gtdb_id is the record's nearest genome, NULL if the record isn't in the tree, and
+    gtdb_taxon that genome's taxon at the rank. A genome with several GTDB rows carries
+    the record's taxon if any row does. accepted is whether gtdb_taxon is the record's
+    taxon."""
+    # The exact match's field at the candidate's rank: set where the exact pass
+    # matched the record, at that rank or a more specific one. A synonym match above
+    # species doesn't resolve its own rank.
+    exact_field = _at_rank("t.rank", lambda r: f"(e.lin)[{literal(r)}]")
+    weak_synonym = f"e.method = 'ncbi_synonym' AND e.rank = t.rank AND e.rank <> {literal(SPECIES)}"
+    con.execute(
+        f"""CREATE TABLE phylo_candidates AS
+        WITH labelled AS (
+            SELECT DISTINCT x.rank, x.taxon
+            FROM gtdb_tip_taxa x
+            JOIN polyphyly p ON p.rank = x.rank AND p.taxon = x.taxon AND p.is_poly
+        ),
+        open AS (
+            SELECT t.id, t.rank, t.taxon
+            FROM ltp_taxa t
+            JOIN labelled l ON l.rank = t.rank AND l.taxon = t.taxon
+            LEFT JOIN exact_assignment e ON e.id = t.id
+            WHERE {exact_field} IS NULL OR ({weak_synonym})
+        ),
+        judged AS (
+            SELECT o.rank, o.id, o.taxon, n.gtdb_id,
+                   coalesce(max(x.taxon) FILTER (x.taxon = o.taxon), min(x.taxon))
+                       AS gtdb_taxon,
+                   coalesce(bool_or(x.taxon = o.taxon), false) AS accepted
+            FROM open o
+            LEFT JOIN nearest_genome n ON n.id = o.id
+            LEFT JOIN gtdb_tip_taxa x ON x.id = n.gtdb_id AND x.rank = o.rank
+            GROUP BY o.rank, o.id, o.taxon, n.gtdb_id
+        )
+        SELECT * FROM judged j
+        WHERE NOT EXISTS (
+            SELECT 1 FROM judged k
+            WHERE k.id = j.id AND k.accepted
+              AND list_position({RANK_LIST}, k.rank)
+                  > list_position({RANK_LIST}, j.rank)
+        )"""
+    )
+
+
+def _build_assignment(con):
+    """phylo_assignment(id, rank, matched_gtdb_id, lin, n_alternatives): each placed
+    record, its nearest genome and that genome's lineage cut below the rank.
+
+    n_alternatives counts the distinct cut lineages of the record's label among the
+    GTDB genomes in the clade the search stopped at: more than one means the clade
+    mixes pieces of the label, or the genome has several GTDB rows. Of the matched
+    genome's rows that carry the label, the one whose GG2 string sorts first is
+    taken."""
+    con.execute(
+        """CREATE VIEW phylo_label_tips AS
+        SELECT DISTINCT tr.node_index
+        FROM phylo_candidates c
+        JOIN gtdb_tip_taxa x ON x.rank = c.rank AND x.taxon = c.taxon
+        JOIN tree tr ON tr.is_tip AND tr.name = x.id
+        WHERE c.accepted"""
+    )
+    cut = _at_rank("p.rank", lambda r: scrub_below("g.lin", r))
+    carries = _at_rank("p.rank", lambda r: taxon_value("g.lin", r))
+    con.execute(
+        f"""CREATE TABLE phylo_assignment AS
+        WITH placed AS (
+            SELECT c.id, c.rank, c.taxon, c.gtdb_id, n.lca_index
+            FROM phylo_candidates c JOIN nearest_genome n ON n.id = c.id
+            WHERE c.accepted
+        ),
+        pieces AS (
+            SELECT p.id, tr.name AS gtdb_id, {cut} AS lin
+            FROM placed p
+            JOIN tree_ancestors('tree', nodes_table := 'phylo_label_tips') a
+              ON a.ancestor_index = p.lca_index
+            JOIN tree tr ON tr.node_index = a.node_index
+            JOIN gtdb_lineage g ON g.id = tr.name
+            WHERE {carries} = p.taxon
+        )
+        SELECT p.id, p.rank, p.gtdb_id AS matched_gtdb_id,
+               first(s.lin ORDER BY {format_gg2("s.lin")}, s.lin)
+                   FILTER (s.gtdb_id = p.gtdb_id) AS lin,
+               count(DISTINCT s.lin) AS n_alternatives
+        FROM placed p JOIN pieces s ON s.id = p.id
+        GROUP BY p.id, p.rank, p.gtdb_id"""
+    )
+
+
+def _build_ltp_assignment(con):
+    """ltp_assignment(id, lin, method, rank, n_alternatives, matched_gtdb_id): every
+    LTP record's final lineage. A placement comes first, then the exact or synonym
+    match; a record with neither has NULLs."""
+    placed = {
+        "lin": "p.lin",
+        "method": "'phylogenetic'",
+        "rank": "p.rank",
+        "n_alternatives": "p.n_alternatives",
+    }
+    chosen = ", ".join(
+        f"CASE WHEN p.id IS NULL THEN e.{column} ELSE {value} END AS {column}"
+        for column, value in placed.items()
+    )
+    con.execute(
+        f"""CREATE TABLE ltp_assignment AS
+        SELECT l.id, {chosen}, p.matched_gtdb_id
+        FROM ltp_lineage l
+        LEFT JOIN phylo_assignment p ON p.id = l.id
+        LEFT JOIN exact_assignment e ON e.id = l.id"""
+    )
+
+
+def _log_pass(con, seconds):
+    """Log the search, and per rank, most specific first: the candidates, those not in
+    the tree, those placed, the conflicts (the nearest genome carries another taxon)
+    and the placements in mixed clades."""
+    searched, tied = con.execute(
+        "SELECT count(*), count(*) FILTER (n_tied > 1) FROM nearest_genome"
+    ).fetchone()
+    log.info(
+        "polyphyletic pass: %d LTP records in the tree, %d nearest genomes tied",
+        searched,
+        tied,
+    )
+    rows = con.execute(
+        f"""SELECT c.rank, count(*),
+                   count(*) FILTER (c.gtdb_id IS NULL),
+                   count(*) FILTER (c.accepted),
+                   count(*) FILTER (NOT c.accepted AND c.gtdb_id IS NOT NULL),
+                   count(*) FILTER (p.n_alternatives > 1)
+        FROM phylo_candidates c
+        LEFT JOIN phylo_assignment p ON p.id = c.id AND p.rank = c.rank
+        GROUP BY c.rank ORDER BY list_position({RANK_LIST}, c.rank) DESC"""
+    ).fetchall()
+    for rank, candidates, outside, placed, conflicts, mixed in rows:
+        log.info(
+            "polyphyletic pass: %s: %d candidates, %d not in the tree, %d placed, "
+            "%d conflicts, %d in mixed clades",
+            rank,
+            candidates,
+            outside,
+            placed,
+            conflicts,
+            mixed,
+        )
+    placed = con.execute("SELECT count(*) FROM phylo_assignment").fetchone()[0]
+    log.info("polyphyletic pass: %d LTP records placed in %.2f s", placed, seconds)
+
+
+def phylo_pass(con):
+    """Place LTP records in the pieces of their split labels where the tree agrees,
+    and create ltp_assignment, every record's final lineage, with the tables listed
+    in the module docstring."""
+    start = time.perf_counter()
+    _search(con)
+    _build_tip_taxa(con)
+    _build_candidates(con)
+    _build_assignment(con)
+    _build_ltp_assignment(con)
+    _log_pass(con, time.perf_counter() - start)

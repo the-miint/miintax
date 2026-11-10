@@ -11,17 +11,12 @@ from miintax.tree import load_tree
 pytestmark = pytest.mark.parity
 
 
-def test_gtdb_lineage_matches_pltax(con, parity_input, parity_file):
+def test_gtdb_lineage_matches_pltax(con, parity_directory, parity_file):
     """Every GTDB r232 record (qc_failed, ar53, bac120) gets pltax's G-id, corrected
-    lineage string and struct."""
-    load_gtdb(
-        con,
-        [
-            str(parity_input("gtdb_bac120_metadata")),
-            str(parity_input("gtdb_ar53_metadata")),
-        ],
-        str(parity_input("gtdb_qc_failed")),
-    )
+    lineage string and struct. The raw release files are read, as GTDB serves them,
+    rather than pltax's parquet caches of them."""
+    release = str(parity_directory("../gtdb-r232"))
+    load_gtdb(con, [release], release)
     theirs = parity_file("components/gtdb_lineage.parquet")
     assert con.execute("SELECT count(*) FROM gtdb_lineage").fetchone()[0] == 1_052_365
     assert_same_rows(

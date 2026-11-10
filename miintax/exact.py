@@ -16,8 +16,8 @@ exact_candidates and exact_assignment, which are kept for inspection.
 
 import logging
 
-from miintax.constants import RANKS
 from miintax.lineage import (
+    RANK_LIST,
     build_polyphyly,
     each_rank,
     format_gg2,
@@ -27,9 +27,6 @@ from miintax.lineage import (
 from miintax.sql import literal, sample
 
 log = logging.getLogger(__name__)
-
-# The ranks as an SQL list, most general first: list_position gives specificity.
-_RANK_LIST = "[" + ", ".join(literal(rank) for rank in RANKS) + "]"
 
 
 def _check_inputs(con):
@@ -133,7 +130,7 @@ def _build_assignment(con):
             SELECT * FROM exact_candidates
             QUALIFY dense_rank() OVER (
                 PARTITION BY id
-                ORDER BY list_position({_RANK_LIST}, rank) DESC,
+                ORDER BY list_position({RANK_LIST}, rank) DESC,
                          method = 'ncbi_synonym'
             ) = 1
         )
@@ -152,7 +149,7 @@ def _log_assignment(con):
     rows = con.execute(
         f"""SELECT rank, method, count(*), count(*) FILTER (n_alternatives > 1)
         FROM exact_assignment GROUP BY rank, method
-        ORDER BY list_position({_RANK_LIST}, rank) DESC, method"""
+        ORDER BY list_position({RANK_LIST}, rank) DESC, method"""
     ).fetchall()
     for rank, method, n, ambiguous in rows:
         log.info(

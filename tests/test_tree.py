@@ -1,5 +1,4 @@
-"""The tree table: how read_newick numbers nodes, and the checks that the bottom-up
-nearest-target search relies on."""
+"""The tree table: how read_newick numbers nodes, and the checks load_tree makes."""
 
 import pytest
 
@@ -85,18 +84,18 @@ def renamed(nodes, index, name):
     ],
 )
 def test_check_tree_rejects(con, nodes, message):
-    """The search walks nodes in index order and assumes each node's children came
-    first; tips are found by name. Anything else fails, naming the nodes at fault.
-    Duplicate tip names are a planned deviation: pltax silently took the first."""
+    """A table not numbered as read_newick numbers, or whose tips can't be found by
+    name, fails, naming the nodes at fault. Duplicate tip names are a planned
+    deviation: pltax silently took the first."""
     tree_table(con, nodes)
     with pytest.raises(ValueError, match=message):
         check_tree(con, "t")
 
 
 def test_read_newick_numbers_nodes_in_postorder(con, tmp_path):
-    """Characterizes miint, whose docs don't promise an order: children before parents,
-    siblings in Newick order, root last. pltax's nearest-tip search broke ties by
-    taking the first child, so a faithful port of it relies on sibling order too."""
+    """miint documents read_newick's numbering as a contract: children before
+    parents, siblings in Newick order, root last. check_tree relies on it, and so do
+    tests that name a node by its index."""
     path = tmp_path / "t.nwk"
     path.write_text("((a:1,b:2)x:1,(c:1,d:1)y:2)r;\n")
     got = con.execute(

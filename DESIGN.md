@@ -125,7 +125,7 @@ Appendix A gives the exact semantics.
 |----|--------|----------|----------|
 | D1 | The exact pass picks an arbitrary GTDB record for a label that has more than one parent lineage (`.unique`). | GTDB r226: 1,216 species labels, all involving `qc_failed`, whose taxonomy is stale. Example: Agathobacter faecis under p__Bacillota_A vs p__Bacillota. | M9, M10 |
 | D2 | A polyphyletic genus with no GTDB genome in the tree falls back to LTP's own higher-rank label, which can contradict where GTDB places the genus. | rc2: 17 records. Example: Tumebacillus ginsengisoli in f__Alicyclobacillaceae, while GTDB has f__Tumebacillaceae. | M11 |
-| D3 | The NCBI synonym path picks arbitrarily among several synonyms that are distinct GTDB taxa. | ref1 vs ref2 differ on 228 records. 222 are *Pseudomonas* records placed in g__Chryseomonas or g__Serpens; 5 flip between Kinneretia and Pelomonas. Each run sends the whole group one way. All 311 ambiguous synonym matches start from a genus GTDB has split, not renamed, and both choices are wrong for most of them: the type strains of 258 of the 304 *Pseudomonas* records are in g__Aquipseudomonas (§3.4). | M9 |
+| D3 | The NCBI synonym path picks arbitrarily among several synonyms that are distinct GTDB taxa. | ref1 vs ref2 differ on 228 records. 222 are *Pseudomonas* records placed in g__Chryseomonas or g__Serpens; 5 flip between Kinneretia and Pelomonas. Each run sends the whole group one way. All 311 ambiguous synonym matches start from a genus GTDB has split, not renamed, and both choices are wrong for most of them: the type strains of 258 of the 304 *Pseudomonas* records are in g__Aquipseudomonas (§3.4). | M9. In M5b, a genus synonym no longer keeps the tree from placing a record in a piece of its own split genus (§3.5) |
 | D4 | The nearest-tip search isn't restricted to the record's label. Targets are every GTDB tip carrying any polyphyletic label at that rank, and the match is dropped afterwards if the labels differ. | Measured in M5b's prototype (§3.5). Restricting the search to the record's label, the intended fix, adds 96 placements, most of them wrong. D4's dropped matches were partly catching D17. | Superseded in M5b: every GTDB genome is searched, and the name and the tree must agree |
 | D5 | Nearest-tip selection compares children by the distance below each child and ignores the edge to the child itself, so it isn't the nearest tip. | `cache_nearest_tip` sorts children by their own cached distance. With pltax's targets, miint's search differs from pltax on 61 records, from D5 and ties (§3.5). | M5b (miint's path lengths) |
 | D6 | The KF303137 manual correction runs after the species is appended to the lineage, so it deletes the species. | rc2 output: `s__` | M13 |
@@ -134,7 +134,7 @@ Appendix A gives the exact semantics.
 | D9 | The secondary file puts LTP labels under GTDB parents that disagree with GTDB naming, so tax2tree sees the same label under two parents. | Consequence of D2. | M11 (M8 detects it) |
 | D10 | The order of rows with equal lineages is arbitrary (unstable sort). | | M6. Sorting by lineage then id is a permitted deviation that changes no content. |
 | D11 | GTDB records with only a domain assigned reach the primary file. | rc2: 824 records, from `qc_failed` | M10 (Q12) |
-| D12 | Duplicate G-accessions are possible (RS_ and GB_ versions of one assembly, or a genome in both `qc_failed` and the metadata). None observed in rc2. | Unchecked | M8 |
+| D12 | Duplicate G-accessions are possible (RS_ and GB_ versions of one assembly, or a genome in both `qc_failed` and the metadata). None observed in rc2. | None in the r232 parity reference: its 1,052,365 GTDB ids are distinct. The polyphyletic pass handles them (M5b). | M8 |
 | D13 | Code with no effect on output: SILVA, the GenBank organism lookup, each LTP record's NCBI taxid, the SDSD01000000 correction, the placement parquet, GTDB 16S-from-tree, `niceify_gtdb` (rewrites `accession_gtdb`, which nothing reads), stripping `s__` from `qc_failed`'s `ncbi_species`, the taxid casts. | Code reading; confirmed by the reference runs | Dropped in M3 |
 | D14 | The synonym path uses the rank string literally. Dumps from before 2025 use `superkingdom`, so domain-level synonyms never match there. | Code reading | M13 |
 | D15 | The NCBI taxdump is loaded at import time from a cache relative to the current directory. | Created a stray `pltax/local-cache/` on 2026-11-04 | Removed by design (M1) |
@@ -272,6 +272,20 @@ search must be wrong where the truth is outside the label.
   | both placed, at different ranks | 71 |
   | both placed at the same rank, in another piece | 10 |
 
+**Genus synonyms against the tree** (M5b's review, 2026-11-10). pltax's rule let any
+exact-pass match, synonyms included, keep a record from the polyphyletic pass at that
+rank. 26 records had a synonym match at the same rank as a split label of their own
+whose piece their nearest genome carries:
+- **genus, 24:** Amycolatopsis → Yuhushiella 15, Pseudomonas → Chryseomonas 5,
+  Roseateles → Kinneretia 2, Algibacter → Arenitalea 1, Intrasporangium → Monashia 1.
+  Of the 11 that can be checked, the synonym is right for none, and the tree for 10.
+- **species, 2:** the one that can be checked, *Streptomyces albulus* → *S. noursei*, is
+  right by its synonym.
+
+So, decided by the user, a synonym match above species leaves its own rank to the tree,
+and still stands where the tree doesn't place the record. Agreement with type strains
+becomes 1,066 of 1,205.
+
 **Still to check:** the records without a type-strain genome, which this can only
 estimate. The pass matters most for them, once M9 takes type strains first (Q11).
 
@@ -340,13 +354,14 @@ miintax/
                   and miint columns, taxon values, cutting a lineage below a rank, polyphyly
   sources.py      read and normalize GTDB, LTP and NCBI names; release shortcuts and cache
   exact.py        exact pass and NCBI-synonym pass
-  tree.py         loading the tree table and the nearest-target search
-  phylo.py        polyphyletic pass
+  tree.py         loading and checking the tree table
+  phylo.py        polyphyletic pass, on miint's nearest-genome search; ltp_assignment
   output.py       assignments, primary and secondary, TSV writer, provenance
   cli.py          `miintax build` (later `check` and `diff`)
 tests/
   conftest.py     fixtures for each tier (§5.1)
-  reference.py    the parity reference, checked against manifest.json
+  reference.py    the parity reference, checked against manifest.json and SHA256SUMS
+  pass_inputs.py  pltax's test records, and builders for the passes' input tables
   test_*.py
 DESIGN.md  CLAUDE.md  README.md  pyproject.toml
 ```
@@ -355,7 +370,9 @@ DESIGN.md  CLAUDE.md  README.md  pyproject.toml
 
 Every stage is a table in one DuckDB database, in memory or in a file. Each stage reads only
 tables from earlier stages. Intermediate tables are kept so they can be inspected in the
-DuckDB shell.
+DuckDB shell. miint's tree functions take table names, so the polyphyletic pass also
+creates views for them: `gtdb_tips` and `ltp_tips` (the GTDB and LTP ids that are tree
+tips) and `phylo_label_tips` (the tips carrying a placed record's label).
 
 **Internal lineage struct.** This copies pltax's struct so the port can be checked against
 it. Whether to keep it after M7 is Q9.
@@ -384,6 +401,7 @@ STRUCT(domain, phylum, class, "order", family, genus, species,
 | `exact_candidates` | id, rank, method (`exact`/`ncbi_synonym`), lin, n_alternatives | M4 |
 | `exact_assignment` | id, rank, method, lin, n_alternatives | M4 |
 | `nearest_genome` | id, gtdb_id, distance, n_tied, lca_index: each LTP tip's nearest GTDB genome in the smallest clade holding one | M5b |
+| `gtdb_tip_taxa` | id, rank, taxon: each taxon of each GTDB genome in the tree, one row per GTDB row | M5b |
 | `phylo_candidates` | rank, id, taxon, gtdb_id, gtdb_taxon, accepted | M5b |
 | `phylo_assignment` | id, rank, matched_gtdb_id, lin, n_alternatives | M5b |
 | `ltp_assignment` | id, lin, method, rank, n_alternatives, matched_gtdb_id | M5b |
@@ -437,13 +455,23 @@ STRUCT(domain, phylum, class, "order", family, genus, species,
   | `--database PATH` | default `PREFIX.duckdb` |
   | `--miint-extension PATH` | |
 
-  A release shortcut (`--gtdb-release R`, `--ltp-release LTP_MM_YYYY`) reads its files
-  through httpfs once, and caches them as parquet in the miintax cache
-  (`$MIINTAX_CACHE_DIR`, else `${XDG_CACHE_HOME:-~/.cache}/miintax/`). Later runs read
-  from there. LTP's download URL is looked up in its release API (M3 plan).
-- **File type comes from the suffix.** `.parquet` is read with `read_parquet`. Anything
-  else is read as tab-separated text with an explicit dialect: header, `"` as quote and
-  escape, all columns as VARCHAR. The dialect is never guessed. LTP's csv has no header.
+  A release shortcut (`--gtdb-release R`, `--ltp-release LTP_MM_YYYY`) downloads its
+  files once into the miintax cache (`$MIINTAX_CACHE_DIR`, else
+  `${XDG_CACHE_HOME:-~/.cache}/miintax/`), and later runs read them from there.
+  - **GTDB:** miint's readers download the release (`release := R`) and keep its files
+    as served under `gtdb/<release>/`. miintax points miint's `miint_gtdb_url` and
+    `miint_gtdb_cache_dir` at its own server and cache for the read, and restores them.
+    miint trusts a complete cached file, so a cache shared between two GTDB mirrors is
+    not refused; miintax's own cache did refuse it until M5b.
+  - **LTP:** read through httpfs once and cached as parquet under `ltp/`. Its download
+    URL is looked up in its release API (M3 plan).
+- **GTDB inputs are read by miint** (`read_gtdb_metadata`, `read_gtdb_qc_failed`): a
+  `.tsv` or `.tsv.gz` file, a URL, or a directory holding one release's files. A
+  metadata file is named for its domain, as GTDB names them (`bac120_metadata_r232.tsv.gz`,
+  `ar53_…`). Parquet is no longer read for GTDB: pltax's GTDB caches can't be inputs.
+- **LTP's file type comes from the suffix.** `.parquet` (pltax's LTP cache layout) is
+  read with `read_parquet`. Anything else is LTP's csv: no header, tab-separated, `"` as
+  quote and escape, cp1252. The dialect is never guessed.
 - **No state relative to the current directory and no side effects at import.** NCBI data
   is read through miint, which keeps its own cache.
 - **LTP encoding.** LTP is read as cp1252 (`encoding = 'windows-1252'`, through DuckDB's
@@ -461,7 +489,8 @@ STRUCT(domain, phylum, class, "order", family, genus, species,
   repeats per rank, and runs the stages in order.
 - **The nearest-genome search** is miint's `tree_nearest_tip`, which was published on
   2026-11-10. The search was once to be the one exception: a bottom-up pass in Python
-  over the `tree` table. The search takes 0.08 s on the reference tree.
+  over the `tree` table. On the reference inputs the search takes 0.08 s, and the whole
+  polyphyletic pass 0.19 s.
 
 ### 4.9 Errors and logging
 
@@ -1590,7 +1619,8 @@ is below.*
 
 ### M5b: Polyphyletic pass
 
-*Status: plan approved (2026-11-10). Plan: required. The approved plan is below.*
+*Status: done (2026-11-10); reviewed and approved. Plan: required. The approved plan is
+below, each part followed by its result, then the review.*
 
 - **Goal:**
   - the polyphyletic pass, built on miint's `tree_nearest_tip`, under the agreement rule;
@@ -1603,6 +1633,10 @@ is below.*
   - **pltax's `LC_to_GE` test** may expect miint's answer instead of GD, its D5 answer.
   - **The GTDB readers** fold into M5b, as Part 2.
   - `ltp_assignment` is built here, moved from M6.
+- **Decided in review (2026-11-10):**
+  - a synonym match above species doesn't resolve its own rank (§3.5);
+  - ties stay with miint's rule, the smallest name, documented: on the reference it
+    decides no placement.
 
 #### M5b Part 1: the polyphyletic pass
 
@@ -1614,9 +1648,11 @@ is below.*
    `tree_nearest_tip('tree', <GTDB ids that are tips>, <LTP ids that are tips>,
    scope := 'clade')`. Each LTP tip's nearest GTDB genome lies in the smallest clade that
    holds any GTDB genome. Ties go to the smallest name, and `n_tied` is kept.
-2. **Per rank, from species up** (the order matters):
+2. **Per rank, from species up** (the order matters; built without a loop, see the
+   result):
    1. **Resolved:** ids whose `exact_assignment.lin` has the rank set, plus earlier
-      placements.
+      placements. Changed in review: a synonym match above species doesn't resolve its
+      own rank.
    2. **Candidates:** pltax's rule. An unresolved record is a candidate when its taxon
       (`taxon_value`) equals a polyphyletic label at the rank that at least one GTDB tree
       tip carries.
@@ -1677,6 +1713,68 @@ is below.*
 - `scope := 'path'`;
 - exact matches not treated as resolved.
 
+#### M5b Part 1 result
+
+- **Red (2026-11-10):**
+  - 16 tests in `tests/test_phylo.py` and 4 in `tests/test_parity_phylo.py`. Both files
+    failed only on the missing module. With a stand-in `phylo_pass` that raised, all 20
+    failed at it, so their setup was shown to work before green.
+  - Two pins checked against pltax's data already at red: 17,097 records have a
+    type-strain genome, and pltax's placements agree with them for 1,055 of 1,453.
+  - `ParityReference.directory()` and the `parity_directory` fixture check
+    `../gtdb-r232/` against its `SHA256SUMS`: exactly the files it lists, each matching,
+    hidden files aside. 5 tests.
+- **Green:**
+  - **Tests:** 203 pass on all tiers. The unit tier has 188 passed and 15 skipped, in
+    8.8 s. Both pass with the local miint build too.
+  - **Parity:** every count pinned from the prototype held on the first run (§3.5):
+    - against pltax, outside *A*: 19,409 the same, 481 where the tree conflicts with the
+      name, 71 placed at another rank, 10 in another piece, and nothing else;
+    - per rank (candidates, placed, conflicts, not in the tree, mixed clades): species
+      859, 747, 80, 32, 12; genus 1,724, 992, 591, 141, 24; family 90, 29, 42, 19, 0;
+      class 53, 39, 2, 12, 0; phylum 18, 5, 1, 12, 0;
+    - by method: exact 17,212, ncbi_synonym 1,258, phylogenetic 1,812, unassigned 4;
+    - 17,623 searches, 51 of them tied;
+    - type strains: 1,056 of 1,194 placements agree, against pltax's 1,055 of 1,453.
+  - **Speed:** the pass takes 0.19 s on the reference inputs, and loading the tree
+    0.17 s.
+  - **Mutation checks:** each mutant fails the unit tests aimed at it, and the parity
+    tier:
+    - no agreement check: the conflict tests;
+    - searching by label: the conflict, tie and tables tests;
+    - `scope := 'path'`: the smallest-clade test;
+    - exact matches not resolving: pltax's tests and the exact-species test;
+    - placements not resolving: the rank-order test;
+    - the lineage taken from any genome in the clade: the tie test and pltax's GE
+      case.
+  - **Ties:** miint gives a tie to the smallest name, which could decide a placement if
+    the tied genomes disagreed on the label. Enumerated from `tree_node_depths`' root
+    distances (the count matches `n_tied` for all 51), 8 tied searches belong to
+    candidates, and in none of them do the tied genomes disagree. On the reference, the
+    tie rule decides no placement.
+- **Refactor:**
+  - `lineage.RANK_LIST` replaces three copies of the SQL rank list;
+  - pltax's test records and the `lin` and `tables` builders moved from `test_exact.py`
+    to `tests/pass_inputs.py`, which `test_phylo.py` shares;
+  - the tree's docstrings no longer mention a bottom-up search: `read_newick`'s
+    numbering is a contract miint documents, and `check_tree` checks it;
+  - §4.3, §4.4, §4.8 and D12 describe what was built.
+- **Deviations from the plan:**
+  - **No loop over ranks.** A record's acceptance depends only on its own nearest
+    genome, not on other records as in pltax, so the order reduces to one rule: a
+    record's candidacies stop at the most specific rank where it is placed.
+    `phylo_candidates` is one statement, and a test and a mutant pin the rule.
+  - **New table:** `gtdb_tip_taxa`. The inputs to miint's functions are views (§4.4).
+  - **Choices the plan left open,** pinned by tests:
+    - `phylo_candidates` has one row per rank and record, with `gtdb_id` and
+      `gtdb_taxon` NULL for a record outside the tree;
+    - a genome with several GTDB rows carries the record's taxon if any row does, and
+      the placement takes, of those rows, the one whose GG2 string sorts first.
+  - **Extra pins:** the 17,097 records covered, pltax's agreement and the tied
+    searches.
+  - **Not tested separately:** an exact genus match leaving the species open, which
+    pltax's ported tests show (LC).
+
 #### M5b Part 2: GTDB read through miint
 
 **Measured (2026-11-10, miint `445de8fa0e`):** `read_gtdb_metadata` and
@@ -1704,6 +1802,89 @@ metadata row's `d__`.
   - `test_load_gtdb_release_reads_like_load_gtdb_and_caches` checks miint's cache layout;
   - `test_a_cache_written_from_another_gtdb_source_is_refused` is removed. miint trusts a
     complete cached file, so this safeguard is lost.
+
+#### M5b Part 2 result
+
+- **Decided during red (2026-11-10):**
+  - **miint downloads a GTDB release only over HTTP(S).** A local directory as
+    `miint_gtdb_url` fails ("Could not resolve hostname"), and so does `file://`
+    ("Unsupported protocol"). The user chose to serve the test directory on the loopback
+    interface, with Python's `http.server`.
+  - **`test_a_missing_column_raises`'** file and match follow GTDB's file names, with
+    the user's permission: miint refuses a metadata file not named `bac120_*` or
+    `ar53_*`.
+  - `check_tree`'s numbering checks stay.
+- **Red:**
+  - new tests:
+    - a metadata file not named for a domain fails, naming it;
+    - a release directory reads like its files;
+    - miint's two settings are restored after a read, and after a failure;
+    - `GTDB_BASE` is GTDB's server, which is also miint's default;
+  - the four approved changes, and the GTDB parity test reading `../gtdb-r232/`;
+  - four tests failed for the intended reasons. The settings and `GTDB_BASE` tests
+    passed already, since the code before never touched miint's settings.
+- **Green:**
+  - `load_gtdb` and `load_gtdb_release` share one loader of miint reader calls
+    (`source :=` or `release :=`). `subset` still comes from the taxonomy's domain.
+  - **Tests:** 206 pass on all tiers, on both miint builds. The unit tier takes 10.2 s,
+    up from 8.6 s, for the release tests' downloads.
+  - **Parity:** the raw r232 release directory gives pltax's `gtdb_lineage` exactly,
+    1,052,365 rows, in 5.8 s.
+  - **Mutation checks:** restoring the settings only on success, never restoring them,
+    caching outside `gtdb/`, and reading qc_failed as metadata each fail the tests aimed
+    at them.
+  - No live download from GTDB was run. miint documents the URL layout, and the
+    loopback tests cover the rest.
+- **Refactor:**
+  - **Removed, with the user's agreement:** `read_table` and its 5 tests. Nothing read
+    GTDB through it any more, and LTP never did. Its tests pinned the dialect GTDB was
+    read with before miint took it over. The two cache tests that used it build their
+    query in plain SQL.
+  - CLAUDE.md and §4.7 describe the new cache layout, the GTDB inputs and the loopback
+    tests.
+- **Deviations from the plan:**
+  - the release tests use a loopback server, not a local directory (above);
+  - one more expected value changed with permission (above);
+  - **GTDB inputs can't be parquet any more** (§4.7). The plan implied it, but didn't
+    say so.
+
+#### M5b review
+
+`/code-review medium` on `fc39e85..HEAD` (2026-11-10): 9 findings, each checked against
+the code, miint and the reference data.
+- **Fixed, with tests:**
+  - **A genus synonym blocked the tree.** A synonym match at a rank kept the record out
+    of the polyphyletic pass there, as in pltax. Measured against type strains (§3.5),
+    the user decided that a synonym match above species leaves its rank to the tree.
+    Two tests; a mutant that frees species synonyms too fails the species-synonym
+    test. With permission, the parity pins change:
+    - by method: ncbi_synonym 1,258 → 1,234, phylogenetic 1,812 → 1,836;
+    - genus (candidates, placed, conflicts, not in the tree, mixed): 1,724, 992, 591,
+      141, 24 → 2,065, 1,016, 822, 227, 24;
+    - against pltax, outside *A*: same 19,409 → 19,392, and a fifth category, the tree
+      replaces a genus synonym, 17. The other 7 of the 24, Pseudomonas 5 and
+      Roseateles 2, are in *A*, whose synonym matches were ambiguous;
+    - type strains: 1,056 of 1,194 → 1,066 of 1,205.
+  - **A failed release named itself twice** in nested messages. The release's error is
+    no longer wrapped again. One test.
+- **Documented:** **ties** go to the smallest name, so tied genomes that disagree on the
+  label would be decided by name. On the reference no tied search mixes labels (Part 1
+  result). The user chose to document it.
+- **Dismissed, with evidence:**
+  - **a cache shared between GTDB mirrors isn't refused:** the safeguard loss approved
+    with the plan (§4.7);
+  - **restoring miint's settings with SET rather than RESET:** in DuckDB 2.0, `RESET
+    SESSION` of an extension option also leaves a session value, so it restores
+    nothing more, and neither setting can be NULL;
+  - **SET leaking to other connections:** a plain SET of either option is per
+    connection, checked with two cursors on one database;
+  - **`tree_ancestors`' intermediate:** 207,571 rows from 4,108 label tips, in 0.03 s;
+  - **a NULL lineage in `phylo_assignment`:** impossible, since an accepted genome
+    carries the label, so it is among the clade's pieces;
+  - **hidden files in a release directory:** miint ignores `._bac120_…`, and a second
+    real metadata file is an error.
+- **After the fixes:** 204 pass on all tiers; the unit tier has 189 passed and 15
+  skipped.
 
 **Not in M5b:**
 - moving label parsing to `gtdb_label`, which splits all 247,374 r232 labels as miintax
@@ -1922,7 +2103,7 @@ For rank *i* (domain = 1 … species = 7):
 
 This is pltax's behavior. miintax deliberately differs (M5b, §3.5). It searches every GTDB
 genome once, and it places a record only where its nearest genome carries the record's
-own label.
+own label. A synonym match above species doesn't resolve its own rank.
 
 Starting from the state after the exact pass, `resolved = ∅`. For each rank from species
 up to domain:

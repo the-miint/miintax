@@ -1,5 +1,4 @@
-"""The tree table, read from a Newick file by miint's read_newick, and the checks that
-the bottom-up nearest-target search relies on."""
+"""The tree table, read from a Newick file by miint's read_newick, and its checks."""
 
 import logging
 
@@ -26,8 +25,9 @@ def check_tree(con, table):
     children, with one root numbered n-1, and its tips have unique, non-empty names
     (read_newick names an unlabeled tip '', never NULL).
 
-    read_newick numbers nodes in postorder, which satisfies this; miint's
-    documentation doesn't promise it."""
+    This is read_newick's postorder numbering, which miint documents as a contract,
+    so a tree that fails here means miint's reader changed. LTP records and GTDB
+    genomes are found in the tree by tip name, so a name must identify one tip."""
     n, low, high, distinct = con.execute(
         f"SELECT count(*), min(node_index), max(node_index), count(DISTINCT node_index) "
         f"FROM {table}"

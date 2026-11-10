@@ -78,13 +78,16 @@ MIINT_EXTENSION=~/ResearchWork/software/duckdb-miint/build/release/extension/mii
   - Parity tests get an input with the `parity_input` fixture, which takes the
     manifest's input name (for example `ltp_csv`).
   - The untracked `LTP_10_2024.csv` in this directory is one of these inputs. Keep it.
-- **Raw GTDB r232 TSVs**, kept for the one-off check that miintax reads them as pltax's
-  caches: `../gtdb-r232/`, with their sums in `SHA256SUMS`.
-- **Release cache:** the release shortcuts cache downloads as parquet in
-  `$MIINTAX_CACHE_DIR`, else `${XDG_CACHE_HOME:-~/.cache}/miintax`. Tests never touch
-  the network: they point the shortcuts' base URLs at local directories. The one
-  exception is miint itself: the first run installs it from its repository, and later
-  runs load it from DuckDB's cache.
+- **Raw GTDB r232 files:** `../gtdb-r232/`, with their sums in `SHA256SUMS`. The GTDB
+  and type-strain parity tests read them through the `parity_directory` fixture, which
+  checks the sums.
+- **Release cache:** the release shortcuts cache downloads in `$MIINTAX_CACHE_DIR`, else
+  `${XDG_CACHE_HOME:-~/.cache}/miintax`. miint keeps GTDB's files there as served, under
+  `gtdb/<release>/`; LTP's are cached as parquet under `ltp/`.
+- **No network in tests.** Tests point the shortcuts' base URLs at local directories.
+  miint downloads a GTDB release only over HTTP(S), so the GTDB tests serve theirs on
+  the loopback interface. The one exception is miint itself: the first run installs it
+  from its repository, and later runs load it from DuckDB's cache.
 
 ## Code conventions
 

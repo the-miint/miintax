@@ -6,7 +6,8 @@ unit    Every test not marked otherwise. Connections come from miintax.db.connec
         required. Without it the run stops before any test, with the reason.
 parity  Marked @pytest.mark.parity. Needs MIINTAX_PARITY_DIR: the pltax reference
         directory (miintax-parity/), whose files are checked against its
-        manifest.json before use. Without it these tests are skipped, and the
+        manifest.json before use, and the input directories beside it, checked
+        against their SHA256SUMS. Without it these tests are skipped, and the
         reason appears in pytest's summary.
 """
 
@@ -81,3 +82,11 @@ def parity_input(request):
     """A function from a manifest input's name (e.g. 'ltp_csv') to its path, verified
     against manifest.json (see tests/reference.py)."""
     return _parity_reference(request).input
+
+
+@pytest.fixture
+def parity_directory(request):
+    """A function from a directory's path relative to the parity reference (e.g.
+    '../gtdb-r232') to its path, once its files match its SHA256SUMS (see
+    tests/reference.py)."""
+    return _parity_reference(request).directory
