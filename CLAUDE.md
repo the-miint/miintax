@@ -38,12 +38,22 @@ test that pins a defect like `# pltax defect D5: changes in M12`.
 ```bash
 PY=~/miniconda3/envs/miintax/bin/python          # Python 3.12, duckdb==2.0.0
 $PY -m pip install -e '.[dev]'                   # pytest, ruff
-$PY -m pytest                                    # unit tier; miint tests skip with a reason
+$PY -m pytest                                    # all but the parity tiers, which skip
 MIINT_EXTENSION=~/ResearchWork/software/duckdb-miint/build/release/extension/miint/miint.duckdb_extension \
-  $PY -m pytest                                  # adds the miint tier
+  $PY -m pytest                                  # with a local miint build
 ~/miniconda3/envs/miintax/bin/ruff check . && ~/miniconda3/envs/miintax/bin/ruff format --check .
 ```
 
+- **miint is required,** never skipped. Every connection comes from
+  `miintax.db.connect`, which loads miint and checks that it has every function miintax
+  calls. The miint loaded is the local build that `MIINT_EXTENSION` names, if set.
+  Otherwise it is installed from `MIINT_REPOSITORY`, by default the unsigned builds at
+  `https://ftp.microbio.me/pub/miint`.
+  - The first run downloads miint into `~/.duckdb/extensions`, and
+    `UPDATE EXTENSIONS (miint)` fetches a newer one.
+  - Without miint, pytest stops before any test, with the reason.
+  - When miintax needs general functionality that miint lacks, tell the user. The
+    feature request for the miint team is `../miint-feature-request.md`.
 - **duckdb is pinned** to the DuckDB version miint is built against. A local miint build
   is stamped with DuckDB's commit hash rather than its version; `miintax.db.connect`
   handles that (DESIGN.md §4.2).
@@ -70,7 +80,9 @@ MIINT_EXTENSION=~/ResearchWork/software/duckdb-miint/build/release/extension/mii
   caches: `../gtdb-r232/`, with their sums in `SHA256SUMS`.
 - **Release cache:** the release shortcuts cache downloads as parquet in
   `$MIINTAX_CACHE_DIR`, else `${XDG_CACHE_HOME:-~/.cache}/miintax`. Tests never touch
-  the network: they point the shortcuts' base URLs at local directories.
+  the network: they point the shortcuts' base URLs at local directories. The one
+  exception is miint itself: the first run installs it from its repository, and later
+  runs load it from DuckDB's cache.
 
 ## Code conventions
 

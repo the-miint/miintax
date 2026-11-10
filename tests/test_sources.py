@@ -7,7 +7,6 @@ import logging
 import duckdb
 import pytest
 
-from miintax.db import connect
 from miintax.sources import (
     g_accession,
     load_gtdb,
@@ -470,8 +469,7 @@ def write_dmp(path, records):
     path.write_text("".join("\t|\t".join(r) + "\t|\n" for r in records))
 
 
-@pytest.mark.miint
-def test_load_ncbi_reads_every_name_with_its_rank(miint_extension, tmp_path):
+def test_load_ncbi_reads_every_name_with_its_rank(con, tmp_path):
     """The synonym pass looks up every name class (synonyms included) by rank, as
     pltax's names-joined-to-nodes table did."""
     node = ["", "0", "0", "11", "0", "0", "0", "0", "0", ""]
@@ -493,9 +491,8 @@ def test_load_ncbi_reads_every_name_with_its_rank(miint_extension, tmp_path):
             ["1224", "Proteobacteria", "", "synonym"],
         ],
     )
-    with connect(extension=miint_extension) as con:
-        load_ncbi(con, str(tmp_path))
-        got = rows(con, "SELECT taxid, name, name_class, rank FROM ncbi_names")
+    load_ncbi(con, str(tmp_path))
+    got = rows(con, "SELECT taxid, name, name_class, rank FROM ncbi_names")
     assert sorted(got) == [
         (1, "all", "synonym", "no rank"),
         (1, "root", "scientific name", "no rank"),

@@ -4,7 +4,6 @@ reference inputs, and the reference tree and taxdump load."""
 import pytest
 from reference import assert_same_rows, from_pltax
 
-from miintax.db import connect
 from miintax.sources import load_gtdb, load_ltp, load_ncbi
 from miintax.sql import literal
 from miintax.tree import load_tree
@@ -50,19 +49,15 @@ def test_ltp_lineage_matches_pltax(con, parity_input, parity_file, name):
     )
 
 
-@pytest.mark.miint
-def test_the_reference_tree_loads(miint_extension, parity_input):
+def test_the_reference_tree_loads(con, parity_input):
     """The 2026.04.01 placement tree passes the checks the search relies on."""
-    with connect(extension=miint_extension) as con:
-        load_tree(con, str(parity_input("tree")))
-        counts = con.execute("SELECT count(*), count(*) FILTER (is_tip) FROM tree")
-        assert counts.fetchone() == (662_539, 331_270)
+    load_tree(con, str(parity_input("tree")))
+    counts = con.execute("SELECT count(*), count(*) FILTER (is_tip) FROM tree")
+    assert counts.fetchone() == (662_539, 331_270)
 
 
-@pytest.mark.miint
-def test_the_reference_taxdump_gives_pltax_names_table(miint_extension, parity_input):
+def test_the_reference_taxdump_gives_pltax_names_table(con, parity_input):
     """pltax joined every name to its node; on the reference taxdump that table had
     4,121,680 rows, and so does miintax's."""
-    with connect(extension=miint_extension) as con:
-        load_ncbi(con, str(parity_input("ncbi_taxdump")))
-        assert con.execute("SELECT count(*) FROM ncbi_names").fetchone()[0] == 4_121_680
+    load_ncbi(con, str(parity_input("ncbi_taxdump")))
+    assert con.execute("SELECT count(*) FROM ncbi_names").fetchone()[0] == 4_121_680

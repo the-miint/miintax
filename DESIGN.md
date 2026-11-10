@@ -238,18 +238,35 @@ whether the LTP label exists in GTDB at the matched rank:
 
 - Python 3.12 or later (Q4, decided). The `duckdb` package is pinned to the DuckDB version miint is
   built against, currently 2.0.0 (source commit `d54cbbe3df`). Pinning miint itself is Q14.
-- **Loading miint**, in `miintax.db.connect(database, extension=None)`:
-  - With a path (argument or `MIINT_EXTENSION`), `LOAD` it with unsigned extensions
-    allowed.
-  - Local builds are stamped with DuckDB's commit hash rather than its version tag, so
-    they fail DuckDB's version check. `connect()` reads the stamp from the load error,
-    compares it to `pragma_version().source_id`, and retries with
-    `allow_extensions_metadata_mismatch` only if they are equal. Otherwise it raises,
-    naming both versions.
-  - Without a path: `INSTALL miint FROM community; LOAD miint`. *Deferred in M1:* for
-    now, `connect()` raises `ValueError` when no path is given (see M1 deviations).
-    *Replaced in M5a* by installing from `https://ftp.microbio.me/pub/miint`, as
-    unsigned builds, with a capability check.
+- **Loading miint**, in `miintax.db.connect(database, extension=None)`. miint is
+  required: every connection, in code and in tests, comes from `connect()` (M5a).
+  - **Unsigned extensions are allowed** on every connection, because miint's published
+    builds are unsigned. Remove this once miint is signed.
+  - **A local build:** with a path (`extension=` or `MIINT_EXTENSION`), `LOAD` it. This
+    is the way to work on miint itself. An empty `MIINT_EXTENSION` counts as unset.
+    - Local builds are stamped with DuckDB's commit hash rather than its version tag,
+      so they fail DuckDB's version check.
+    - `connect()` reads the stamp from the load error and compares it to
+      `pragma_version().source_id`. It retries with `allow_extensions_metadata_mismatch`
+      only if they are equal. Otherwise it raises `ExtensionVersionMismatch`, naming
+      both versions.
+  - **Otherwise, from the repository**, as micov does:
+    - `INSTALL miint FROM` the repository, then `LOAD miint`. The repository is
+      `MIINT_REPOSITORY`, by default `https://ftp.microbio.me/pub/miint`. miint isn't in
+      DuckDB's community repository.
+    - Any install error is retried once as `FORCE INSTALL`. That covers a cached build
+      from another repository, or a damaged one.
+    - The first install downloads about 71 MB into `~/.duckdb/extensions` (3.8 s).
+      After that, `INSTALL` does nothing, and a connection takes about 41 ms.
+    - `UPDATE EXTENSIONS (miint)` fetches a newer published build.
+    - A failed `FORCE INSTALL` leaves the cached build in place (checked 2026-11-05).
+  - **A capability check:** every function miintax calls (`MIINT_FUNCTIONS`:
+    `read_ncbi_taxdump`, `read_ncbi_taxdump_names`, `read_newick`) must resolve, or the
+    error names the missing ones.
+  - **Errors** (`MiintUnavailable`) name the source, DuckDB's version and platform, and
+    both variables. A missing local file raises `FileNotFoundError`. Nothing falls back.
+  - **History:** M1 deferred installing from the community repository, and raised
+    `ValueError` without a path. M5a replaced that with the repository above.
 - No other runtime dependencies. Development: pytest and ruff (Q3). Conda env:
   `miintax`.
 
@@ -401,14 +418,18 @@ STRUCT(domain, phylum, class, "order", family, genus, species,
 
 | Tier | Needs | Content | Budget |
 |------|-------|---------|--------|
-| unit | nothing; in-memory DuckDB | SQL and Python on small fixtures written inside each test | under 10 s for the whole tier |
-| miint | `MIINT_EXTENSION` | readers (`read_newick`, taxdump), `connect()` | under 30 s |
+| unit | miint (installed on first use, or `MIINT_EXTENSION`); in-memory DuckDB | SQL and Python on small fixtures written inside each test, including miint's readers | under 15 s for the whole tier |
 | component parity | `MIINTAX_PARITY_DIR` | each stage's tables against pltax's intermediate tables on real inputs | minutes |
 | end-to-end parity | `MIINTAX_PARITY_DIR` | the full build against `ref1` (§5.3) | minutes |
 
-A tier whose requirement is missing is skipped with a stated reason, the same pattern as
-miint's `require-env`. The parity tiers check the sha256 sums in `manifest.json` before
-running.
+miint is not a tier: it is required (M5a). Every test connection comes from
+`miintax.db.connect`. If miint doesn't load, the run stops before any test, with the
+reason (`pytest.UsageError`, exit code 4); nothing is skipped. Loading miint costs about
+41 ms per test.
+
+A parity tier whose requirement is missing is skipped with a stated reason, the same
+pattern as miint's `require-env`. The parity tiers check the sha256 sums in
+`manifest.json` before running.
 
 ### 5.2 Test intent
 
@@ -1382,7 +1403,8 @@ M5 was "Polyphyletic pass". While answering its questions, two decisions changed
 
 ### M5a: miint is required
 
-*Status: plan approved (2026-11-05). Plan: required. The approved plan is below.*
+*Status: done (2026-11-10); reviewed and approved. Plan: required. The approved plan
+is below.*
 
 - **Goal:** every connection, in code and in tests, has miint. A missing or unloadable
   miint stops the test run with the reason; it is never a skip.
@@ -1426,6 +1448,85 @@ M5 was "Polyphyletic pass". While answering its questions, two decisions changed
     43 ms per test, about 7 s in all.
 - **Process:** red, green, refactor, `/code-review medium`, the user's review, then the
   squash into `M5a: miint is required`, with the backup branch `m5a-phases-backup`.
+
+#### M5a result
+
+- **Red (2026-11-05):**
+  - 9 tests switched to `con` and failed because `con` had no miint:
+    - `test_tree.py`: 4;
+    - `test_sources.py`: 1;
+    - `test_db.py`: 1;
+    - `test_parity_sources.py`: 2;
+    - the fixture in `test_parity_exact.py`.
+  - 10 new tests, 8 in `test_db.py` and 2 in the new `test_conftest.py`. Both files
+    failed only on names that didn't exist yet.
+  - With permission, one of the new tests replaces "no path and no `MIINT_EXTENSION`
+    raises `ValueError`".
+- **Green:**
+  - **Tests:** 175 pass on all tiers, on both builds:
+    - the local build (miint `07573d93db`): 25.6 s;
+    - the published build: 23.6 s.
+
+    The unit tier has 164 passed and 11 parity tests skipped with their reason. It takes
+    6.5 s on the published build and 8.5 s on the local one, whose build-stamp retry
+    connects twice.
+  - **Live check:** with `MIINT_EXTENSION` unset, `connect()` installed the published
+    v2.0.0 build (miint `163ad0ca59`) from microbio.me in 3.8 s. Later connections take
+    41 ms. `UPDATE EXTENSIONS (miint)` reports `NO_UPDATE_AVAILABLE`.
+  - **Failures:**
+    - `MIINT_EXTENSION=/nonexistent` stops pytest before collection, with the reason and
+      exit code 4. `pytest --help` still works.
+    - A bad `MIINT_REPOSITORY` raises `MiintUnavailable` and leaves the cached build in
+      place. This was checked with HOME pointed at a copy of the cache.
+- **Refactor:**
+  - the conftest has its one remaining tier, parity;
+  - `_install` builds its `INSTALL` statement once;
+  - a test docstring no longer names a milestone.
+- **Review** (`/code-review medium`, 2026-11-10): 10 findings.
+  - **Fixed, with 3 tests:**
+    - when `INSTALL` and the `FORCE INSTALL` retry both fail, both errors are reported;
+    - `ExtensionVersionMismatch` is a `MiintUnavailable`;
+    - a guard test checks that the miint functions miintax's code calls are exactly
+      `MIINT_FUNCTIONS`.
+  - **Documented:**
+    - a missing local file raises `FileNotFoundError`;
+    - the capability check matches names, not signatures;
+    - CLAUDE.md: installing miint on the first run is the one time tests use the
+      network.
+  - **Dismissed:**
+    - **`FORCE INSTALL` replaces a cached miint from another origin.** This is micov's
+      approved behavior, and local development loads a file through `MIINT_EXTENSION`,
+      which never touches the cache.
+    - **miint isn't pinned.** That is Q14 (M14). The 2026-11-10 closing note from the
+      miint team makes `read_newick`'s numbering a documented contract.
+    - **Every test pays for a full `connect()`.** The unit tier takes 7 s, inside the
+      15 s budget. The local build's second connection goes away once it is built
+      with `DUCKDB_VERSION=v2.0.0`.
+    - **The run needs miint even for tests that don't use it.** That is by design:
+      miint is required.
+    - **A test computes DuckDB's version and platform independently of
+      `_duckdb_build`.** That independence is the point of the test.
+  - **After the fixes:** 178 pass on all tiers on either build, and the unit tier has
+    167 passed and 11 skipped.
+- **Deviations from the plan:**
+  - **The miint check runs in `pytest_sessionstart`,** not `pytest_configure`. It stops
+    the run the same way, but `pytest --help` doesn't need miint.
+  - **Extra tests:**
+    - an empty `MIINT_EXTENSION` counts as unset;
+    - a file that isn't a miint build fails with `MiintUnavailable`, naming it.
+  - **The repository tests point HOME at an empty directory.** DuckDB caches extensions
+    under HOME, so these tests neither read nor change the user's cache, and use no
+    network.
+  - **Error types:**
+    - a missing local file still raises `FileNotFoundError`;
+    - a build for another DuckDB commit still raises `ExtensionVersionMismatch`;
+    - every other failure raises `MiintUnavailable`.
+  - **Plain `duckdb.connect()` stays** in two places:
+    - tests that compare two connections' tables from DuckDB-only code
+      (`test_releases.py`, and the parquet-cache test in `test_sources.py`);
+    - `miintax.db`, which reads DuckDB's own version.
+  - **The live check installed the published miint** into the user's
+    `~/.duckdb/extensions`. Runs without `MIINT_EXTENSION` use it from then on.
 
 ### M5b: Polyphyletic pass
 

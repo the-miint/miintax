@@ -22,7 +22,6 @@ testpaths = ["tests"]
 # -ra reports every skip with its reason, so a skipped tier is never silent.
 addopts = "-ra --strict-markers"
 markers = [
-  "miint: needs a miint extension; set MIINT_EXTENSION",
   "parity: needs the pltax parity reference; set MIINTAX_PARITY_DIR",
 ]
 

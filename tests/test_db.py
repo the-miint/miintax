@@ -1,13 +1,19 @@
 """Loading miint through miintax.db.connect."""
 
 import re
+from pathlib import Path
 
+import duckdb
 import pytest
 
+import miintax.db as db
 from miintax.db import (
     ExtensionVersionMismatch,
+    MiintUnavailable,
     connect,
     parse_build_stamp,
+    repository,
+    require_functions,
     require_matching_build,
 )
 
@@ -73,11 +79,60 @@ def test_connect_reads_the_extension_path_from_the_environment(tmp_path, monkeyp
         connect()
 
 
-def test_connect_requires_an_extension(monkeypatch):
-    """With no path and no MIINT_EXTENSION, say how to provide one. Failing later
-    inside os or DuckDB would not say that."""
+def duckdb_build():
+    """The installed DuckDB's version and platform, as DuckDB reports them. A
+    repository holds one miint build for each pair."""
+    with duckdb.connect() as plain:
+        return plain.execute(
+            "SELECT library_version, platform FROM pragma_version(), pragma_platform()"
+        ).fetchone()
+
+
+@pytest.fixture
+def empty_repository(tmp_path, monkeypatch):
+    """MIINT_EXTENSION unset and MIINT_REPOSITORY pointed at an empty directory, so
+    connect() installs from a repository without a build, and no network is used.
+    HOME points at an empty directory too: DuckDB caches extensions under it, so the
+    user's cache is neither read nor changed."""
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    (tmp_path / "home").mkdir()
     monkeypatch.delenv("MIINT_EXTENSION", raising=False)
-    with pytest.raises(ValueError, match="MIINT_EXTENSION"):
+    monkeypatch.setenv("MIINT_REPOSITORY", str(repository))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    return repository
+
+
+def test_the_repository_defaults_to_microbio_me(monkeypatch):
+    """miint isn't in DuckDB's community repository. Its builds are published,
+    unsigned, at ftp.microbio.me, which is where micov installs them from too."""
+    monkeypatch.delenv("MIINT_REPOSITORY", raising=False)
+    assert repository() == "https://ftp.microbio.me/pub/miint"
+
+
+def test_miint_repository_overrides_the_default(monkeypatch):
+    """The repository can move, or be a local mirror, without a code change."""
+    monkeypatch.setenv("MIINT_REPOSITORY", "/srv/miint")
+    assert repository() == "/srv/miint"
+
+
+def test_connect_installs_from_the_repository_without_a_local_build(empty_repository):
+    """With no local build, miint is installed from the repository. One without a
+    build for this DuckDB fails naming the repository, the DuckDB version and platform
+    it needs a build for, and the variables that choose another source."""
+    with pytest.raises(MiintUnavailable) as raised:
+        connect()
+    message = str(raised.value)
+    for part in (str(empty_repository), *duckdb_build()):
+        assert part in message
+    assert "MIINT_REPOSITORY" in message and "MIINT_EXTENSION" in message
+
+
+def test_an_empty_miint_extension_counts_as_unset(empty_repository, monkeypatch):
+    """MIINT_EXTENSION= is how a shell line unsets it for one command, so miint comes
+    from the repository rather than failing on an empty path."""
+    monkeypatch.setenv("MIINT_EXTENSION", "")
+    with pytest.raises(MiintUnavailable, match=re.escape(str(empty_repository))):
         connect()
 
 
@@ -99,12 +154,86 @@ def test_connect_expands_a_home_relative_path(tmp_path, monkeypatch):
         connect(extension="~/nope.duckdb_extension")
 
 
-@pytest.mark.miint
-def test_connect_loads_miint_table_functions(miint_extension, tmp_path):
+def test_connect_loads_miint_table_functions(con, tmp_path):
     """miintax reads trees with miint's read_newick. With a local build, loading also
     goes through the build-stamp check from start to finish."""
     tree = tmp_path / "t.nwk"
     tree.write_text("((A:1,B:2)C:3,D:4)root;")
-    with connect(extension=miint_extension) as con:
-        count = con.execute("SELECT count(*) FROM read_newick(?)", [str(tree)])
-        assert count.fetchone()[0] == 5
+    count = con.execute("SELECT count(*) FROM read_newick(?)", [str(tree)])
+    assert count.fetchone()[0] == 5
+
+
+def test_a_file_that_is_not_a_miint_build_fails_naming_it(tmp_path, monkeypatch):
+    """A local build that DuckDB can't load fails naming the file, the DuckDB version
+    and platform it must be built for, and the variable that chose it."""
+    path = tmp_path / "miint.duckdb_extension"
+    path.write_bytes(b"not an extension")
+    monkeypatch.setenv("MIINT_EXTENSION", str(path))
+    with pytest.raises(MiintUnavailable) as raised:
+        connect()
+    message = str(raised.value)
+    for part in (str(path), *duckdb_build()):
+        assert part in message
+    assert "MIINT_EXTENSION" in message
+
+
+def test_the_capability_check_names_each_missing_function():
+    """A miint without a function miintax calls must fail when connecting, naming
+    what's missing, rather than later inside a query. Here a plain DuckDB connection
+    has read_newick, as a macro, and lacks the other two."""
+    with duckdb.connect() as plain:
+        plain.execute("CREATE MACRO read_newick(path) AS TABLE SELECT path")
+        with pytest.raises(MiintUnavailable) as raised:
+            require_functions(plain)
+    message = str(raised.value)
+    assert "read_ncbi_taxdump, read_ncbi_taxdump_names" in message
+    assert "read_newick" not in message
+
+
+def test_connect_checks_for_every_function_miintax_calls(monkeypatch):
+    """connect() runs the capability check on the miint it loads."""
+    absent = "no_such_miint_function"
+    monkeypatch.setattr(db, "MIINT_FUNCTIONS", (*db.MIINT_FUNCTIONS, absent))
+    with pytest.raises(MiintUnavailable, match=absent):
+        connect()
+
+
+def test_connect_allows_unsigned_extensions(con):
+    """miint's published builds are unsigned, and DuckDB refuses an unsigned extension
+    unless this is on. It goes once miint is signed."""
+    setting = "SELECT current_setting('allow_unsigned_extensions')"
+    assert con.execute(setting).fetchone()[0] is True
+
+
+def test_a_failed_retry_reports_both_install_errors(empty_repository, monkeypatch):
+    """When INSTALL fails and the FORCE INSTALL retry fails for another reason (the
+    machine is offline, say), both reasons are reported. The first is often the one
+    to fix."""
+    errors = iter([duckdb.IOException("first failure"), duckdb.IOException("retry")])
+
+    def failing_open(database, config, *statements):
+        raise next(errors)
+
+    monkeypatch.setattr(db, "_open", failing_open)
+    with pytest.raises(MiintUnavailable) as raised:
+        connect()
+    assert "first failure" in str(raised.value) and "retry" in str(raised.value)
+
+
+def test_a_build_for_another_duckdb_is_a_miint_failure():
+    """A caller catches MiintUnavailable for every way miint fails to load, and a build
+    for another DuckDB commit is one of them."""
+    with pytest.raises(MiintUnavailable):
+        require_matching_build("abc1234567", "d54cbbe3df")
+
+
+def test_miint_functions_lists_the_miint_functions_miintax_calls(con):
+    """The capability check is only as good as its list. The functions miint adds to
+    DuckDB that miintax's code calls are exactly MIINT_FUNCTIONS."""
+    query = "SELECT DISTINCT function_name FROM duckdb_functions()"
+    with duckdb.connect() as plain:
+        duckdb_own = {name for (name,) in plain.execute(query).fetchall()}
+    miint_adds = {name for (name,) in con.execute(query).fetchall()} - duckdb_own
+    source = "\n".join(p.read_text() for p in Path(db.__file__).parent.glob("*.py"))
+    called = {n for n in miint_adds if re.search(rf"\b{re.escape(n)}\s*\(", source)}
+    assert called == set(db.MIINT_FUNCTIONS)

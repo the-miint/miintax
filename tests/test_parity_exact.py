@@ -9,35 +9,33 @@ other record must get pltax's lineage, rank and method.
 import pytest
 from reference import assert_same_rows, from_pltax
 
-from miintax.db import connect
 from miintax.exact import exact_pass
 from miintax.sources import load_ncbi
 from miintax.sql import literal
 
-pytestmark = [pytest.mark.parity, pytest.mark.miint]
+pytestmark = pytest.mark.parity
 
 # The records miintax found more than one candidate lineage for.
 AMBIGUOUS = "SELECT id FROM exact_assignment WHERE n_alternatives > 1"
 
 
 @pytest.fixture
-def exact(miint_extension, parity_file, parity_input):
+def exact(con, parity_file, parity_input):
     """A connection after the exact pass on pltax's GTDB and LTP structs (r232 and
     10_2024) and the reference taxdump."""
-    with connect(extension=miint_extension) as con:
-        for table, struct in (
-            ("gtdb_lineage", "lineage_gtdb_struct"),
-            ("ltp_lineage", "lineage_ltp_struct"),
-        ):
-            path = parity_file(f"components/{table}.parquet")
-            con.execute(
-                f"""CREATE TABLE {table} AS
-                    SELECT accession_greengenes2 AS id, {from_pltax(struct)} AS lin
-                    FROM read_parquet({literal(path)})"""
-            )
-        load_ncbi(con, str(parity_input("ncbi_taxdump")))
-        exact_pass(con)
-        yield con
+    for table, struct in (
+        ("gtdb_lineage", "lineage_gtdb_struct"),
+        ("ltp_lineage", "lineage_ltp_struct"),
+    ):
+        path = parity_file(f"components/{table}.parquet")
+        con.execute(
+            f"""CREATE TABLE {table} AS
+                SELECT accession_greengenes2 AS id, {from_pltax(struct)} AS lin
+                FROM read_parquet({literal(path)})"""
+        )
+    load_ncbi(con, str(parity_input("ncbi_taxdump")))
+    exact_pass(con)
+    return con
 
 
 def pltax_exact(path):

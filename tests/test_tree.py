@@ -3,7 +3,6 @@ nearest-target search relies on."""
 
 import pytest
 
-from miintax.db import connect
 from miintax.tree import check_tree, load_tree
 
 TREE_COLUMNS = [
@@ -94,50 +93,42 @@ def test_check_tree_rejects(con, nodes, message):
         check_tree(con, "t")
 
 
-@pytest.mark.miint
-def test_read_newick_numbers_nodes_in_postorder(miint_extension, tmp_path):
+def test_read_newick_numbers_nodes_in_postorder(con, tmp_path):
     """Characterizes miint, whose docs don't promise an order: children before parents,
-    siblings in Newick order, root last. pltax broke ties by taking the first child,
-    so the search in M5 relies on sibling order too."""
+    siblings in Newick order, root last. pltax's nearest-tip search broke ties by
+    taking the first child, so a faithful port of it relies on sibling order too."""
     path = tmp_path / "t.nwk"
     path.write_text("((a:1,b:2)x:1,(c:1,d:1)y:2)r;\n")
-    with connect(extension=miint_extension) as con:
-        got = con.execute(
-            "SELECT name, node_index FROM read_newick(?) ORDER BY node_index",
-            [str(path)],
-        ).fetchall()
+    got = con.execute(
+        "SELECT name, node_index FROM read_newick(?) ORDER BY node_index",
+        [str(path)],
+    ).fetchall()
     assert got == [("a", 0), ("b", 1), ("x", 2), ("c", 3), ("d", 4), ("y", 5), ("r", 6)]
 
 
-@pytest.mark.miint
-def test_load_tree_creates_a_checked_tree_table(miint_extension, tmp_path):
+def test_load_tree_creates_a_checked_tree_table(con, tmp_path):
     """load_tree keeps read_newick's schema, so miint's tree functions apply to it."""
     path = tmp_path / "t.nwk"
     path.write_text("((a:1,b:2)x:1,(c:1,d:1)y:2)r;\n")
-    with connect(extension=miint_extension) as con:
-        load_tree(con, str(path))
-        description = con.execute("SELECT * FROM tree LIMIT 0").description
-        assert [d[0] for d in description] == TREE_COLUMNS
-        counts = con.execute("SELECT count(*), count(*) FILTER (is_tip) FROM tree")
-        assert counts.fetchone() == (7, 4)
+    load_tree(con, str(path))
+    description = con.execute("SELECT * FROM tree LIMIT 0").description
+    assert [d[0] for d in description] == TREE_COLUMNS
+    counts = con.execute("SELECT count(*), count(*) FILTER (is_tip) FROM tree")
+    assert counts.fetchone() == (7, 4)
 
 
-@pytest.mark.miint
-def test_load_tree_rejects_duplicate_tip_names(miint_extension, tmp_path):
+def test_load_tree_rejects_duplicate_tip_names(con, tmp_path):
     """A real Newick file with a repeated tip name fails at load, not later."""
     path = tmp_path / "t.nwk"
     path.write_text("((a:1,a:2)x:1,c:1)r;\n")
-    with connect(extension=miint_extension) as con:
-        with pytest.raises(ValueError, match="duplicate tip names: a"):
-            load_tree(con, str(path))
+    with pytest.raises(ValueError, match="duplicate tip names: a"):
+        load_tree(con, str(path))
 
 
-@pytest.mark.miint
-def test_load_tree_rejects_an_unnamed_tip(miint_extension, tmp_path):
+def test_load_tree_rejects_an_unnamed_tip(con, tmp_path):
     """read_newick names an unlabeled tip '' rather than NULL. Such a tip can never be
     matched to a record, so it fails at load."""
     path = tmp_path / "t.nwk"
     path.write_text("((a:1,:1)x:1,c:1)r;\n")
-    with connect(extension=miint_extension) as con:
-        with pytest.raises(ValueError, match="tips without a name: 1"):
-            load_tree(con, str(path))
+    with pytest.raises(ValueError, match="tips without a name: 1"):
+        load_tree(con, str(path))
