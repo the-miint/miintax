@@ -11,18 +11,7 @@ more often.
 """
 
 import pytest
-from pass_inputs import PLTAX_GTDB, PLTAX_LTP, lin, tables
-
-from miintax.exact import exact_pass
-from miintax.phylo import phylo_pass
-from miintax.tree import load_tree
-
-# pltax's tree for its polyphyletic tests (test_integrate.py), with GD's branch length
-# left open: GD and GE carry two pieces of LC's split species, gC sC.
-PLTAX_TREE = (
-    "((GA:0.1,LA:0.2):0.3,(GB:0.2,LB:0.1,GC:0.5):0.2,"
-    "(GD:{gd},LC:0.2,GE:0.2):0.2,(LD:0.1,LE:0.1):0.1)root;"
-)
+from pass_inputs import PLTAX_GTDB, PLTAX_LTP, PLTAX_TREE, lin, run_passes
 
 # The other tests' records: two pieces of gA sA, and the record whose label they split.
 FAMILY = "dA;pA;cA;oA;fA"
@@ -33,14 +22,8 @@ L1_EXACT = ("genus", "exact", lin(f"{FAMILY};gA"), 1, None)
 
 
 def run(con, tmp_path, newick, gtdb, ltp, ncbi=()):
-    """Run the exact pass, load newick as the tree and run the polyphyletic pass.
-    Return ltp_assignment."""
-    tables(con, gtdb, ltp, ncbi)
-    exact_pass(con)
-    path = tmp_path / "tree.nwk"
-    path.write_text(newick + "\n")
-    load_tree(con, str(path))
-    phylo_pass(con)
+    """Run the passes (see run_passes) and return ltp_assignment."""
+    run_passes(con, tmp_path, newick, gtdb, ltp, ncbi)
     return assignment(con)
 
 

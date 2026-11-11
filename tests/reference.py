@@ -118,6 +118,28 @@ def load_pltax_lineages(con, parity_file):
         )
 
 
+def pltax_final(path):
+    """pltax's final LTP state as (id, lin, method, rank).
+
+    An unassigned record has an all-NULL struct, here NULL. The last processing message
+    of an assigned record names its rank and method: 'Phylogenetic polyphyletic <rank>
+    match to GTDB', or 'Exact <rank> match to GTDB', followed by 'using the same NCBI
+    tax ID' for a synonym."""
+    return f"""
+        SELECT id,
+               CASE WHEN s['domain'] IS NOT NULL THEN {from_pltax("s")} END AS lin,
+               CASE WHEN starts_with(msg, 'Phylogenetic') THEN 'phylogenetic'
+                    WHEN starts_with(msg, 'Exact')
+                         AND ends_with(msg, 'using the same NCBI tax ID')
+                    THEN 'ncbi_synonym'
+                    WHEN starts_with(msg, 'Exact') THEN 'exact' END AS method,
+               CASE WHEN method IS NOT NULL
+                    THEN nullif(regexp_extract(msg, '(\\w+) match', 1), '') END AS rank
+        FROM (SELECT accession_ltp AS id, lineage_greengenes2_struct AS s,
+                     processing_messages[-1] AS msg
+              FROM read_parquet({literal(path)}))"""
+
+
 def assert_same_rows(con, ours, theirs):
     """Fail unless two queries return the same multiset of rows, showing examples of
     each side's extra rows."""

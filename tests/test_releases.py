@@ -5,13 +5,13 @@ reads with the same SQL, or for GTDB, which miint downloads over HTTP only, the 
 directory served on the loopback interface. No test touches the network."""
 
 import functools
-import gzip
 import http.server
 import json
 import threading
 
 import duckdb
 import pytest
+from input_files import write_tsv
 
 from miintax.db import connect
 from miintax.sources import (
@@ -34,14 +34,6 @@ ARC = (
     "d__Archaea;p__Thermoproteota;c__Nitrososphaeria;o__Nitrososphaerales;"
     "f__Nitrosopumilaceae;g__Nitrosopumilus;s__Nitrosopumilus maritimus"
 )
-
-
-def write_tsv(path, header, rows):
-    text = "".join("\t".join(fields) + "\n" for fields in [header, *rows])
-    opener = gzip.open if path.suffix == ".gz" else open
-    with opener(path, "wt", encoding="utf-8", newline="") as f:
-        f.write(text)
-    return path
 
 
 def rows(con, query):

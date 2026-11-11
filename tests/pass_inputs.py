@@ -1,8 +1,12 @@
-"""Inputs for the tests of the exact and polyphyletic passes: the records of pltax's own
-tests, and builders for the passes' input tables."""
+"""Inputs for the tests of the exact and polyphyletic passes: the records and tree of
+pltax's own tests, builders for the passes' input tables, and a runner for the
+passes."""
 
 from miintax.constants import RANKS, SPECIES, TAGS
+from miintax.exact import exact_pass
 from miintax.lineage import POLY, parse_lineages
+from miintax.phylo import phylo_pass
+from miintax.tree import load_tree
 
 # The GTDB and LTP records of pltax's test_integrate.py, which its tests of the exact
 # and polyphyletic passes share.
@@ -25,6 +29,13 @@ PLTAX_LTP = [
     # No family match in GTDB.
     ("LE", "dA;pB;cB;oB;fX;gX;gX sX"),
 ]
+
+# pltax's tree for its polyphyletic tests (test_integrate.py), with GD's branch length
+# left open: GD and GE carry two pieces of LC's split species, gC sC.
+PLTAX_TREE = (
+    "((GA:0.1,LA:0.2):0.3,(GB:0.2,LB:0.1,GC:0.5):0.2,"
+    "(GD:{gd},LC:0.2,GE:0.2):0.2,(LD:0.1,LE:0.1):0.1)root;"
+)
 
 
 def lin(lineage):
@@ -56,3 +67,14 @@ def tables(con, gtdb, ltp, ncbi=()):
     )
     if ncbi:
         con.executemany("INSERT INTO ncbi_names VALUES (?, ?, ?, ?)", list(ncbi))
+
+
+def run_passes(con, tmp_path, newick, gtdb, ltp, ncbi=()):
+    """Create the passes' input tables from gtdb, ltp and ncbi (see tables), run the
+    exact pass, load newick as the tree and run the polyphyletic pass."""
+    tables(con, gtdb, ltp, ncbi)
+    exact_pass(con)
+    path = tmp_path / "tree.nwk"
+    path.write_text(newick + "\n")
+    load_tree(con, str(path))
+    phylo_pass(con)

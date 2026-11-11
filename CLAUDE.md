@@ -44,8 +44,17 @@ $PY -m pytest                                    # all but the parity tiers, whi
 MIINT_EXTENSION=~/ResearchWork/software/duckdb-miint/build/release/extension/miint/miint.duckdb_extension \
   $PY -m pytest                                  # with a local miint build
 ~/miniconda3/envs/miintax/bin/ruff check . && ~/miniconda3/envs/miintax/bin/ruff format --check .
+# a build on the reference inputs, writing PREFIX.primary.tsv, PREFIX.secondary.tsv and
+# PREFIX.duckdb; put PREFIX outside the repository
+~/miniconda3/envs/miintax/bin/miintax build \
+  --gtdb-metadata ../gtdb-r232 --gtdb-qc-failed ../gtdb-r232 --ltp LTP_10_2024.csv \
+  --taxdump ../taxdump.tar.gz --tree ../2026.04.01-placements/placement.rt.nwk --output PREFIX
 ```
 
+- **`miintax build`** keeps every stage in a DuckDB database, by default
+  `<prefix>.duckdb`, for inspection in the DuckDB shell. It refuses a database that
+  exists; `--database :memory:` keeps none. `miintax build --help` lists the options,
+  including the release shortcuts `--gtdb-release` and `--ltp-release`.
 - **miint is required,** never skipped. Every connection comes from
   `miintax.db.connect`, which loads miint and checks that it has every function miintax
   calls. The miint loaded is the local build that `MIINT_EXTENSION` names, if set.

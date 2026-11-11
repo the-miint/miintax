@@ -11,6 +11,19 @@ earlier polars implementation in `pltax/`, which is kept until the port is verif
 **Status:** under construction. `DESIGN.md` has the design, the milestones and their
 status.
 
+## Usage
+
+```bash
+miintax build \
+  --gtdb-metadata bac120_metadata_r232.tsv.gz --gtdb-metadata ar53_metadata_r232.tsv.gz \
+  --gtdb-qc-failed qc_failed_r232.tsv --ltp LTP_10_2024.csv \
+  --taxdump taxdump.tar.gz --tree placement.rt.nwk --output gg2
+```
+
+This writes `gg2.primary.tsv` and `gg2.secondary.tsv` for tax2tree, and keeps every
+stage in `gg2.duckdb`. `--gtdb-release 232` and `--ltp-release LTP_10_2024` download a
+release once into a cache instead. `miintax build --help` lists every option.
+
 ## Development
 
 ```bash
@@ -18,9 +31,10 @@ conda create -n miintax -c conda-forge python=3.12 pip
 conda activate miintax
 pip install -e '.[dev]'
 pytest                                               # unit tests
-MIINT_EXTENSION=/path/to/miint.duckdb_extension pytest   # also runs tests that need miint
+MIINTAX_PARITY_DIR=/path/to/miintax-parity pytest    # also the parity tests
 ruff check . && ruff format --check .
 ```
 
-`MIINT_EXTENSION` must point at a miint build for the same DuckDB version as the
-installed `duckdb` package (currently 2.0.0).
+miint is required. It is installed from its repository on first use, or loaded from a
+local build that `MIINT_EXTENSION` names, which must be built for the same DuckDB version
+as the installed `duckdb` package (currently 2.0.0).

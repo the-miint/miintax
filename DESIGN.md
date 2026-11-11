@@ -357,7 +357,7 @@ miintax/
   tree.py         loading and checking the tree table
   phylo.py        polyphyletic pass, on miint's nearest-genome search; ltp_assignment
   output.py       taxonomy tables (primary and secondary), provenance, TSV writer
-  build.py        build(): runs the stages in order, from the inputs to the outputs
+  pipeline.py     build(): runs the stages in order, from the inputs to the outputs
   cli.py          `miintax build`, on argparse (later `check` and `diff`)
 tests/
   conftest.py     fixtures for each tier (§5.1)
@@ -457,13 +457,16 @@ STRUCT(domain, phylum, class, "order", family, genus, species,
   | `--ltp-release LTP_MM_YYYY` | instead of `--ltp`: that LTP release's csv, downloaded once |
   | `--taxdump` | a `.tar.gz` or an extracted directory; omitted, miint's current dump |
   | `--tree` | Newick only (Q6); required |
-  | `--output PREFIX` | required; its directory must exist |
+  | `--output PREFIX` | required; a file prefix, not a directory; its directory must exist; an existing `PREFIX.primary.tsv` or `PREFIX.secondary.tsv` is refused |
   | `--database PATH` | default `PREFIX.duckdb`; `:memory:` keeps nothing; an existing file is refused |
   | `--miint-extension PATH` | |
 
   Exactly one GTDB source and one LTP source are given; `--gtdb-qc-failed` comes only
-  with `--gtdb-metadata`. An argument error exits 2. A failure during the build prints
-  `miintax: error: …` and exits 1, leaving a partial database as it is.
+  with `--gtdb-metadata`. An argument error exits 2, before anything is created. miint
+  is loaded before the database is created, so a miint that fails to load leaves no
+  file. A failure during the build prints `miintax: error: …` and exits 1; a partial
+  database is kept for inspection, and the message says where it is. Both TSVs are
+  checked before either is written.
 
   A release shortcut (`--gtdb-release R`, `--ltp-release LTP_MM_YYYY`) downloads its
   files once into the miintax cache (`$MIINTAX_CACHE_DIR`, else
@@ -1933,8 +1936,8 @@ the code, miint and the reference data.
 
 ### M6: Outputs, CLI, end-to-end parity
 
-*Status: plan approved (2026-11-10). Plan: required (output contract, CLI). The approved
-plan is below.*
+*Status: done (2026-11-10); reviewed and approved. Plan: required (output contract,
+CLI). The approved plan is below, followed by the result and the review.*
 
 - **Goal:** produce the primary and secondary tables and TSVs, the provenance table and
   `miintax build`, and meet the parity definition in §5.3.
@@ -1956,6 +1959,9 @@ plan is below.*
     `--database :memory:` keeps nothing. No parquet.
   - **Q9:** the internal base-plus-suffix struct stays through M7.
   - **Parity:** *P* is excluded and *A* widened (§5.3).
+- **Decided in green (2026-11-10):** `build()` lives in `miintax/pipeline.py`, not
+  `build.py`. Exporting `build` from `miintax` would otherwise hide the module
+  `miintax.build` behind the function of the same name.
 
 #### M6 plan
 
@@ -2004,7 +2010,7 @@ In memory, on the reference inputs: the raw `../gtdb-r232/` directory, `ltp_csv`
 - **`write_outputs(con, prefix)`** writes `<prefix>.primary.tsv` and
   `<prefix>.secondary.tsv`, and logs their line counts.
 
-##### `miintax/build.py`
+##### `miintax/pipeline.py` (planned as `build.py`)
 
 `build(con, *, tree, gtdb_metadata=(), gtdb_qc_failed=None, gtdb_release=None, ltp=None,
 ltp_release=None, taxdump=None, cache_dir=None)`:
@@ -2068,7 +2074,7 @@ the scratchpad to show it fails at its own assertion.
 
 ##### Green, refactor, review
 
-- **Green:** `output.py`, `build.py`, `cli.py`, `__init__` and the script; reinstall
+- **Green:** `output.py`, `pipeline.py`, `cli.py`, `__init__` and the script; reinstall
   editable; run all tiers; time `miintax build` on the reference inputs. Mutation
   checks: suffixes filled in the secondary, no restriction to tips, sorting by lineage
   only, quoting.
@@ -2076,6 +2082,92 @@ the scratchpad to show it fails at its own assertion.
   the `miintax build` command in CLAUDE.md.
 - **Review:** `/code-review medium` on the milestone diff, then the user's review, then
   the squash into `M6: Outputs, CLI, end-to-end parity` with `m6-phases-backup`.
+
+#### M6 result
+
+- **Modules:**
+  - `miintax/output.py`: `build_outputs`, `write_tsv` and `write_outputs`;
+  - `miintax/pipeline.py`: `build()`;
+  - `miintax/cli.py`: `miintax build`;
+  - `miintax` exports `connect` and `build`, and `pyproject.toml` installs the
+    `miintax` script.
+- **Tests:** 43 new.
+  - `test_output.py` (26) runs pltax's records through the passes, plus three extra
+    LTP records: one with suffixes in LTP's own lineage, one without a species, and
+    one that matches nothing.
+  - `test_cli.py` (15) and `test_output.py`'s `build()` tests run a tiny build from
+    files that `tests/input_files.py` writes.
+  - `test_parity_build.py` (2) builds from the raw reference inputs.
+  - All tiers: 247 pass; the unit tier has 230 passed and 17 skipped in 14 s.
+- **Parity:** the definition in §5.3 holds, with exactly the prototype's numbers:
+  |*A*| = 351, |*P*| = 569, *U* ⊆ *A*; primary 29,625 lines against ref1's 29,625,
+  28,789 kept and byte-equal; secondary 4,944 against 4,897, 4,123 kept and
+  byte-equal. Provenance has one row per primary line: 12,002 GTDB genomes and 17,623
+  LTP records.
+- **Runtime and memory** of `miintax build` on the reference inputs (`/usr/bin/time
+  -l`; three runs each, byte-identical files):
+
+  | Database | Time | Max RSS | Peak footprint |
+  |---|---|---|---|
+  | file, `PREFIX.duckdb` (203 MB) | 11.3–11.5 s | 3.30–3.42 GB | 1.14–1.17 GB |
+  | `:memory:` | 9.3–9.5 s | 3.98–4.03 GB | 1.65–1.72 GB |
+
+  pltax took 56–76 s and 4.2–4.5 GB. The plan expected under 3 GB, from a prototype
+  that measured 2.95 GB. The peak comes from miint's taxdump readers: reading the
+  2024-09-13 dump adds about 2 GB of RSS (names about 1.1 GB, nodes 1.3–1.5 GB), from
+  the `.tar.gz` or an extracted directory alike, while the resulting `ncbi_names`
+  holds 0.3 GB. miintax's own stages add little after that.
+- **Mutation checks:** each mutant of `output.py` fails at least one test: suffixes
+  filled in the secondary; no restriction to tips in the primary, or in the secondary;
+  incomplete records kept in the secondary; sorting by lineage only; no check for
+  fields tax2tree can't read.
+- **Deviations from the plan:**
+  - `build()` lives in `miintax/pipeline.py` (decided with the user in green).
+  - One parity test compares both files, so one build covers both; a second checks
+    provenance.
+  - Tests beyond the plan: suffixes in LTP's own lineage aren't filled; a record that
+    matches nothing; a GTDB id with two rows (D12); `build()` through the release
+    shortcuts; a failed build keeps its partial database; `--miint-extension`.
+  - With permission, the duplicate-id test's two expected rows were put in byte order
+    in green; the lineages were unchanged.
+- **Open for review:** a failed build keeps its partial database, as planned, so
+  rerunning the same command is refused until that file is removed. Decided in review:
+  keep it.
+
+#### M6 review
+
+`/code-review medium` on `f2450d7..44f76f5` (2026-11-10): 9 findings, each checked
+against the code, DuckDB and the reference build.
+- **Fixed, with tests:**
+  - **A miint that failed to load left a database file** (12 KB, checked with a
+    repository that can't be reached), so the rerun was refused. The CLI now loads
+    miint in memory first.
+  - **The primary file was written before the secondary table was checked,** so a bad
+    secondary row left one new file beside an old one. Both are checked first.
+  - **An empty or NULL field got through:** DuckDB's writer quotes `''` as `""` and
+    writes NULL as an empty field (checked; it quotes nothing else besides tab, CR, LF
+    and `"`). `write_tsv` now refuses both. The passes can't produce either: ids are
+    tree tips and lineages always hold the tags.
+  - **Only FileNotFoundError among OSErrors was reported;** a PermissionError from the
+    LTP cache's `mkdir` was a traceback. The CLI now catches OSError.
+  - **An `--output` naming a directory** wrote hidden files (`results/.primary.tsv`). It
+    is refused.
+- **Decided with the user:**
+  - existing `PREFIX.primary.tsv` or `PREFIX.secondary.tsv` are refused, like the
+    database, so the files and the database always come from one build;
+  - a failed build keeps its partial database, and the message now names it.
+- **Dismissed, with evidence:**
+  - **an id that is both an LTP record and a GTDB genome** would give two primary lines:
+    none in the reference, GenBank accessions can't take the `G` + 9 digits form, and
+    pltax concatenated the same way. M8's I2 checks ids per file;
+  - **the source checks are written in both the CLI and `build()`:** the CLI's
+    messages name options and `build()`'s name parameters, both pinned by tests; three
+    one-line checks;
+  - **`_taxonomy` formats each rank twice** (in `bare_names` and in `format_gg2`):
+    `build_outputs` takes 0.13 s on the reference.
+- **After the fixes:** 258 pass on all tiers; the unit tier has 241 passed and 17
+  skipped. `miintax build` on the reference inputs takes 11.6 s and 3.21 GB, with files
+  byte-identical to before.
 
 ### M7: Retire pltax
 
@@ -2322,16 +2414,24 @@ synonym match, otherwise all NULL.
 ### A.6 Outputs
 
 - **Primary:**
-  - LTP records with their final lineage, all NULL if unassigned;
-  - plus GTDB records with their own lineage;
+  - LTP records with their final lineage, all NULL if unassigned, which formats as
+    `d__; p__; c__; o__; f__; g__; s__`;
+  - plus GTDB records with their own lineage, one line per GTDB row (D12);
   - restricted to ids that are tree tips;
   - formatted per A.2 and sorted.
 - **Secondary:**
-  1. Take LTP records whose final lineage has any NULL rank.
+  1. Take LTP records whose final lineage has any NULL rank; an unassigned record has
+     all of them NULL.
   2. Fill those ranks with the base names from LTP's own lineage. Suffixes are not filled,
-     so they stay NULL at filled ranks.
+     so they stay NULL at filled ranks, even where LTP's lineage has one.
   3. Keep a record only if all seven ranks are then set.
   4. Restrict to tree tips, format and sort.
+- **Files:** polars' `write_csv` with a tab separator and no header: `id<TAB>lineage`
+  lines, a final newline, sorted by lineage only, so tied lineages come in an arbitrary
+  order (D10). polars would quote a field holding a tab, a line break or a `"`; none
+  occurs in the reference output.
+- **miintax (M6):** the same lines, sorted by lineage and then id. A field polars would
+  quote raises instead, naming the ids, since tax2tree doesn't unquote.
 
 ## Appendix B: The pltax reference runs
 

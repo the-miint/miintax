@@ -13,6 +13,9 @@ dependencies = ["duckdb==2.0.0"]
 [project.optional-dependencies]
 dev = ["pytest", "ruff"]
 
+[project.scripts]
+miintax = "miintax.cli:main"
+
 [tool.setuptools]
 # pltax/ stays in the tree as the port's reference; it is not packaged.
 packages = ["miintax"]

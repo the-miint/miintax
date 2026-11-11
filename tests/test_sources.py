@@ -1,11 +1,11 @@
 """Reading and normalizing the GTDB, LTP and NCBI inputs: a faithful port of pltax's
 GTDB and LTP readers. Each test writes its own small input files."""
 
-import gzip
 import logging
 
 import duckdb
 import pytest
+from input_files import write_dmp, write_ltp, write_tsv
 
 from miintax.db import connect
 from miintax.sources import (
@@ -28,15 +28,6 @@ ARC = (
 ACTINO = (
     "d__Bacteria;p__Actinomycetota;c__Actinomycetia;o__Actinomycetia_A;f__F;g__G;s__G s"
 )
-
-
-def write_tsv(path, header, rows):
-    """A tab-separated file with a header row, gzipped when path ends in .gz."""
-    text = "".join("\t".join(fields) + "\n" for fields in [header, *rows])
-    opener = gzip.open if path.suffix == ".gz" else open
-    with opener(path, "wt", encoding="utf-8", newline="") as f:
-        f.write(text)
-    return path
 
 
 def rows(con, query):
@@ -220,17 +211,6 @@ def test_duplicate_and_missing_ids_are_kept_and_logged(con, tmp_path, caplog):
 # --- LTP -------------------------------------------------------------------------------
 
 LTP_LINEAGE = "Bacteria;Bacillota;Bacilli;Bacillales;Bacillaceae;Bacillus"
-
-
-def write_ltp(path, records, encoding="cp1252"):
-    """LTP's csv: no header, tab-separated, cp1252, five columns of which the first
-    three are accession, species and lineage. None becomes an empty field."""
-    lines = [
-        "\t".join([accession, species or "", lineage or "", "x", ""])
-        for accession, species, lineage in records
-    ]
-    path.write_bytes(("\n".join(lines) + "\n").encode(encoding))
-    return str(path)
 
 
 def ltp_lineages(con, tmp_path, *records):
@@ -434,11 +414,6 @@ def test_ncbi_names_query_with_a_taxdump():
     query = ncbi_names_query("/x/taxdump.tar.gz")
     assert "read_ncbi_taxdump_names('/x/taxdump.tar.gz')" in query
     assert "read_ncbi_taxdump('/x/taxdump.tar.gz')" in query
-
-
-def write_dmp(path, records):
-    """A taxdump .dmp file: fields separated by '\\t|\\t', lines ending '\\t|'."""
-    path.write_text("".join("\t|\t".join(r) + "\t|\n" for r in records))
 
 
 def test_load_ncbi_reads_every_name_with_its_rank(con, tmp_path):

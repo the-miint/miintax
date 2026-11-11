@@ -8,7 +8,7 @@ classification of each LTP record's type-strain genome.
 """
 
 import pytest
-from reference import from_pltax, load_pltax_lineages
+from reference import load_pltax_lineages, pltax_final
 
 from miintax.exact import exact_pass
 from miintax.lineage import RANK_LIST, format_gg2, parse_lineages, taxon_value
@@ -34,28 +34,6 @@ def phylo(con, parity_file, parity_input):
     load_tree(con, str(parity_input("tree")))
     phylo_pass(con)
     return con
-
-
-def pltax_final(path):
-    """pltax's final LTP state as (id, lin, method, rank).
-
-    An unassigned record has an all-NULL struct, here NULL. The last processing message
-    of an assigned record names its rank and method: 'Phylogenetic polyphyletic <rank>
-    match to GTDB', or 'Exact <rank> match to GTDB', followed by 'using the same NCBI
-    tax ID' for a synonym."""
-    return f"""
-        SELECT id,
-               CASE WHEN s['domain'] IS NOT NULL THEN {from_pltax("s")} END AS lin,
-               CASE WHEN starts_with(msg, 'Phylogenetic') THEN 'phylogenetic'
-                    WHEN starts_with(msg, 'Exact')
-                         AND ends_with(msg, 'using the same NCBI tax ID')
-                    THEN 'ncbi_synonym'
-                    WHEN starts_with(msg, 'Exact') THEN 'exact' END AS method,
-               CASE WHEN method IS NOT NULL
-                    THEN nullif(regexp_extract(msg, '(\\w+) match', 1), '') END AS rank
-        FROM (SELECT accession_ltp AS id, lineage_greengenes2_struct AS s,
-                     processing_messages[-1] AS msg
-              FROM read_parquet({literal(path)}))"""
 
 
 def test_every_difference_from_pltax_is_explained(phylo, parity_file):
