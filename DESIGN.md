@@ -56,8 +56,9 @@ work.
 7. **Commit** (Q16, decided). The phase commits are squashed into one milestone commit
    with the subject `M<n>: <title>` and the Co-Authored-By trailer. The same commit
    updates this document: the milestone's status, deviations and measured results.
-8. **Merge** (Q15, decided). `miintax` merges into `main` after M7. From M8 on, each
-   milestone merges once it has been reviewed.
+8. **Merge** (Q15, decided). `main` is fast-forwarded to `miintax` after M7, and from
+   M8 on after each milestone is reviewed and squashed. `miintax` stays the working
+   branch.
 
 M0 produces no code and has no test phases.
 
@@ -83,6 +84,9 @@ These are the user's rules; CLAUDE.md repeats them.
   correctness over parity (Q18, §3.5), and every difference from pltax is explained.
 
 ## 3. Background: pltax
+
+pltax was removed from the repository in M7. It is in the history at `8340342`, the
+commit the parity reference was made with.
 
 ### 3.1 Data flow
 
@@ -129,7 +133,7 @@ Appendix A gives the exact semantics.
 | D4 | The nearest-tip search isn't restricted to the record's label. Targets are every GTDB tip carrying any polyphyletic label at that rank, and the match is dropped afterwards if the labels differ. | Measured in M5b's prototype (§3.5). Restricting the search to the record's label, the intended fix, adds 96 placements, most of them wrong. D4's dropped matches were partly catching D17. | Superseded in M5b: every GTDB genome is searched, and the name and the tree must agree |
 | D5 | Nearest-tip selection compares children by the distance below each child and ignores the edge to the child itself, so it isn't the nearest tip. | `cache_nearest_tip` sorts children by their own cached distance. With pltax's targets, miint's search differs from pltax on 61 records, from D5 and ties (§3.5). | M5b (miint's path lengths) |
 | D6 | The KF303137 manual correction runs after the species is appended to the lineage, so it deletes the species. | rc2 output: `s__` | M13 |
-| D7 | The `data/*-corrections.ndjson` files are never applied, so typos remain. | LTP 10_2024 still has "Yersinia rochesterensi", "Halomonas bachuensi", "Pseudomonas neuropathic". | M13 |
+| D7 | pltax's `data/*-corrections.ndjson` files (now `miintax/data/`) are never applied, so typos remain. | LTP 10_2024 still has "Yersinia rochesterensi", "Halomonas bachuensi", "Pseudomonas neuropathic". | M13 |
 | D8 | Non-breaking spaces in LTP names. 60 rows have them; in 2 rows they are UTF-8 bytes read as cp1252, producing `Â`. A non-breaking space inside a name fails the label regex, so the rank becomes NULL. | LTP 10_2024, e.g. OP696622 | M13 |
 | D9 | The secondary file puts LTP labels under GTDB parents that disagree with GTDB naming, so tax2tree sees the same label under two parents. | Consequence of D2. | M11 (M8 detects it) |
 | D10 | The order of rows with equal lineages is arbitrary (unstable sort). | | M6. Sorting by lineage then id is a permitted deviation that changes no content. |
@@ -303,8 +307,10 @@ estimate. The pass matters most for them, once M9 takes type strains first (Q11)
   - the invariant checks.
 - Until a function is promoted, it is written in miintax with the semantics the miint
   version would have, so promotion (M14) is a swap verified by unchanged output.
-- **miint functions used:** `read_newick`, `read_ncbi_taxdump`, `read_ncbi_taxdump_names`,
-  and httpfs for remote inputs.
+- **miint functions used:** `read_gtdb_metadata`, `read_gtdb_qc_failed`,
+  `read_ncbi_taxdump`, `read_ncbi_taxdump_names`, `read_newick`, `tree_ancestors` and
+  `tree_nearest_tip` (`miintax.db.MIINT_FUNCTIONS`, checked on every connection), plus
+  httpfs for remote inputs.
 
 ### 4.2 Runtime and dependencies
 
@@ -359,6 +365,7 @@ miintax/
   output.py       taxonomy tables (primary and secondary), provenance, TSV writer
   pipeline.py     build(): runs the stages in order, from the inputs to the outputs
   cli.py          `miintax build`, on argparse (later `check` and `diff`)
+  data/           pltax's per-record species-name corrections, unused until M13 (D7)
 tests/
   conftest.py     fixtures for each tier (§5.1)
   reference.py    the parity reference, checked against manifest.json and SHA256SUMS
@@ -378,7 +385,7 @@ creates views for them: `gtdb_tips` and `ltp_tips` (the GTDB and LTP ids that ar
 tips) and `phylo_label_tips` (the tips carrying a placed record's label).
 
 **Internal lineage struct.** This copies pltax's struct so the port can be checked against
-it. It is kept through M7 (Q9, decided in M6).
+it. It is kept until M14, which moves lineage parsing and formatting into miint (Q9).
 
 ```
 STRUCT(domain, phylum, class, "order", family, genus, species,
@@ -2171,7 +2178,7 @@ against the code, DuckDB and the reference build.
 
 ### M7: Retire pltax
 
-*Plan: not required.*
+*Status: done (2026-11-12); reviewed and approved. Plan: not required.*
 
 - **Scope:**
   - Delete `pltax/`, which needs your permission.
@@ -2179,6 +2186,40 @@ against the code, DuckDB and the reference build.
   - Update the docs.
 - **Exit:** every tier is green, and nothing in the repository uses polars, skbio or bp.
   Then merge `miintax` into `main` (Q15).
+- **Decided (2026-11-12):**
+  - delete `pltax/`, its bytecode caches and `pltax.egg-info/`, and the stray
+    `local-cache/` (D15's 62 MB of NCBI caches);
+  - no red phase, since nothing changes behavior;
+  - after the squash, `main` is fast-forwarded to `miintax`; the user decides on
+    pushing;
+  - the phase-backup branches of M1–M6 are deleted.
+
+#### M7 result
+
+- **Removed:** `pltax/`, its code and its own tests (19 files), and the untracked files
+  above. Nothing in the repository imports polars, skbio, bp or pltax.
+- **Moved:** `data/*.ndjson` to `miintax/data/` (58 GTDB and 108 LTP corrections). They
+  aren't packaged until M13 reads them.
+- **pyproject.toml:** the pltax exclusions are gone.
+- **Docs:** CLAUDE.md (how to run pltax again from `8340342`; the corrections data;
+  merging each milestone into `main`), README.md, §3, §4.1 (the seven miint functions,
+  stale since M5a), §4.3 and R4.
+- **Tests:** 258 pass on all tiers; the unit tier has 241 passed and 17 skipped in
+  14 s.
+
+#### M7 review
+
+`/code-review medium` on `60f7e2b..93923a3` (2026-11-12): 8 findings, all in the docs.
+- **Fixed:** D7 now names `miintax/data/`; `test_lineage.py` cites pltax's test file at
+  `8340342`; CLAUDE.md names the corrections as the exception to "no data files";
+  M13 notes that the corrections must be declared as package data; §2.1 says `main` is
+  fast-forwarded and `miintax` stays the working branch.
+- **Decided with the user:** Q9's struct is kept until M14, which now owns the
+  decision.
+- **Dismissed:** the test commands with `--rootdir pltax -c pltax/pyproject.toml
+  pltax/tests` name the repository's own directory, which is called `pltax`, and work
+  as written; M1's "`pltax/` stays until M7" records M1's scope. The untracked files in
+  the repository root are the user's, kept on purpose.
 
 ### M8: Invariants and diff tooling
 
@@ -2217,7 +2258,10 @@ explained.*
     correction fails loudly;
   - apply the typo corrections;
   - normalize non-breaking spaces;
-  - treat `superkingdom` and `domain` as the same rank.
+  - treat `superkingdom` and `domain` as the same rank;
+  - declare `miintax/data/*.ndjson` as package data once code reads them:
+    `packages = ["miintax"]` alone leaves them out of a wheel, though an editable
+    install finds them.
 
 ### M14: Move reusable pieces into duckdb-miint
 
@@ -2226,6 +2270,7 @@ explained.*
 - **Scope:** lineage parse and format, base/suffix splitting, polyphyly, the nearest
   labeled tip, and the invariant checks become miint functions (C++ or SQL macros), done
   in the miint repository under its own review loop. miintax then switches to them.
+  Whether the internal base-plus-suffix struct stays is decided here (Q9).
 - **Exit:** miintax's output is identical to M13's.
 
 ## 7. Making Claude effective
@@ -2249,7 +2294,7 @@ explained.*
 | R1 | The DuckDB and miint versions must match. | Version-checked loading (§4.2); pinned `duckdb`. |
 | R2 | Regex and Unicode behave differently in polars (Rust) and DuckDB (RE2). | Component parity on the full real inputs from M2 onward. |
 | R3 | pltax's arbitrary choices limit what parity can check. | The unstable set, `n_alternatives`, and the rule *U* ⊆ *A*. |
-| R4 | miint's functions change while tax2tree is being built. | miintax uses only three miint functions (§4.1). Pinning miint is Q14. |
+| R4 | miint's functions change while tax2tree is being built. | miintax uses seven miint functions (§4.1), and `connect()` fails, naming them, if any is missing. Pinning miint is Q14. |
 | R5 | The faithful port keeps the defects through M6. | Accepted; the defect registry tracks them. |
 | R6 | Performance of the tree pass (662,539 nodes, 7 ranks). | miint's `tree_nearest_tip` searches once for every LTP tip, in 0.08 s; the whole pass took 0.7 s in M5b's prototype. |
 | R7 | Reference inputs live outside git. | The manifest has sha256 sums, and the parity tiers verify them first. |
@@ -2266,7 +2311,7 @@ explained.*
 | Q6 | M3 | **Decided:** Newick only. |
 | Q7 | M6 | **Decided (2026-11-10):** GG2's `d__X; p__Y`, the string the TSVs carry (`format_gg2`). |
 | Q8 | M6 | **Decided (2026-11-10):** no parquet. `miintax build` writes the two TSVs and keeps the database, by default `<prefix>.duckdb`; `--database :memory:` keeps nothing. |
-| Q9 | M6/M7 | **Decided (2026-11-10):** keep the internal base-plus-suffix struct through M7. |
+| Q9 | M6/M14 | **Decided (2026-11-10):** keep the internal base-plus-suffix struct through M7. **Extended in M7's review (2026-11-12):** keep it until M14, which moves lineage parsing and formatting into miint and decides the representation. |
 | Q10 | M8 | When an invariant is violated, should the build fail or report? |
 | Q11 | M9 | Policy for ambiguous matches: reject and fall through, choose by the tree, or take what the alternatives have in common? **Proposal (2026-11-05, from §3.4):** where the record's type strain has a genome in GTDB (84% of LTP 10_2024), take GTDB's lineage for it, keeping only the ranks its type-strain genomes agree on; otherwise an exact species match; otherwise the tree; genus-level names and synonyms last, if at all. Where candidates disagree, keep only the ranks they share. This changes the main evidence, not only how ties are broken, so M9 may need to be split. It needs `gtdb_type_designation_ncbi_taxa` and `ncbi_species_taxid` from the GTDB metadata, which `gtdb_raw` doesn't keep. |
 | Q12 | M10 | Policy for `qc_failed`, and whether to keep GTDB records that have only a domain? |

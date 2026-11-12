@@ -2,8 +2,8 @@
 
 miintax builds the Greengenes2 backbone taxonomy. It combines GTDB's genome taxonomy with
 LTP's type-strain 16S taxonomy, using GTDB names, for the tips of the GG2 placement tree.
-Its output goes to tax2tree. It is a port of pltax (the polars package in `pltax/`) to
-DuckDB and duckdb-miint.
+Its output goes to tax2tree. It is a port of pltax, the earlier polars implementation, to
+DuckDB and duckdb-miint. pltax was removed in M7; it is in the history at `8340342`.
 
 **`DESIGN.md` is the source of truth.** It holds the goals, the milestones and their
 status, the defect registry (D1–D15), the data contract, the open questions, and an exact
@@ -28,7 +28,8 @@ any work.
    user reviews.
 5. Squash the phase commits into `M<n>: <title>`, which also updates the milestone's
    status in DESIGN.md.
-6. Work happens on branch `miintax`, which merges into `main` after M7.
+6. Work happens on branch `miintax`. Each milestone, once reviewed and squashed, is
+   fast-forwarded into `main`.
 
 During the faithful port (M2–M6), reproduce pltax's behavior, defects included. Mark a
 test that pins a defect like `# pltax defect D6: changes in M13`. The exception is the
@@ -68,21 +69,24 @@ MIINT_EXTENSION=~/ResearchWork/software/duckdb-miint/build/release/extension/mii
 - **duckdb is pinned** to the DuckDB version miint is built against. A local miint build
   is stamped with DuckDB's commit hash rather than its version; `miintax.db.connect`
   handles that (DESIGN.md §4.2).
-- **pltax itself** runs only in the `pltax` conda env. Importing pltax downloads the NCBI
-  taxdump into `./local-cache`, so never import it from this repository directory.
-  `pyproject.toml` now describes miintax, so pltax can't be reinstalled from this
-  branch. To rebuild it, install from a worktree at `8340342`, the commit the parity
-  reference was made with.
+- **pltax** was removed in M7. To run it again, install it into the `pltax` conda env
+  from a worktree at `8340342`, the commit the parity reference was made with.
+  Importing pltax downloads the NCBI taxdump into `./local-cache` relative to the
+  current directory, so never import it from this repository's directory.
 
 ## Data
 
+- **Corrections:** `miintax/data/*.ndjson` hold pltax's per-record corrections to GTDB
+  and LTP species names. pltax never applied them (D7), and they stay unused until
+  M13.
 - **Parity reference:**
   `/Users/dtmcdonald/ResearchWork/2023/2023.07.31-new-gg2-taxonomy/miintax-parity/`.
   It holds pltax's outputs, the unstable-id lists, `components/` (pltax's intermediate
   tables) and `manifest.json` (sha256 sums of every input). **Never modify it.** A new
   reference goes in a new directory.
 - **Inputs** (GTDB caches, LTP, taxdump, tree) live in the parent directory; the manifest
-  gives their exact paths. Don't add data files to this repository. Tests write their
+  gives their exact paths. Don't add data files to this repository; the one exception is
+  the corrections in `miintax/data/`. Tests write their
   own small fixture files in `tmp_path`.
   - Parity tests get an input with the `parity_input` fixture, which takes the
     manifest's input name (for example `ltp_csv`).

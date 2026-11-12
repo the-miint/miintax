@@ -1,7 +1,8 @@
 """Lineage parsing and formatting: a faithful port of pltax.
 
-Most cases are ported one-to-one from pltax/tests/test_expr.py, so a difference from
-pltax shows up at the step that causes it, not only in the final taxonomy.
+Most cases are ported one-to-one from pltax's tests/test_expr.py (at commit 8340342), so
+a difference from pltax shows up at the step that causes it, not only in the final
+taxonomy.
 """
 
 import pytest

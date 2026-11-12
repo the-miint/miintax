@@ -6,10 +6,11 @@ GTDB names, for the tips of the GG2 placement tree. The result is the input to t
 
 miintax runs on [DuckDB](https://duckdb.org) with the
 [duckdb-miint](https://github.com/the-miint/duckdb-miint) extension. It replaces pltax, the
-earlier polars implementation in `pltax/`, which is kept until the port is verified.
+earlier polars implementation, and reproduces its output apart from documented
+differences. pltax is in this repository's history at commit `8340342`.
 
-**Status:** under construction. `DESIGN.md` has the design, the milestones and their
-status.
+**Status:** the port is done; fixes to pltax's known defects come next. `DESIGN.md` has
+the design, the milestones and their status.
 
 ## Usage
 
