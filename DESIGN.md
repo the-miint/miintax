@@ -138,7 +138,7 @@ Appendix A gives the exact semantics.
 | D9 | The secondary file puts LTP labels under GTDB parents that disagree with GTDB naming, so tax2tree sees the same label under two parents. | Consequence of D2. | M11 (M8 detects it) |
 | D10 | The order of rows with equal lineages is arbitrary (unstable sort). | | M6. Sorting by lineage then id is a permitted deviation that changes no content. |
 | D11 | GTDB records with only a domain assigned reach the primary file. | rc2: 824 records, from `qc_failed` | M10 (Q12) |
-| D12 | Duplicate G-accessions are possible (RS_ and GB_ versions of one assembly, or a genome in both `qc_failed` and the metadata). None observed in rc2. | None in the r232 parity reference: its 1,052,365 GTDB ids are distinct. The polyphyletic pass handles them (M5b). | M8 |
+| D12 | Duplicate G-accessions are possible (RS_ and GB_ versions of one assembly, or a genome in both `qc_failed` and the metadata). None observed in rc2. | None in the r232 parity reference: its 1,052,365 GTDB ids are distinct. The polyphyletic pass handles them (M5b). | M8 (planned): `load_gtdb` and the exact pass refuse a GTDB id with several rows, naming the ids |
 | D13 | Code with no effect on output: SILVA, the GenBank organism lookup, each LTP record's NCBI taxid, the SDSD01000000 correction, the placement parquet, GTDB 16S-from-tree, `niceify_gtdb` (rewrites `accession_gtdb`, which nothing reads), stripping `s__` from `qc_failed`'s `ncbi_species`, the taxid casts. | Code reading; confirmed by the reference runs | Dropped in M3 |
 | D14 | The synonym path uses the rank string literally. Dumps from before 2025 use `superkingdom`, so domain-level synonyms never match there. | Code reading | M13 |
 | D15 | The NCBI taxdump is loaded at import time from a cache relative to the current directory. | Created a stray `pltax/local-cache/` on 2026-11-04 | Removed by design (M1) |
@@ -363,8 +363,10 @@ miintax/
   tree.py         loading and checking the tree table
   phylo.py        polyphyletic pass, on miint's nearest-genome search; ltp_assignment
   output.py       taxonomy tables (primary and secondary), provenance, TSV writer
+  invariants.py   the invariant checks over an output's lines (M8)
+  diff.py         comparing two outputs, joined with provenance (M8)
   pipeline.py     build(): runs the stages in order, from the inputs to the outputs
-  cli.py          `miintax build`, on argparse (later `check` and `diff`)
+  cli.py          `miintax build`, `check` and `diff`, on argparse
   data/           pltax's per-record species-name corrections, unused until M13 (D7)
 tests/
   conftest.py     fixtures for each tier (§5.1)
@@ -417,6 +419,13 @@ STRUCT(domain, phylum, class, "order", family, genus, species,
 | `ltp_assignment` | id, lin, method, rank, n_alternatives, matched_gtdb_id | M5b |
 | `taxonomy_primary`, `taxonomy_secondary` | id, domain, phylum, class, "order", family, genus, species, strain, lineage: the records written to the two TSVs | M6 |
 | `provenance` | id, source (`ltp`/`gtdb`), method, rank, n_alternatives, matched_gtdb_id: one row per distinct id in `taxonomy_primary`; NULLs for GTDB records | M6 |
+| `lines` | file (`primary`/`secondary`), id, lineage: the lines of the two TSVs, a view of the taxonomy tables | M8 |
+| `invariant_violations` | invariant, file, id, label, detail, all VARCHAR: one row per violation of I1–I4 (M8); empty when every invariant holds | M8 |
+
+`miintax check` and `miintax diff` work in an in-memory database of their own. `check`
+reads the TSVs into `lines`, loads `tree` and creates `invariant_violations`. `diff`
+reads `old_lines`, `new_lines`, `old_provenance` and `new_provenance`, and creates
+`output_diff`.
 
 ### 4.5 Output contract
 
@@ -437,6 +446,10 @@ STRUCT(domain, phylum, class, "order", family, genus, species,
 - **Provenance** for every record (§4.6), in the database only (Q8, decided in M6).
 - **The database** is kept, by default at `<prefix>.duckdb`. It holds every stage, the
   taxonomy tables and provenance. No parquet is written (Q8).
+- **Invariants** (M8, Q10): the build checks I1–I4 on its own lines before writing.
+  While any is violated, no TSV is written and the build fails, naming the violations,
+  which the database keeps in `invariant_violations`. `--allow-violations` writes the
+  files anyway and logs every violation; it is for measurement, never for a release.
 
 ### 4.6 Determinism and ambiguity
 
@@ -467,6 +480,7 @@ STRUCT(domain, phylum, class, "order", family, genus, species,
   | `--output PREFIX` | required; a file prefix, not a directory; its directory must exist; an existing `PREFIX.primary.tsv` or `PREFIX.secondary.tsv` is refused |
   | `--database PATH` | default `PREFIX.duckdb`; `:memory:` keeps nothing; an existing file is refused |
   | `--miint-extension PATH` | |
+  | `--allow-violations` | write the TSVs even if an invariant is violated (M8, §4.5) |
 
   Exactly one GTDB source and one LTP source are given; `--gtdb-qc-failed` comes only
   with `--gtdb-metadata`. An argument error exits 2, before anything is created. miint
@@ -474,6 +488,9 @@ STRUCT(domain, phylum, class, "order", family, genus, species,
   file. A failure during the build prints `miintax: error: …` and exits 1; a partial
   database is kept for inspection, and the message says where it is. Both TSVs are
   checked before either is written.
+
+  A build whose outputs violate an invariant writes no TSV and exits 1, unless
+  `--allow-violations` is given (§4.5).
 
   A release shortcut (`--gtdb-release R`, `--ltp-release LTP_MM_YYYY`) downloads its
   files once into the miintax cache (`$MIINTAX_CACHE_DIR`, else
@@ -485,6 +502,17 @@ STRUCT(domain, phylum, class, "order", family, genus, species,
     not refused; miintax's own cache did refuse it until M5b.
   - **LTP:** read through httpfs once and cached as parquet under `ltp/`. Its download
     URL is looked up in its release API (M3 plan).
+- **`miintax check PREFIX --tree NEWICK [--details PATH]`** (M8) checks I1–I4 on
+  `PREFIX.primary.tsv`, `PREFIX.secondary.tsv` and the tree, so any output can be
+  checked, pltax's included. It prints a report; `--details` writes every violation as
+  a TSV with a header.
+- **`miintax diff OLD NEW [--old-database PATH] [--new-database PATH] [--details PATH]`**
+  (M8) compares two outputs, given as prefixes, line by line, joined with each side's
+  provenance from its database, by default `PREFIX.duckdb` when it exists. It prints a
+  summary; `--details` writes every changed line as a TSV.
+- `check` and `diff` both take `--miint-extension`, and exit as diff(1) does: 0 when
+  every invariant holds or the outputs are identical, 1 when one is violated or they
+  differ, 2 on a usage error or an unreadable or malformed input.
 - **GTDB inputs are read by miint** (`read_gtdb_metadata`, `read_gtdb_qc_failed`): a
   `.tsv` or `.tsv.gz` file, a URL, or a directory holding one release's files. A
   metadata file is named for its domain, as GTDB names them (`bac120_metadata_r232.tsv.gz`,
@@ -585,6 +613,10 @@ Each fix milestone's exit report includes:
 - the invariant report from M8 before and after;
 - `miintax diff` against the previous milestone's output, with every changed record
   explained by its provenance.
+
+The baseline is rebuilt from git, not stored (decided in M8): the previous milestone's
+commit is checked out in a worktree and built on the reference inputs. While I1 fails
+(until M11 fixes D9), both builds use `--allow-violations`.
 
 ## 6. Milestones
 
@@ -2223,9 +2255,9 @@ against the code, DuckDB and the reference build.
 
 ### M8: Invariants and diff tooling
 
-*Plan: required.*
+*Status: plan approved (2026-11-12). Plan: required. The approved plan is below.*
 
-- **Goal:** measure output quality before changing behavior.
+- **Goal:** measure output quality before M9–M13 change behavior.
 - **`miintax check`** reports these invariants over primary ∪ secondary:
   - **I1:** each label (rank and full label) has exactly one parent label;
   - **I2:** each id appears once per file (D12);
@@ -2236,7 +2268,220 @@ against the code, DuckDB and the reference build.
 - **Red tests:** a fixture that violates each invariant, and diff fixtures.
 - **Exit:** the invariant report for the M6 build is recorded here. It is the baseline for
   M9–M13.
-- **Question:** Q10 (fail or warn).
+- **Decided (2026-11-12):**
+  - **Q10, fail on any violation.** A build whose outputs violate any invariant writes
+    no TSV and exits 1. The database keeps the violations in `invariant_violations`,
+    and the message names them. `miintax build --allow-violations` (in Python,
+    `write_outputs(…, allow_violations=True)`) writes the files anyway, still logging
+    every violation. It is for measurement, never for a release. The reference build
+    violates I1 until M11 fixes D9, so until then its baselines and diffs use the flag.
+  - **D12:** a GTDB id with several rows fails the build, naming the ids, both in
+    `load_gtdb` and in the exact pass's input checks. The polyphyletic pass's handling
+    of multi-row genomes becomes unreachable. With the user's permission, its test and
+    the D12-tagged output test are removed, and the D12 sources test changes to expect
+    the error.
+  - **`miintax check PREFIX --tree NEWICK`** reads the two TSVs and the tree, so pltax's
+    ref1 can be checked too. `build` runs the same checks on its own tables.
+  - **Baselines** for M9–M13's diffs are rebuilt from git (§5.4). Nothing is stored.
+
+#### M8 plan
+
+##### Measured before the plan
+
+Read-only, on M6's reference build (from M6's review) and on ref1, each with the
+reference tree:
+
+| | I1: labels with more than one parent | I2 | I3 | I4 |
+|---|---|---|---|---|
+| miintax (M6 build) | 41: genus 40, family 1. All involve the secondary file; 21 within the secondary alone, none within the primary | 0 | 0 | 0 |
+| pltax ref1 | 18: genus 17, order 1. 9 within the secondary, 1 within the primary | 0 | 0 | 0 |
+
+16 of the labels violate I1 in both. These are D9: the secondary fill puts an LTP label
+under a GTDB parent. For example, `f__Bacillaceae` is under `o__Bacillales` in 69
+primary and 10 secondary lines, and under `o__Caryophanales` in 41 secondary lines.
+M5b's conflicts cut more records above genus, and the fill completes them, so miintax
+has more of these than pltax.
+
+##### Lines and labels
+
+Both commands work on **lines**: `lines(file, id, lineage)`, where `file` is
+`'primary'` or `'secondary'`.
+- `build` makes them from `taxonomy_primary` and `taxonomy_secondary`.
+- `check` and `diff` read them from the TSVs with DuckDB's `read_csv`: tab-separated, no
+  header, `quote = ''`, `escape = ''`, `columns = {'id': 'VARCHAR', 'lineage':
+  'VARCHAR'}`, `auto_detect = false`. A line with a third field fails the read.
+
+A lineage is split on `'; '`. Part *i* is the label at rank *i*, tag included; a bare
+tag (`f__`) means the rank is empty. A lineage that isn't seven parts carrying
+`constants.TAGS` in rank order is **malformed**. `check` and `diff` raise `ValueError`
+for malformed lines, naming up to 5 ids. That is an input error, not an invariant.
+
+##### `miintax/invariants.py`
+
+`check_invariants(con)` reads `lines` and `tree`, and creates
+`invariant_violations(invariant, file, id, label, detail)`, all VARCHAR.
+
+| Invariant | Rule | Violation rows |
+|---|---|---|
+| **I1** | Over primary ∪ secondary, each non-empty label at ranks 2–7 has exactly one parent: the part at rank *i*−1, which may be a bare tag | One per label. `file` and `id` are NULL. `detail` lists the parents with their line counts per file, e.g. `o__Bacillales (primary 69, secondary 10); o__Caryophanales (secondary 41)` |
+| **I2** | Each id appears once per file | One per (file, id); `detail` is the line count |
+| **I3** | Every id is a tree tip (`tree WHERE is_tip`) | One per (file, id) |
+| **I4** | No gap: no empty part is followed by a non-empty one | One per (file, id); `label` is the first empty tag, `detail` the lineage |
+
+`summary(con)` returns rows (invariant, description, n, by_rank) for the report, where
+`by_rank` is I1's count per rank.
+
+I5, two builds being identical, isn't a check on one output: `miintax diff` reports no
+change between two builds, and a parity test pins it.
+
+##### `write_outputs` and `build()`
+
+- **`write_outputs(con, prefix, allow_violations=False)`:** after the writability
+  checks, if `invariant_violations` has rows and `allow_violations` is false, it raises
+  `InvariantViolations` (a `ValueError`) before writing anything. The message reads,
+  for example, "41 invariant violations (I1: 41 labels): see invariant_violations in
+  the database; --allow-violations writes the files anyway". With `allow_violations`,
+  it logs a warning per invariant and writes the files.
+- **`pipeline.build()`** runs `check_invariants` after `build_outputs`, over the `lines`
+  view of the taxonomy tables.
+
+##### `miintax/diff.py`
+
+`diff_outputs(con)` reads `old_lines` and `new_lines`, and `old_provenance` and
+`new_provenance`, each possibly empty. It creates `output_diff(file, id, change, rank,
+old_lineage, new_lineage, old_method, old_rank, new_method, new_rank,
+new_n_alternatives, new_matched_gtdb_id)`:
+- `change` is `added`, `removed` or `changed`;
+- `rank` is the most general rank whose label differs;
+- identical lines are left out.
+
+`summary` gives, per file:
+- the old and new line counts;
+- added, removed, changed;
+- changed lines by rank, domain to species;
+- changed LTP lines by (old method → new method).
+
+Provenance comes from a database: `--old-database` and `--new-database`, by default
+`PREFIX.duckdb` when it exists. The report says when a side has none, as ref1 doesn't.
+
+##### `miintax/cli.py`
+
+- **`build`** adds `--allow-violations`. Violations without it exit 1 with the message,
+  and the database is kept, as for other failures.
+- **`check PREFIX --tree NEWICK [--details PATH] [--miint-extension PATH]`** connects in
+  memory, reads the lines, loads the tree (`tree.load_tree`), runs `check_invariants`
+  and prints the report to stdout. `--details` writes every violation row as a TSV with
+  a header. It exits 0 if all hold, 1 if any is violated, and 2 on a usage error or an
+  unreadable or malformed input ("trouble" is 2, as in diff(1)).
+- **`diff OLD NEW [--old-database PATH] [--new-database PATH] [--details PATH]
+  [--miint-extension PATH]`** prints the report; `--details` writes `output_diff` as a
+  TSV. It exits 0 when the outputs are identical, 1 when they differ, and 2 on trouble.
+
+The report is plain text, for example:
+
+```
+I1 each label has one parent: violated by 41 labels (family 1, genus 40)
+  f__Bacillaceae: o__Bacillales (primary 69, secondary 10); o__Caryophanales (secondary 41)
+  … (5 examples)
+I2 each id appears once per file: holds
+I3 every id is a tree tip: holds
+I4 no gaps between ranks: holds
+```
+
+##### D12 (`sources.py`, `exact.py`)
+
+- **`load_gtdb`** raises `ValueError("gtdb_lineage: duplicate ids: …")` instead of
+  warning. Rows without an id are still kept and logged; they can't be tree tips.
+- **`exact._check_inputs`** also refuses duplicate `gtdb_lineage` ids, as it already
+  does for LTP, since the passes can run on tables built elsewhere.
+- **The polyphyletic pass** keeps its SQL, which is correct for one row per genome. In
+  refactor, its docstrings drop the multi-row wording.
+
+##### Tests
+
+**`tests/test_invariants.py`,** on hand-written `lines` tables and a small tree:
+- one fixture per invariant that violates it and only it, checking the exact violation
+  rows;
+- a clean fixture with no rows;
+- I1 across files (a label under one parent in primary and another in secondary);
+- I1 with a bare-tag parent;
+- species labels;
+- malformed lineages raise.
+
+**Build-level tests** (`tests/test_output.py`, `tests/test_invariants.py`):
+- the tiny build has no violations and writes its files;
+- a new conflicting tiny build, `write_conflict_inputs` in `tests/input_files.py`,
+  violates I1. `write_outputs` raises `InvariantViolations` and writes nothing; with
+  `allow_violations=True` it writes, and `invariant_violations` holds the I1 row.
+
+The conflicting build:
+- GTDB: G1 `…;o__O1;f__F1;g__G1;s__G1 a`, G2 `…;o__O1;f__F1_A;g__G2;s__G2 b`, G3
+  `…;o__O2;f__F3;g__G3;s__G3 c`.
+- LTP AB9: lineage `…;O2;F1;Gq`, species `Gq r`. F1 is split, so AB9 matches at order
+  O2. Its nearest genome, G3, carries F3, so the tree doesn't place it. The secondary
+  fill gives `o__O2; f__F1`, while G1's primary line has `o__O1; f__F1`.
+- Green confirms this derivation before anything else.
+
+**`tests/test_diff.py`:**
+- hand-written old and new TSVs: added, removed, changed at genus and at species,
+  unchanged left out;
+- provenance joined from a small database, and absent on one side;
+- identical outputs give no rows;
+- the summary counts.
+
+**`tests/test_cli.py`:**
+- `check`: exit 0 on the tiny build's files; exit 1 on a fixture with a violation, with
+  the report lines and the `--details` TSV; exit 2 on a missing file and on a malformed
+  line;
+- `diff`: exit 0 and 1, the report, `--details`;
+- `build` on the conflicting inputs: exit 1, no TSVs, the database holds
+  `invariant_violations`, and stderr names I1 and `--allow-violations`. With the flag,
+  exit 0 and the files are written;
+- `--help` lists the new subcommands.
+
+**D12:**
+- `test_sources`: the D12-tagged test changes to expect `ValueError` naming
+  G000000002. Rows without an id are still kept and logged.
+- `test_exact`: new, a duplicate GTDB id is refused.
+- **Removed, with the user's permission:**
+  `test_phylo::test_a_genome_with_two_gtdb_rows_counts_both` (unreachable) and
+  `test_output::test_a_gtdb_id_with_two_rows_gives_two_primary_lines`.
+
+**Parity tier** (`tests/test_parity_invariants.py`):
+- the baseline report on the reference build, built with `build()` and checked through
+  the same path as `check`: I1 41 (family 1, genus 40), I2–I4 0;
+- the same check on ref1 with the reference tree: I1 18 (order 1, genus 17), I2–I4 0;
+- **I5:** two builds from the reference inputs, written with `allow_violations=True`,
+  are byte-identical, and `diff_outputs` has no rows. This adds about 20 s to the
+  parity tier.
+- `test_parity_build`'s fixture passes `allow_violations=True`; no expected values
+  change.
+
+At red, the new modules fail to import; each test is run once against a stand-in from
+the scratchpad to show it fails at its own assertion.
+
+##### Green, refactor, review
+
+- **Green:**
+  - implement the pieces above, run all tiers and time the parity tier;
+  - `miintax build` on the reference inputs: without the flag, exit 1, no TSVs and the
+    I1 message; with it, files byte-identical to M6's;
+  - `miintax check` on the build and on ref1, confirming the counts above;
+  - `miintax diff` between two builds (exit 0) and between ref1 and the build (the
+    summary);
+  - mutation checks: I1 ignoring the secondary file; I2 counting across files; I4
+    allowing gaps; `write_outputs` ignoring violations; diff's rank off by one.
+- **Refactor:**
+  - tidy, and drop the multi-row wording from the polyphyletic pass's docstrings;
+  - an M8 result section: the baseline report for the build and for ref1, both `check`
+    outputs, and the diff of ref1 against the build; the D12 row, §4 and A.6 where
+    affected;
+  - CLAUDE.md: the `check` and `diff` commands, and the reference build example with
+    `--allow-violations` and why;
+  - README.md: `check` and `diff`, and what a failed invariant does.
+- **Review:** `/code-review medium` on the milestone diff, then the user's review, then
+  the squash into `M8: Invariants and diff tooling` with `m8-phases-backup`, keeping
+  this plan's commit separate. `main` is then fast-forwarded.
 
 ### M9–M13: Fixes
 
@@ -2312,7 +2557,7 @@ explained.*
 | Q7 | M6 | **Decided (2026-11-10):** GG2's `d__X; p__Y`, the string the TSVs carry (`format_gg2`). |
 | Q8 | M6 | **Decided (2026-11-10):** no parquet. `miintax build` writes the two TSVs and keeps the database, by default `<prefix>.duckdb`; `--database :memory:` keeps nothing. |
 | Q9 | M6/M14 | **Decided (2026-11-10):** keep the internal base-plus-suffix struct through M7. **Extended in M7's review (2026-11-12):** keep it until M14, which moves lineage parsing and formatting into miint and decides the representation. |
-| Q10 | M8 | When an invariant is violated, should the build fail or report? |
+| Q10 | M8 | **Decided (2026-11-12):** fail on any violation. No TSV is written and the build exits 1; the database keeps `invariant_violations`. `--allow-violations` writes the files anyway, for measurement only (§4.5). |
 | Q11 | M9 | Policy for ambiguous matches: reject and fall through, choose by the tree, or take what the alternatives have in common? **Proposal (2026-11-05, from §3.4):** where the record's type strain has a genome in GTDB (84% of LTP 10_2024), take GTDB's lineage for it, keeping only the ranks its type-strain genomes agree on; otherwise an exact species match; otherwise the tree; genus-level names and synonyms last, if at all. Where candidates disagree, keep only the ranks they share. This changes the main evidence, not only how ties are broken, so M9 may need to be split. It needs `gtdb_type_designation_ncbi_taxa` and `ncbi_species_taxid` from the GTDB metadata, which `gtdb_raw` doesn't keep. |
 | Q12 | M10 | Policy for `qc_failed`, and whether to keep GTDB records that have only a domain? |
 | Q13 | M12 | **Decided in M5b:** the smallest enclosing clade, which is pltax's principle. The choice hardly changes accuracy (§3.5); the clade follows shared ancestry, not branch lengths. |
