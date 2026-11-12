@@ -192,19 +192,25 @@ def test_gtdb_lineage_has_ids_and_parsed_lineages(con, tmp_path):
     assert lin["G000000003"]["order_poly"] == "A"
 
 
-def test_duplicate_and_missing_ids_are_kept_and_logged(con, tmp_path, caplog):
-    """RS_ and GB_ versions of one assembly share a G-id, and an accession without nine
-    digits has none. pltax logged duplicates and carried on; so does the port."""
-    # pltax defect D12: changes in M8
+def test_duplicate_ids_raise(con, tmp_path):
+    """RS_ and GB_ versions of one assembly share a G-id, as would a genome in both
+    qc_failed and the metadata. pltax kept both rows and wrote two primary lines for
+    one tree tip. The load fails instead, naming the ids."""
     metadata, qc_failed = gtdb_files(
         tmp_path, bacteria=(("GB_GCA_000000002.1", BAC), ("foo", BAC))
     )
+    with pytest.raises(ValueError, match="gtdb_lineage: duplicate ids: G000000002"):
+        load_gtdb(con, metadata, qc_failed)
+
+
+def test_rows_without_an_id_are_kept_and_logged(con, tmp_path, caplog):
+    """An accession without nine digits has no G-id, so it can't be a tree tip, but
+    its lineage still counts when LTP records are matched by name, as in pltax."""
+    metadata, qc_failed = gtdb_files(tmp_path, bacteria=(("foo", BAC),))
     caplog.set_level(logging.WARNING, logger="miintax")
     load_gtdb(con, metadata, qc_failed)
     ids = [row[0] for row in rows(con, "SELECT id FROM gtdb_lineage")]
-    assert ids.count("G000000002") == 2
     assert ids.count(None) == 1
-    assert "duplicate ids" in caplog.text
     assert "have no id" in caplog.text
 
 

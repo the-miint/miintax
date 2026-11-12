@@ -13,7 +13,7 @@ from input_files import BUILD_PRIMARY, BUILD_SECONDARY, write_build_inputs
 from pass_inputs import PLTAX_GTDB, PLTAX_LTP, PLTAX_TREE, run_passes
 
 import miintax.pipeline
-from miintax.output import build_outputs, write_outputs, write_tsv
+from miintax.output import build_outputs, read_outputs, write_outputs, write_tsv
 from miintax.pipeline import build
 from miintax.sources import load_gtdb, load_ltp
 
@@ -155,26 +155,6 @@ def test_a_record_without_a_match_has_empty_tags_and_ltps_lineage(extended):
     )
 
 
-def test_a_gtdb_id_with_two_rows_gives_two_primary_lines(con, tmp_path):
-    """Two GTDB rows with one id both reach the primary file, as in pltax.
-    Provenance still has one row for the id."""
-    # pltax defect D12: changes in M8
-    second = ("GA", "dA;pXA;cA;oA;fA;gA2;gA2 sA")
-    run_passes(
-        con, tmp_path, PLTAX_TREE.format(gd=0.01), [*PLTAX_GTDB, second], PLTAX_LTP
-    )
-    build_outputs(con)
-    rows = con.execute(
-        "SELECT lineage FROM taxonomy_primary WHERE id = 'GA' ORDER BY lineage"
-    ).fetchall()
-    assert rows == [
-        ("d__dA; p__pXA; c__cA; o__oA; f__fA; g__gA2; s__gA2 sA",),
-        (PRIMARY["GA"],),
-    ]
-    count = con.execute("SELECT count(*) FROM provenance WHERE id = 'GA'")
-    assert count.fetchone()[0] == 1
-
-
 # --- the taxonomy tables ---------------------------------------------------------------
 
 
@@ -309,6 +289,61 @@ def test_no_file_is_written_unless_both_can_be(outputs, tmp_path):
     with pytest.raises(ValueError, match="LE"):
         write_outputs(outputs, str(tmp_path / "out"))
     assert not list(tmp_path.glob("out.*"))
+
+
+# --- reading the files -----------------------------------------------------------------
+
+
+def test_the_files_read_back_as_the_lines_written(outputs, tmp_path):
+    """read_outputs reads an output's two files into (file, id, lineage) rows, the
+    lines miintax check and diff work on. What a build writes reads back as the lines
+    it checked."""
+    prefix = str(tmp_path / "out")
+    write_outputs(outputs, prefix)
+    read_outputs(outputs, prefix, "read_back")
+    query = "SELECT file, id, lineage FROM {} ORDER BY ALL"
+    assert outputs.execute(query.format("read_back")).fetchall() == (
+        outputs.execute(query.format("lines")).fetchall()
+    )
+
+
+def test_an_empty_secondary_file_reads_as_no_lines(con, tmp_path):
+    """An output whose secondary file is empty is valid, and has primary lines only."""
+    (tmp_path / "out.primary.tsv").write_text(PRIMARY_TSV)
+    (tmp_path / "out.secondary.tsv").write_text("")
+    read_outputs(con, str(tmp_path / "out"), "lines")
+    rows = con.execute("SELECT file, id, lineage FROM lines").fetchall()
+    assert sorted(rows) == sorted(("primary", *item) for item in PRIMARY.items())
+
+
+def test_a_missing_file_raises_naming_it(con, tmp_path):
+    """Both files make an output; one alone can't be checked or compared."""
+    (tmp_path / "out.primary.tsv").write_text(PRIMARY_TSV)
+    with pytest.raises(ValueError, match=r"out\.secondary\.tsv"):
+        read_outputs(con, str(tmp_path / "out"), "lines")
+
+
+@pytest.mark.parametrize(
+    "line", ["X1\td__dA\textra\n", "X1\n"], ids=["three fields", "one field"]
+)
+def test_a_line_without_two_fields_raises_naming_the_file(con, tmp_path, line):
+    """tax2tree reads id, a tab and the lineage. A line with another number of fields
+    is not one it can read, so reading fails, naming the file."""
+    (tmp_path / "out.primary.tsv").write_text(PRIMARY_TSV + line)
+    (tmp_path / "out.secondary.tsv").write_text(SECONDARY_TSV)
+    with pytest.raises(ValueError, match=r"out\.primary\.tsv"):
+        read_outputs(con, str(tmp_path / "out"), "lines")
+
+
+def test_a_malformed_lineage_raises_naming_the_id(con, tmp_path):
+    """A lineage that isn't seven tagged ranks is refused, naming its id. Fields are
+    read exactly as written: a '"' is not a quote."""
+    (tmp_path / "out.primary.tsv").write_text(PRIMARY_TSV)
+    (tmp_path / "out.secondary.tsv").write_text(
+        'X1\t"d__dA; p__pXB; c__cB; o__oB; f__fB; g__gC; s__gC sD"\n'
+    )
+    with pytest.raises(ValueError, match="malformed.*X1"):
+        read_outputs(con, str(tmp_path / "out"), "lines")
 
 
 # --- build -----------------------------------------------------------------------------

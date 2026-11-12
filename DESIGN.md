@@ -138,7 +138,7 @@ Appendix A gives the exact semantics.
 | D9 | The secondary file puts LTP labels under GTDB parents that disagree with GTDB naming, so tax2tree sees the same label under two parents. | Consequence of D2. | M11 (M8 detects it) |
 | D10 | The order of rows with equal lineages is arbitrary (unstable sort). | | M6. Sorting by lineage then id is a permitted deviation that changes no content. |
 | D11 | GTDB records with only a domain assigned reach the primary file. | rc2: 824 records, from `qc_failed` | M10 (Q12) |
-| D12 | Duplicate G-accessions are possible (RS_ and GB_ versions of one assembly, or a genome in both `qc_failed` and the metadata). None observed in rc2. | None in the r232 parity reference: its 1,052,365 GTDB ids are distinct. The polyphyletic pass handles them (M5b). | M8 (planned): `load_gtdb` and the exact pass refuse a GTDB id with several rows, naming the ids |
+| D12 | Duplicate G-accessions are possible (RS_ and GB_ versions of one assembly, or a genome in both `qc_failed` and the metadata). None observed in rc2. | None in the r232 parity reference: its 1,052,365 GTDB ids are distinct. pltax wrote one primary line per row. | M8: `load_gtdb` and the exact pass refuse a GTDB id with several rows, naming the ids |
 | D13 | Code with no effect on output: SILVA, the GenBank organism lookup, each LTP record's NCBI taxid, the SDSD01000000 correction, the placement parquet, GTDB 16S-from-tree, `niceify_gtdb` (rewrites `accession_gtdb`, which nothing reads), stripping `s__` from `qc_failed`'s `ncbi_species`, the taxid casts. | Code reading; confirmed by the reference runs | Dropped in M3 |
 | D14 | The synonym path uses the rank string literally. Dumps from before 2025 use `superkingdom`, so domain-level synonyms never match there. | Code reading | M13 |
 | D15 | The NCBI taxdump is loaded at import time from a cache relative to the current directory. | Created a stray `pltax/local-cache/` on 2026-11-04 | Removed by design (M1) |
@@ -413,7 +413,7 @@ STRUCT(domain, phylum, class, "order", family, genus, species,
 | `exact_candidates` | id, rank, method (`exact`/`ncbi_synonym`), lin, n_alternatives | M4 |
 | `exact_assignment` | id, rank, method, lin, n_alternatives | M4 |
 | `nearest_genome` | id, gtdb_id, distance, n_tied, lca_index: each LTP tip's nearest GTDB genome in the smallest clade holding one | M5b |
-| `gtdb_tip_taxa` | id, rank, taxon: each taxon of each GTDB genome in the tree, one row per GTDB row | M5b |
+| `gtdb_tip_taxa` | id, rank, taxon: each taxon of each GTDB genome in the tree | M5b |
 | `phylo_candidates` | rank, id, taxon, gtdb_id, gtdb_taxon, accepted | M5b |
 | `phylo_assignment` | id, rank, matched_gtdb_id, lin, n_alternatives | M5b |
 | `ltp_assignment` | id, lin, method, rank, n_alternatives, matched_gtdb_id | M5b |
@@ -424,8 +424,11 @@ STRUCT(domain, phylum, class, "order", family, genus, species,
 
 `miintax check` and `miintax diff` work in an in-memory database of their own. `check`
 reads the TSVs into `lines`, loads `tree` and creates `invariant_violations`. `diff`
-reads `old_lines`, `new_lines`, `old_provenance` and `new_provenance`, and creates
-`output_diff`.
+reads `old_lines`, `new_lines`, `old_provenance` and `new_provenance` (empty for an
+output without a database), and creates `output_diff(file, id, change, source, rank,
+old_lineage, new_lineage, old_method, old_rank, new_method, new_rank,
+new_n_alternatives, new_matched_gtdb_id)`: one row per line added, removed or changed,
+with the most general rank that changed and each side's provenance for the id.
 
 ### 4.5 Output contract
 
@@ -505,11 +508,13 @@ reads `old_lines`, `new_lines`, `old_provenance` and `new_provenance`, and creat
 - **`miintax check PREFIX --tree NEWICK [--details PATH]`** (M8) checks I1–I4 on
   `PREFIX.primary.tsv`, `PREFIX.secondary.tsv` and the tree, so any output can be
   checked, pltax's included. It prints a report; `--details` writes every violation as
-  a TSV with a header.
+  a TSV with a header, to a file that must not exist.
 - **`miintax diff OLD NEW [--old-database PATH] [--new-database PATH] [--details PATH]`**
   (M8) compares two outputs, given as prefixes, line by line, joined with each side's
-  provenance from its database, by default `PREFIX.duckdb` when it exists. It prints a
-  summary; `--details` writes every changed line as a TSV.
+  provenance from its database, by default `PREFIX.duckdb` when it exists. A database
+  whose taxonomy tables don't hold exactly the files' lines is refused, since its
+  provenance belongs to another build. It prints a summary; `--details` writes every
+  changed line as a TSV, to a file that must not exist.
 - `check` and `diff` both take `--miint-extension`, and exit as diff(1) does: 0 when
   every invariant holds or the outputs are identical, 1 when one is violated or they
   differ, 2 on a usage error or an unreadable or malformed input.
@@ -552,7 +557,7 @@ reads `old_lines`, `new_lines`, `old_provenance` and `new_provenance`, and creat
 
 | Tier | Needs | Content | Budget |
 |------|-------|---------|--------|
-| unit | miint (installed on first use, or `MIINT_EXTENSION`); in-memory DuckDB | SQL and Python on small fixtures written inside each test, including miint's readers | under 15 s for the whole tier |
+| unit | miint (installed on first use, or `MIINT_EXTENSION`); in-memory DuckDB | SQL and Python on small fixtures written inside each test, including miint's readers | under 20 s for the whole tier (15 s until M8) |
 | component parity | `MIINTAX_PARITY_DIR` | each stage's tables against pltax's intermediate tables on real inputs | minutes |
 | end-to-end parity | `MIINTAX_PARITY_DIR` | the full build against `ref1` (§5.3) | minutes |
 
@@ -2255,7 +2260,8 @@ against the code, DuckDB and the reference build.
 
 ### M8: Invariants and diff tooling
 
-*Status: plan approved (2026-11-12). Plan: required. The approved plan is below.*
+*Status: done (2026-11-12); reviewed and approved. Plan: required. The approved plan is below,
+followed by the result and the review.*
 
 - **Goal:** measure output quality before M9–M13 change behavior.
 - **`miintax check`** reports these invariants over primary ∪ secondary:
@@ -2482,6 +2488,149 @@ the scratchpad to show it fails at its own assertion.
 - **Review:** `/code-review medium` on the milestone diff, then the user's review, then
   the squash into `M8: Invariants and diff tooling` with `m8-phases-backup`, keeping
   this plan's commit separate. `main` is then fast-forwarded.
+
+#### M8 result
+
+- **Built as planned, with these decisions made in red and green:**
+  - `build_outputs` creates the view `lines` and runs `check_invariants`, so any caller
+    that builds the outputs has them checked; `build()` gets both through it.
+  - `output_diff` has a `source` column (`gtdb` or `ltp`, from the new side's
+    provenance, else the old's), so the report can count changed LTP lines by method.
+  - `diff` refuses an id that is twice in one file, since its lines can't be paired.
+  - A line is malformed without an id, or if its lineage isn't seven ranks separated by
+    `'; '`, each starting with its tag and holding no `;`.
+  - Names: `output.read_outputs(con, prefix, table)`; `diff.read_side(con, side, prefix,
+    database=None)`, which returns the database it read or None;
+    `invariants.summary`, whose rows are `(invariant, description, n, breakdown)`, the
+    breakdown by rank for I1 and by file for I2–I4; `invariants.enforce_invariants`;
+    `sql.duplicates`.
+  - A build logs `invariants: all hold`, or the tally (`41 invariant violations (I1:
+    41 labels)`). With `--allow-violations`, it also warns once per violated invariant.
+- **The baseline,** from `miintax check` with the reference tree (2026-11-12). The
+  build was made with `--allow-violations`, and its files are byte-identical to M6's.
+  Both exit 1.
+
+  The build:
+  ```
+  I1 each label has one parent: violated by 41 labels (family 1, genus 40)
+    f__Bacillaceae: o__Bacillales (primary 69, secondary 10); o__Caryophanales (secondary 41)
+    g__Acidovorax: f__Burkholderiaceae_C (primary 13, secondary 2); f__Comamonadaceae (secondary 2)
+    g__Aliiroseovarius: f__Rhodobacteraceae (primary 7); f__Roseobacteraceae (secondary 1)
+    g__Ammoniphilus: f__Paenibacillaceae (secondary 1); f__RAOX-1 (primary 1)
+    g__Anaerotignum: f__Anaerotignaceae (primary 2); f__Lachnospiraceae (secondary 3)
+    and 36 more
+  I2 each id appears once per file: holds
+  I3 every id is a tree tip: holds
+  I4 no gaps between ranks: holds
+  ```
+  pltax's ref1:
+  ```
+  I1 each label has one parent: violated by 18 labels (order 1, genus 17)
+    o__Symbiobacteriales: c__Sulfobacillia (primary 3); c__Symbiobacteriia (primary 2, secondary 2)
+    g__Ammoniphilus: f__Paenibacillaceae (secondary 1); f__RAOX-1 (primary 1)
+    g__Aquibacillus: f__Amphibacillaceae (primary 1); f__Bacillaceae_C (secondary 1)
+    g__Bacillus: f__Bacillaceae (primary 50, secondary 5); f__Bacillaceae_C (secondary 4); f__Bacillaceae_D (secondary 2); f__Bacillaceae_H (secondary 1); f__Bacillaceae_I (secondary 2)
+    g__Comamonas: f__Burkholderiaceae_C (primary 24, secondary 2); f__Comamonadaceae (secondary 1)
+    and 13 more
+  I2 each id appears once per file: holds
+  I3 every id is a tree tip: holds
+  I4 no gaps between ranks: holds
+  ```
+  - **The build:** all 41 I1 labels involve the secondary file. 21 have two parents
+    among the secondary file's lines alone, and none among the primary's.
+  - **ref1:** 9 and 1.
+  - `test_parity_invariants` pins both.
+- **ref1 against the build** (`miintax diff`, exit 1; ref1 has no database, so no
+  provenance):
+  ```
+  primary: 29,625 lines -> 29,625 lines; 0 added, 0 removed, 589 changed
+    changed by rank: phylum 2, class 3, order 55, family 127, genus 355, species 47
+    changed LTP lines by method: none -> exact 443, none -> phylogenetic 105, none -> ncbi_synonym 41
+  secondary: 4,897 lines -> 4,944 lines; 48 added, 1 removed, 334 changed
+    changed by rank: phylum 1, class 2, order 56, family 126, genus 149
+    changed LTP lines by method: none -> exact 252, none -> phylogenetic 71, none -> ncbi_synonym 11
+  ```
+  Every line that differs is for an id in *U* ∪ *A* ∪ *P*, since parity (§5.3) holds
+  outside them. The secondary file's 48 added lines and 1 removed line are its net 47
+  extra lines.
+- **I5:** two builds from the reference inputs give byte-identical files, and
+  `miintax diff` between them exits 0, as does `test_parity_invariants`.
+- **Cost:**
+  - `miintax build` takes 11.3 s and 2.8–3.0 GB, as in M6;
+  - `check` takes 0.4 s and 0.5 GB on the reference tree;
+  - `diff` takes 0.2 s.
+- **D12:** `load_gtdb` and the exact pass refuse a GTDB id with several rows, naming
+  it. Rows without an id are still kept and logged. The polyphyletic pass keeps its SQL;
+  its docstrings no longer mention genomes with several rows.
+- **Tests:** 310 pass on all tiers, in 110 s. The unit tier has 290 passed and 20
+  skipped, in 17.6 s.
+  - The unit-tier budget is raised to 20 s (§5.1; the user, 2026-11-12). Parallel
+    tests would need pytest-xdist, and would run several 3 GB parity builds at once.
+  - The parity tier gains three reference builds, about 28 s.
+  - **Removed, with permission:** `test_phylo`'s and `test_output`'s tests of a GTDB id
+    with two rows.
+- **Red:** against a scratchpad stand-in, 53 new or changed tests failed at their own
+  assertions. Two passed:
+  - the CLI test of `--allow-violations`, because the stand-in dropped the flag; a
+    mutant below kills it;
+  - the test that rows without an id are kept, which is existing behavior.
+- **Fixed in green:** `test_parity_invariants`' helper for the "within one file" counts
+  had counted labels whose parents all come from one file. It now counts labels with
+  two parents among one file's lines, which is what 21/0 and 9/1 measure. No expected
+  value changed.
+- **Mutation checks,** with the number of tests each fails; all were killed:
+
+  | Mutant | Tests failed |
+  |---|---|
+  | I1 reading the primary file only | 10 |
+  | I2 counting across files | 26 |
+  | I3 counting any node, not just tips | 1 |
+  | I4 allowing gaps | 2 |
+  | `write_outputs` ignoring violations | 3 |
+  | the diff's rank off by one | 5 |
+  | `build` ignoring `--allow-violations` | 3 |
+
+#### M8 review
+
+`/code-review medium` on `0642d68..7cfdc05` (2026-11-12): 7 findings, each checked
+against the code.
+
+**Fixed,** with review red and green commits:
+- **I4:** it gave two rows for an id twice in a file with two gapped lineages. It now
+  gives one row per (file, id), with the lineage that sorts first.
+- **Failure message:** a build that fails on invariants said its database "keeps the
+  stages built before the failure". It now says the database keeps every stage, and
+  the violations in `invariant_violations`.
+- **Stale databases:** `diff` took provenance from `PREFIX.duckdb` without checking that
+  it belonged to those files, so a database left by another build would explain the
+  lines with that build's methods, silently. It now refuses a database whose taxonomy
+  tables don't hold exactly the files' lines.
+  - The first version of this check had a precedence bug:
+    `lines EXCEPT ALL primary UNION ALL secondary`.
+  - The CLI tests caught it. The unit test now also covers a database with secondary
+    lines, and fails if the parentheses are removed.
+- **`--details`:** `check` and `diff` overwrote an existing file, which could be one of
+  an output's own TSVs. An existing file is now a usage error (exit 2), as an existing
+  output is for `build`.
+
+**Dismissed:**
+- `check` runs the malformed-line check twice, in `read_outputs` and
+  `check_invariants`. Both entry points need it, and it takes milliseconds on 34,569
+  lines.
+- `summary()` is recomputed two or three times per build. It is four queries over a
+  table of a few dozen rows.
+
+**Simplified, at the user's request:** the plan had kept the polyphyletic pass's SQL
+for genomes with several GTDB rows, which is dead now that D12 is fixed.
+- `phylo_candidates` no longer groups by genome to combine rows (`max`/`bool_or`).
+- `phylo_assignment` takes the matched genome's one lineage (`any_value`), not the
+  first by GG2 string.
+- Provenance's GTDB rows drop their `DISTINCT`.
+
+No output changed: every tier passes, parity included.
+
+**Tests:** 314 pass on all tiers, in 111 s. The unit tier has 294 passed and 20
+skipped, in 18.5 s.
 
 ### M9–M13: Fixes
 
@@ -2722,6 +2871,9 @@ synonym match, otherwise all NULL.
   occurs in the reference output.
 - **miintax (M6):** the same lines, sorted by lineage and then id. A field polars would
   quote raises instead, naming the ids, since tax2tree doesn't unquote.
+- **miintax (M8):** a GTDB id on several rows is refused (D12), so a genome has one
+  primary line. No file is written while the outputs violate an invariant, unless
+  `--allow-violations` is given (§4.5).
 
 ## Appendix B: The pltax reference runs
 

@@ -17,3 +17,13 @@ def sample(con, query, n=5):
     return ", ".join(
         str(row[0]) for row in con.execute(f"{query} LIMIT {n}").fetchall()
     )
+
+
+def duplicates(con, table, column="id"):
+    """Up to five values of column that more than one row of table has, NULL aside,
+    comma-separated, for an error message. Empty when there are none."""
+    return sample(
+        con,
+        f"SELECT {column} FROM {table} WHERE {column} IS NOT NULL "
+        f"GROUP BY {column} HAVING count(*) > 1 ORDER BY 1",
+    )

@@ -24,19 +24,20 @@ from miintax.lineage import (
     scrub_below,
     taxon_value,
 )
-from miintax.sql import literal, sample
+from miintax.sql import duplicates, literal, sample
 
 log = logging.getLogger(__name__)
 
 
 def _check_inputs(con):
-    """Raise ValueError unless every GTDB lineage has a domain and every LTP record has
-    an id of its own.
+    """Raise ValueError unless every GTDB lineage has a domain, every LTP record has
+    an id of its own, and no GTDB id has two rows.
 
     pltax took a NULL domain to mean "not matched yet", so a GTDB lineage without one
     could be matched again at a higher rank; the set-based pass assumes this never
     happens. pltax's join required one row per LTP id, and silently dropped a record
-    without one."""
+    without one. A GTDB id is a tree tip, which has one lineage; a GTDB row without an
+    id is allowed, since its lineage still counts in matching by name."""
     missing = con.execute(
         "SELECT count(*) FROM ltp_lineage WHERE id IS NULL"
     ).fetchone()[0]
@@ -47,11 +48,10 @@ def _check_inputs(con):
     )
     if no_domain:
         raise ValueError(f"gtdb_lineage: lineages without a domain: {no_domain}")
-    duplicated = sample(
-        con, "SELECT id FROM ltp_lineage GROUP BY id HAVING count(*) > 1 ORDER BY id"
-    )
-    if duplicated:
-        raise ValueError(f"ltp_lineage: duplicate ids: {duplicated}")
+    for table in ("ltp_lineage", "gtdb_lineage"):
+        duplicated = duplicates(con, table)
+        if duplicated:
+            raise ValueError(f"{table}: duplicate ids: {duplicated}")
 
 
 def _build_monophyletic(con):

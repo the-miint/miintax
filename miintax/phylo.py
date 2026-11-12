@@ -32,7 +32,6 @@ from miintax.constants import RANKS, SPECIES
 from miintax.lineage import (
     RANK_LIST,
     each_rank,
-    format_gg2,
     scrub_below,
     taxon_value,
 )
@@ -68,8 +67,7 @@ def _search(con):
 
 
 def _build_tip_taxa(con):
-    """gtdb_tip_taxa(id, rank, taxon): each taxon of each GTDB genome in the tree, one
-    row per GTDB row."""
+    """gtdb_tip_taxa(id, rank, taxon): each taxon of each GTDB genome in the tree."""
 
     def select(rank):
         return (
@@ -91,9 +89,8 @@ def _build_candidates(con):
     candidacies, at ranks up to the most specific one where it is placed.
 
     gtdb_id is the record's nearest genome, NULL if the record isn't in the tree, and
-    gtdb_taxon that genome's taxon at the rank. A genome with several GTDB rows carries
-    the record's taxon if any row does. accepted is whether gtdb_taxon is the record's
-    taxon."""
+    gtdb_taxon that genome's taxon at the rank. accepted is whether gtdb_taxon is the
+    record's taxon."""
     # The exact match's field at the candidate's rank: set where the exact pass
     # matched the record, at that rank or a more specific one. A synonym match above
     # species doesn't resolve its own rank.
@@ -114,14 +111,11 @@ def _build_candidates(con):
             WHERE {exact_field} IS NULL OR ({weak_synonym})
         ),
         judged AS (
-            SELECT o.rank, o.id, o.taxon, n.gtdb_id,
-                   coalesce(max(x.taxon) FILTER (x.taxon = o.taxon), min(x.taxon))
-                       AS gtdb_taxon,
-                   coalesce(bool_or(x.taxon = o.taxon), false) AS accepted
+            SELECT o.rank, o.id, o.taxon, n.gtdb_id, x.taxon AS gtdb_taxon,
+                   coalesce(x.taxon = o.taxon, false) AS accepted
             FROM open o
             LEFT JOIN nearest_genome n ON n.id = o.id
             LEFT JOIN gtdb_tip_taxa x ON x.id = n.gtdb_id AND x.rank = o.rank
-            GROUP BY o.rank, o.id, o.taxon, n.gtdb_id
         )
         SELECT * FROM judged j
         WHERE NOT EXISTS (
@@ -139,9 +133,7 @@ def _build_assignment(con):
 
     n_alternatives counts the distinct cut lineages of the record's label among the
     GTDB genomes in the clade the search stopped at: more than one means the clade
-    mixes pieces of the label, or the genome has several GTDB rows. Of the matched
-    genome's rows that carry the label, the one whose GG2 string sorts first is
-    taken."""
+    mixes pieces of the label."""
     con.execute(
         """CREATE VIEW phylo_label_tips AS
         SELECT DISTINCT tr.node_index
@@ -169,8 +161,7 @@ def _build_assignment(con):
             WHERE {carries} = p.taxon
         )
         SELECT p.id, p.rank, p.gtdb_id AS matched_gtdb_id,
-               first(s.lin ORDER BY {format_gg2("s.lin")}, s.lin)
-                   FILTER (s.gtdb_id = p.gtdb_id) AS lin,
+               any_value(s.lin) FILTER (s.gtdb_id = p.gtdb_id) AS lin,
                count(DISTINCT s.lin) AS n_alternatives
         FROM placed p JOIN pieces s ON s.id = p.id
         GROUP BY p.id, p.rank, p.gtdb_id"""

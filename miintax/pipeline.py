@@ -40,7 +40,8 @@ def build(
 
     The arguments are checked before any input is read. Then GTDB, LTP, the NCBI names
     and the tree are loaded, the exact and polyphyletic passes run, and the taxonomy
-    tables and provenance are built; write_outputs writes the files."""
+    tables and provenance are built and their invariants checked, into
+    invariant_violations; write_outputs writes the files."""
     if bool(gtdb_metadata) == (gtdb_release is not None):
         raise ValueError("give exactly one of gtdb_metadata and gtdb_release")
     if gtdb_qc_failed is not None and not gtdb_metadata:

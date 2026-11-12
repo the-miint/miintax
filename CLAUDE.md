@@ -46,16 +46,30 @@ MIINT_EXTENSION=~/ResearchWork/software/duckdb-miint/build/release/extension/mii
   $PY -m pytest                                  # with a local miint build
 ~/miniconda3/envs/miintax/bin/ruff check . && ~/miniconda3/envs/miintax/bin/ruff format --check .
 # a build on the reference inputs, writing PREFIX.primary.tsv, PREFIX.secondary.tsv and
-# PREFIX.duckdb; put PREFIX outside the repository
-~/miniconda3/envs/miintax/bin/miintax build \
+# PREFIX.duckdb; put PREFIX outside the repository. Until M11 fixes D9 its outputs
+# violate I1, so a build without --allow-violations exits 1 and writes no TSV.
+M=~/miniconda3/envs/miintax/bin/miintax
+$M build \
   --gtdb-metadata ../gtdb-r232 --gtdb-qc-failed ../gtdb-r232 --ltp LTP_10_2024.csv \
-  --taxdump ../taxdump.tar.gz --tree ../2026.04.01-placements/placement.rt.nwk --output PREFIX
+  --taxdump ../taxdump.tar.gz --tree ../2026.04.01-placements/placement.rt.nwk \
+  --output PREFIX --allow-violations
+$M check PREFIX --tree ../2026.04.01-placements/placement.rt.nwk   # the invariant report
+$M diff OLD NEW --details changes.tsv          # what changed between two outputs
 ```
 
 - **`miintax build`** keeps every stage in a DuckDB database, by default
   `<prefix>.duckdb`, for inspection in the DuckDB shell. It refuses a database that
   exists; `--database :memory:` keeps none. `miintax build --help` lists the options,
   including the release shortcuts `--gtdb-release` and `--ltp-release`.
+- **Invariants** (DESIGN.md §4.5, M8): a build checks I1–I4 on its own lines and writes
+  no TSV while one is violated; the violations stay in the database's
+  `invariant_violations`. `--allow-violations` writes the files anyway, for measuring a
+  build, never for a release. `miintax check` reads any output's files, pltax's
+  included; `miintax diff` compares two outputs, with each side's provenance from
+  `PREFIX.duckdb`. Both exit 0 (holds, or identical), 1 (violated, or different) or 2
+  (couldn't tell).
+- **Measuring a fix** (M9–M13): build the previous milestone's commit in a worktree,
+  and diff the two outputs (DESIGN.md §5.4). Nothing is stored.
 - **miint is required,** never skipped. Every connection comes from
   `miintax.db.connect`, which loads miint and checks that it has every function miintax
   calls. The miint loaded is the local build that `MIINT_EXTENSION` names, if set.

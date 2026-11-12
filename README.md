@@ -9,7 +9,8 @@ miintax runs on [DuckDB](https://duckdb.org) with the
 earlier polars implementation, and reproduces its output apart from documented
 differences. pltax is in this repository's history at commit `8340342`.
 
-**Status:** the port is done; fixes to pltax's known defects come next. `DESIGN.md` has
+**Status:** the port is done, with the tools for measuring changes (`check` and
+`diff`); fixes to pltax's known defects come next. `DESIGN.md` has
 the design, the milestones and their status.
 
 ## Usage
@@ -24,6 +25,30 @@ miintax build \
 This writes `gg2.primary.tsv` and `gg2.secondary.tsv` for tax2tree, and keeps every
 stage in `gg2.duckdb`. `--gtdb-release 232` and `--ltp-release LTP_10_2024` download a
 release once into a cache instead. `miintax build --help` lists every option.
+
+Before writing, a build checks that its outputs hold four invariants:
+- each label has exactly one parent, over both files;
+- each id appears once per file;
+- every id is a tip of the tree;
+- no rank is empty above a set one.
+
+If one is violated, the build writes neither file, exits 1 and says which. The
+violations stay in `invariant_violations` in the database. `--allow-violations` writes
+the files anyway, for measuring a build rather than for a release. Today's inputs
+violate the first invariant: the secondary file puts some LTP labels under parents that
+GTDB doesn't use (defect D9 in `DESIGN.md`). Until that is fixed, building from them
+needs `--allow-violations`.
+
+```bash
+miintax check gg2 --tree placement.rt.nwk          # the invariant report for any output
+miintax diff old new --details changes.tsv         # what changed between two outputs
+```
+
+`check` reads only the two files and the tree, so it works on pltax's output too.
+`diff` compares two outputs line by line, explaining each change with the provenance in
+each side's database (`old.duckdb`, `new.duckdb`) where there is one. Both exit 0 when
+all is well (every invariant holds, or the outputs are identical), 1 when not, and 2
+when they couldn't tell.
 
 ## Development
 

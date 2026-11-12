@@ -14,7 +14,7 @@ import duckdb
 
 from miintax.constants import RANKS, TAGS
 from miintax.lineage import parse_lineages
-from miintax.sql import identifier, literal, sample
+from miintax.sql import duplicates, identifier, literal, sample
 
 log = logging.getLogger(__name__)
 
@@ -129,7 +129,9 @@ def load_gtdb(con, metadata, qc_failed=None):
 
     subset is 'failed' for qc_failed rows, otherwise the metadata row's domain. In
     qc_failed only, the first 'Actinomycetia' becomes 'Actinomycetes', as pltax did.
-    Duplicate and missing G-ids are logged and kept."""
+    A G-id on more than one row (the RS_ and GB_ versions of an assembly, or a genome
+    in both qc_failed and the metadata) raises ValueError, naming the ids. Rows
+    without a G-id are kept, and logged."""
     inputs = ([(qc_failed, True)] if qc_failed else []) + [(m, False) for m in metadata]
     names = ", ".join(str(source) for source, _ in inputs)
     _load_gtdb(
@@ -178,16 +180,12 @@ def _load_gtdb(con, inputs, what):
         "SELECT subset, count(*) FROM gtdb_raw GROUP BY subset ORDER BY subset"
     ).fetchall():
         log.info("gtdb_raw: %d %s rows", n, subset)
-    missing, duplicated, rows = con.execute(
-        """SELECT (SELECT count(*) FROM gtdb_lineage WHERE id IS NULL),
-                  count(*), coalesce(sum(n), 0)
-           FROM (SELECT count(*) AS n FROM gtdb_lineage
-                 WHERE id IS NOT NULL GROUP BY id HAVING count(*) > 1)"""
-    ).fetchone()
+    duplicated = duplicates(con, "gtdb_lineage")
     if duplicated:
-        log.warning(
-            "gtdb_lineage: %d duplicate ids, on %d rows; all kept", duplicated, rows
-        )
+        raise ValueError(f"gtdb_lineage: duplicate ids: {duplicated}")
+    missing = con.execute(
+        "SELECT count(*) FROM gtdb_lineage WHERE id IS NULL"
+    ).fetchone()[0]
     if missing:
         log.warning("gtdb_lineage: %d rows have no id; kept", missing)
 

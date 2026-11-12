@@ -1,10 +1,15 @@
-"""The miintax command line: `miintax build`.
+"""The miintax command line: `miintax build`, `miintax check` and `miintax diff`.
 
-A usage error exits 2 before any input is read or the database is created. A build
-never reuses an output: an existing database or TSV is a usage error. miint is loaded
-before the database is created, so a miint that fails to load leaves nothing behind. A
-failure during the build exits 1, printing the reason; the database is kept as far as
-the build got, for inspection.
+build: a usage error exits 2 before any input is read or the database is created. A
+build never reuses an output: an existing database or TSV is a usage error. miint is
+loaded before the database is created, so a miint that fails to load leaves nothing
+behind. A failure during the build exits 1, printing the reason; the database is kept
+as far as the build got, for inspection. Outputs that violate an invariant are a
+failure, unless --allow-violations.
+
+check and diff exit as diff(1) does: 0 when every invariant holds or the outputs are
+identical, 1 when one is violated or they differ, and 2 when they can't tell: a usage
+error, or an input that can't be read.
 """
 
 import argparse
@@ -15,15 +20,21 @@ import sys
 import duckdb
 
 from miintax.db import MiintUnavailable, connect
-from miintax.output import write_outputs
+from miintax.diff import SIDES, diff_outputs, read_side
+from miintax.diff import report as diff_report
+from miintax.invariants import InvariantViolations, check_invariants
+from miintax.invariants import report as invariant_report
+from miintax.output import read_outputs, write_outputs
 from miintax.pipeline import build
+from miintax.sql import literal
+from miintax.tree import load_tree
 
-# The failures a build reports as 'miintax: error: <message>', without a traceback.
+# The failures reported as 'miintax: error: <message>', without a traceback.
 _FAILURES = (ValueError, OSError, MiintUnavailable, duckdb.Error)
 
 
 def _parser():
-    """The parser for miintax, and its build subcommand's."""
+    """The parser for miintax, and its subcommands' parsers by name."""
     parser = argparse.ArgumentParser(
         prog="miintax",
         description="Build the Greengenes2 backbone taxonomy with DuckDB and miint.",
@@ -89,15 +100,69 @@ def _parser():
         ),
     )
     build_parser.add_argument(
-        "--miint-extension",
-        metavar="PATH",
-        help="a local miint build to load (default: $MIINT_EXTENSION, or miint's "
-        "repository)",
+        "--allow-violations",
+        action="store_true",
+        help=(
+            "write the files even if they violate an invariant (see miintax check); "
+            "for measuring a build, not for a release"
+        ),
     )
-    return parser, build_parser
+
+    check_parser = commands.add_parser(
+        "check",
+        help="check an output's invariants",
+        description=(
+            "Check the invariants of PREFIX.primary.tsv and PREFIX.secondary.tsv: "
+            "each label has one parent, each id appears once per file, every id is a "
+            "tip of the tree, and no rank is empty above a set one. Exits 0 if all "
+            "hold, 1 if any is violated, 2 if the check can't be made."
+        ),
+    )
+    check_parser.add_argument("prefix", metavar="PREFIX", help="the output to check")
+    check_parser.add_argument(
+        "--tree", required=True, metavar="NEWICK", help="the tree, in Newick"
+    )
+    check_parser.add_argument(
+        "--details",
+        metavar="PATH",
+        help="write every violation to PATH, which must not exist, as a TSV",
+    )
+
+    diff_parser = commands.add_parser(
+        "diff",
+        help="compare two outputs",
+        description=(
+            "Compare the outputs at prefixes OLD and NEW line by line, with each "
+            "side's provenance from its database. Exits 0 if they are identical, 1 "
+            "if they differ, 2 if they can't be compared."
+        ),
+    )
+    diff_parser.add_argument("old", metavar="OLD", help="the old output's prefix")
+    diff_parser.add_argument("new", metavar="NEW", help="the new output's prefix")
+    for side in SIDES:
+        diff_parser.add_argument(
+            f"--{side}-database",
+            metavar="PATH",
+            help=f"the {side} output's database (default {side.upper()}.duckdb, if it "
+            "exists)",
+        )
+    diff_parser.add_argument(
+        "--details",
+        metavar="PATH",
+        help="write every changed line to PATH, which must not exist, as a TSV",
+    )
+
+    for command in (build_parser, check_parser, diff_parser):
+        command.add_argument(
+            "--miint-extension",
+            metavar="PATH",
+            help="a local miint build to load (default: $MIINT_EXTENSION, or miint's "
+            "repository)",
+        )
+    return parser, {"build": build_parser, "check": check_parser, "diff": diff_parser}
 
 
-def _check(build_parser, args):
+def _check_build(build_parser, args):
     """Report a usage error, which exits 2, unless the arguments make one build whose
     outputs don't exist yet. Return the database path."""
     if bool(args.gtdb_metadata) == (args.gtdb_release is not None):
@@ -123,17 +188,9 @@ def _check(build_parser, args):
     return database
 
 
-def main(argv=None):
-    """Run the command line on argv (default sys.argv[1:]) and return the exit
-    status."""
-    parser, build_parser = _parser()
-    args = parser.parse_args(argv)
-    database = _check(build_parser, args)
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(name)s: %(message)s",
-        stream=sys.stderr,
-    )
+def _build(build_parser, args):
+    """Run miintax build, and return its exit status."""
+    database = _check_build(build_parser, args)
     try:
         if database != ":memory:":
             # Load miint without the database first, so a failure creates no file.
@@ -149,17 +206,102 @@ def main(argv=None):
                 ltp_release=args.ltp_release,
                 taxdump=args.taxdump,
             )
-            write_outputs(con, args.output)
+            write_outputs(con, args.output, allow_violations=args.allow_violations)
     except _FAILURES as error:
         print(f"miintax: error: {error}", file=sys.stderr)
         if database != ":memory:" and os.path.exists(database):
+            if isinstance(error, InvariantViolations):
+                kept = "every stage, and the violations in invariant_violations"
+            else:
+                kept = "the stages built before the failure"
             print(
-                f"miintax: {database} keeps the stages built before the failure; "
-                "remove it, or pass another --database, to rerun",
+                f"miintax: {database} keeps {kept}; remove it, or pass another "
+                "--database, to rerun",
                 file=sys.stderr,
             )
         return 1
     return 0
+
+
+def _refuse_existing_details(parser, args):
+    """Report a usage error, which exits 2, if --details names a file that exists:
+    it is never overwritten, since a slip could name an output's own TSV."""
+    if args.details and os.path.lexists(args.details):
+        parser.error(f"{args.details} exists: remove it or choose another --details")
+
+
+def _write_details(con, query, path):
+    """Write query's rows to path as a TSV with a header, NULL as an empty field."""
+    con.execute(
+        f"COPY ({query}) TO {literal(path)} (FORMAT csv, DELIMITER '\t', HEADER true)"
+    )
+
+
+def _check(check_parser, args):
+    """Run miintax check, and return its exit status."""
+    _refuse_existing_details(check_parser, args)
+    try:
+        with connect(extension=args.miint_extension) as con:
+            read_outputs(con, args.prefix, "lines")
+            load_tree(con, args.tree)
+            check_invariants(con)
+            print(invariant_report(con))
+            if args.details:
+                _write_details(
+                    con,
+                    "SELECT * FROM invariant_violations "
+                    "ORDER BY invariant, file, id, label",
+                    args.details,
+                )
+            violated = con.execute(
+                "SELECT count(*) FROM invariant_violations"
+            ).fetchone()[0]
+    except _FAILURES as error:
+        print(f"miintax: error: {error}", file=sys.stderr)
+        return 2
+    return 1 if violated else 0
+
+
+def _diff(diff_parser, args):
+    """Run miintax diff, and return its exit status."""
+    _refuse_existing_details(diff_parser, args)
+    try:
+        with connect(extension=args.miint_extension) as con:
+            for side in SIDES:
+                prefix = getattr(args, side)
+                database = read_side(
+                    con, side, prefix, getattr(args, f"{side}_database")
+                )
+                source = f"provenance: {database}" if database else "no provenance"
+                print(f"{side}: {prefix} ({source})")
+            diff_outputs(con)
+            print(diff_report(con))
+            if args.details:
+                _write_details(
+                    con, "SELECT * FROM output_diff ORDER BY file, id", args.details
+                )
+            changed = con.execute("SELECT count(*) FROM output_diff").fetchone()[0]
+    except _FAILURES as error:
+        print(f"miintax: error: {error}", file=sys.stderr)
+        return 2
+    return 1 if changed else 0
+
+
+def main(argv=None):
+    """Run the command line on argv (default sys.argv[1:]) and return the exit
+    status."""
+    parser, commands = _parser()
+    args = parser.parse_args(argv)
+    logging.basicConfig(
+        level=logging.INFO if args.command == "build" else logging.WARNING,
+        format="%(asctime)s %(name)s: %(message)s",
+        stream=sys.stderr,
+    )
+    if args.command == "build":
+        return _build(commands["build"], args)
+    if args.command == "check":
+        return _check(commands["check"], args)
+    return _diff(commands["diff"], args)
 
 
 if __name__ == "__main__":

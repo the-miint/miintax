@@ -331,28 +331,6 @@ def test_a_label_split_only_outside_the_tree_makes_no_candidates(con, tmp_path):
     assert candidates(con) == []
 
 
-def test_a_genome_with_two_gtdb_rows_counts_both(con, tmp_path):
-    """GTDB can list one genome twice (the RS_ and GB_ versions of an assembly, or a
-    genome in both qc_failed and the metadata), here under two pieces of gA sA. pltax
-    would have placed L1 twice. miintax takes the lineage whose GG2 string sorts first
-    and counts both as alternatives."""
-    gtdb = [
-        ("G1", f"{FAMILY};gA;gA sA_B"),
-        ("G1", f"{FAMILY};gA;gA sA_A"),
-        ("G2", f"{FAMILY};gB;gB sB"),
-    ]
-    result = run(
-        con,
-        tmp_path,
-        "((L1:0.1,G1:0.1):0.1,G2:0.1)root;",
-        gtdb,
-        [RECORD],
-    )
-    assert result == {
-        "L1": ("species", "phylogenetic", lin(f"{FAMILY};gA;gA sA_A"), 2, "G1"),
-    }
-
-
 def test_a_tie_goes_to_the_smallest_name_and_is_counted(con, tmp_path):
     """G1 and G2 are equally near L1 (0.375; the lengths are exact in binary). miint
     breaks the tie by name, so L1 takes G1, even though G2's lineage sorts first.

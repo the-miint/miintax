@@ -11,16 +11,24 @@ its lineage.
 
 The files are <prefix>.primary.tsv and <prefix>.secondary.tsv: one 'id<TAB>lineage'
 line per row, no header, sorted by lineage and then by id. This is the format pltax
-wrote, except that it left the order of tied lineages arbitrary.
+wrote, except that it left the order of tied lineages arbitrary. The view lines holds
+the lines of both, and the outputs' invariants are checked on it before anything is
+written.
 """
 
 import logging
 
+import duckdb
+
 from miintax.constants import RANKS
+from miintax.invariants import check_invariants, check_lines, enforce_invariants
 from miintax.lineage import POLY, bare_names, format_gg2
 from miintax.sql import identifier, literal, sample
 
 log = logging.getLogger(__name__)
+
+# The two files, in the order they are written and read.
+FILES = ("primary", "secondary")
 
 _TIPS = "SELECT name FROM tree WHERE is_tip"
 
@@ -56,7 +64,8 @@ def _any_rank_null(lin):
 
 def build_outputs(con):
     """Create taxonomy_primary, taxonomy_secondary and provenance from ltp_assignment,
-    gtdb_lineage, ltp_lineage and tree."""
+    gtdb_lineage, ltp_lineage and tree; the view lines(file, id, lineage) of the two
+    tables; and invariant_violations, checking the invariants on lines."""
     con.execute(
         f"""CREATE TABLE taxonomy_primary AS
         WITH records AS (
@@ -81,10 +90,18 @@ def build_outputs(con):
         SELECT id, 'ltp' AS source, method, rank, n_alternatives, matched_gtdb_id
         FROM ltp_assignment WHERE id IN (SELECT id FROM taxonomy_primary)
         UNION ALL
-        SELECT DISTINCT id, 'gtdb', NULL, NULL, NULL, NULL
+        SELECT id, 'gtdb', NULL, NULL, NULL, NULL
         FROM gtdb_lineage WHERE id IN (SELECT id FROM taxonomy_primary)"""
     )
     _log_outputs(con)
+    con.execute(
+        "CREATE VIEW lines AS "
+        + " UNION ALL ".join(
+            f"SELECT {literal(name)} AS file, id, lineage FROM taxonomy_{name}"
+            for name in FILES
+        )
+    )
+    check_invariants(con)
 
 
 def _log_outputs(con):
@@ -138,16 +155,41 @@ def write_tsv(con, table, path):
     _copy(con, table, path)
 
 
-def write_outputs(con, prefix):
+def write_outputs(con, prefix, allow_violations=False):
     """Write taxonomy_primary to <prefix>.primary.tsv and taxonomy_secondary to
     <prefix>.secondary.tsv. Both tables are checked before either file is written, so
-    the files on disk always come from one build."""
-    files = {
-        f"taxonomy_{name}": f"{prefix}.{name}.tsv" for name in ("primary", "secondary")
-    }
+    the files on disk always come from one build.
+
+    While invariant_violations has rows, raise InvariantViolations instead of writing,
+    unless allow_violations, which writes the files and logs a warning per violated
+    invariant."""
+    files = {f"taxonomy_{name}": f"{prefix}.{name}.tsv" for name in FILES}
     for table, path in files.items():
         _check_writable(con, table, path)
+    enforce_invariants(con, allow_violations)
     for table, path in files.items():
         _copy(con, table, path)
         n = con.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
         log.info("%s: %d lines", path, n)
+
+
+def read_outputs(con, prefix, table):
+    """Create table(file, id, lineage) from <prefix>.primary.tsv and
+    <prefix>.secondary.tsv, read exactly as written: every line is an id, a tab and a
+    lineage, and nothing is quoted. Raise ValueError, naming the file, if one can't be
+    read or has a line without two fields, and naming the ids if a line is malformed
+    (check_lines)."""
+    con.execute(f"CREATE TABLE {table} (file VARCHAR, id VARCHAR, lineage VARCHAR)")
+    for name in FILES:
+        path = f"{prefix}.{name}.tsv"
+        try:
+            con.execute(
+                f"""INSERT INTO {table}
+                SELECT {literal(name)}, id, lineage
+                FROM read_csv({literal(path)}, delim = '\t', header = false,
+                              quote = '', escape = '', auto_detect = false,
+                              columns = {{'id': 'VARCHAR', 'lineage': 'VARCHAR'}})"""
+            )
+        except duckdb.Error as error:
+            raise ValueError(f"cannot read {path}: {error}") from error
+    check_lines(con, table)

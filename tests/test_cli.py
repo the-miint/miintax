@@ -1,14 +1,27 @@
-"""miintax build, the command line: it takes one GTDB source, one LTP source, a taxdump
-and the tree, writes <prefix>.primary.tsv and <prefix>.secondary.tsv, and keeps the
-database with every stage. A wrong invocation exits 2 before anything is created; a
-failure during the build exits 1 with the reason."""
+"""The command line.
+
+miintax build takes one GTDB source, one LTP source, a taxdump and the tree, writes
+<prefix>.primary.tsv and <prefix>.secondary.tsv, and keeps the database with every
+stage. A wrong invocation exits 2 before anything is created; a failure during the
+build, a violated invariant included, exits 1 with the reason.
+
+miintax check reports the invariants of any output's files, and miintax diff the
+changes between two outputs. Both exit as diff(1) does: 0 for none, 1 for some, and 2
+when they couldn't tell."""
 
 import subprocess
 import sys
 
 import duckdb
 import pytest
-from input_files import BUILD_PRIMARY, BUILD_SECONDARY, write_build_inputs
+from input_files import (
+    BUILD_PRIMARY,
+    BUILD_SECONDARY,
+    CONFLICT_PRIMARY,
+    CONFLICT_SECONDARY,
+    write_build_inputs,
+    write_conflict_inputs,
+)
 
 import miintax.cli
 from miintax.cli import main
@@ -36,6 +49,15 @@ def inputs(tmp_path):
     directory = tmp_path / "inputs"
     directory.mkdir()
     return write_build_inputs(directory)
+
+
+@pytest.fixture
+def conflict(tmp_path):
+    """The conflicting build's input files, as build() keyword arguments. Its outputs
+    violate I1."""
+    directory = tmp_path / "conflict"
+    directory.mkdir()
+    return write_conflict_inputs(directory)
 
 
 def test_build_writes_both_files_and_keeps_the_database(inputs, tmp_path):
@@ -196,6 +218,208 @@ def test_a_miint_that_fails_to_load_leaves_no_database(inputs, tmp_path, capsys)
     assert main(argv) == 1
     assert "miintax: error: " in capsys.readouterr().err
     assert not (tmp_path / "out.duckdb").exists()
+
+
+def test_a_build_that_violates_an_invariant_writes_no_file(conflict, tmp_path, capsys):
+    """The conflicting build's files would put f__Bacillaceae under two orders. The
+    build exits 1, writes neither file, and says which invariant failed and how to
+    write the files anyway. Every stage was built, so the database keeps them all, and
+    the violations; the message says so, rather than that it stopped early."""
+    assert main(arguments(conflict, tmp_path / "out")) == 1
+    err = capsys.readouterr().err
+    assert "miintax: error: 1 invariant violation (I1: 1 label)" in err
+    assert "--allow-violations writes the files anyway" in err
+    database = tmp_path / "out.duckdb"
+    assert (
+        f"miintax: {database} keeps every stage, and the violations in "
+        "invariant_violations"
+    ) in err
+    assert "before the failure" not in err
+    assert not list(tmp_path.glob("out.*.tsv"))
+    with duckdb.connect(str(tmp_path / "out.duckdb"), read_only=True) as con:
+        rows = con.execute("SELECT invariant, label FROM invariant_violations")
+        assert rows.fetchall() == [("I1", "f__Bacillaceae")]
+
+
+def test_allow_violations_writes_the_files(conflict, tmp_path):
+    """--allow-violations writes the files of a build that violates an invariant, to
+    measure it; the build exits 0."""
+    assert main(arguments(conflict, tmp_path / "out", "--allow-violations")) == 0
+    assert (tmp_path / "out.primary.tsv").read_bytes() == CONFLICT_PRIMARY.encode()
+    assert (tmp_path / "out.secondary.tsv").read_bytes() == CONFLICT_SECONDARY.encode()
+
+
+# --- check -----------------------------------------------------------------------------
+
+
+def test_check_exits_0_when_every_invariant_holds(inputs, tmp_path, capsys):
+    """The tiny build's files hold every invariant: the report says so for each, on
+    stdout."""
+    assert main(arguments(inputs, tmp_path / "out")) == 0
+    capsys.readouterr()
+    assert main(["check", str(tmp_path / "out"), "--tree", inputs["tree"]]) == 0
+    assert capsys.readouterr().out == (
+        "I1 each label has one parent: holds\n"
+        "I2 each id appears once per file: holds\n"
+        "I3 every id is a tree tip: holds\n"
+        "I4 no gaps between ranks: holds\n"
+    )
+
+
+def test_check_exits_1_and_reports_each_violation(conflict, tmp_path, capsys):
+    """check reads the files themselves, so it finds in the conflicting build's files
+    what the build found in its tables. --details writes every violation as a TSV with
+    a header, NULL as an empty field."""
+    out = tmp_path / "out"
+    assert main(arguments(conflict, out, "--allow-violations")) == 0
+    capsys.readouterr()
+    details = tmp_path / "violations.tsv"
+    argv = ["check", str(out), "--tree", conflict["tree"], "--details", str(details)]
+    assert main(argv) == 1
+    assert capsys.readouterr().out.splitlines()[:3] == [
+        "I1 each label has one parent: violated by 1 label (family 1)",
+        "  f__Bacillaceae: o__Bacillales (primary 1); o__Caryophanales (secondary 1)",
+        "I2 each id appears once per file: holds",
+    ]
+    assert details.read_text() == (
+        "invariant\tfile\tid\tlabel\tdetail\n"
+        "I1\t\t\tf__Bacillaceae\t"
+        "o__Bacillales (primary 1); o__Caryophanales (secondary 1)\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "secondary, tree, message",
+    [
+        (None, None, "out.secondary.tsv"),
+        ("AB000002\td__Bacteria\n", None, "malformed"),
+        (BUILD_SECONDARY, "missing.nwk", "missing.nwk"),
+    ],
+    ids=["missing file", "malformed line", "missing tree"],
+)
+def test_check_exits_2_when_it_cannot_check(
+    inputs, tmp_path, capsys, secondary, tree, message
+):
+    """2 means the check couldn't be made, as in diff(1): a file or the tree can't be
+    read, or a line isn't an output's line. The reason is printed."""
+    (tmp_path / "out.primary.tsv").write_text(BUILD_PRIMARY)
+    if secondary is not None:
+        (tmp_path / "out.secondary.tsv").write_text(secondary)
+    tree = str(tmp_path / tree) if tree else inputs["tree"]
+    assert main(["check", str(tmp_path / "out"), "--tree", tree]) == 2
+    err = capsys.readouterr().err
+    assert "miintax: error: " in err
+    assert message in err
+
+
+# --- diff ------------------------------------------------------------------------------
+
+DIFF_COLUMNS = (
+    "file\tid\tchange\tsource\trank\told_lineage\tnew_lineage\told_method\told_rank\t"
+    "new_method\tnew_rank\tnew_n_alternatives\tnew_matched_gtdb_id"
+)
+
+
+def test_diff_of_two_builds_from_the_same_inputs_exits_0(inputs, tmp_path, capsys):
+    """Two builds from the same inputs are identical (I5). The report names each
+    side's database, where its provenance came from."""
+    a, b = tmp_path / "a", tmp_path / "b"
+    assert main(arguments(inputs, a)) == 0
+    assert main(arguments(inputs, b)) == 0
+    capsys.readouterr()
+    assert main(["diff", str(a), str(b)]) == 0
+    assert capsys.readouterr().out == (
+        f"old: {a} (provenance: {a}.duckdb)\n"
+        f"new: {b} (provenance: {b}.duckdb)\n"
+        "primary: 4 lines -> 4 lines; identical\n"
+        "secondary: 1 line -> 1 line; identical\n"
+    )
+
+
+def test_diff_exits_1_and_reports_the_changes(inputs, conflict, tmp_path, capsys):
+    """Between the tiny build, kept without a database, and the conflicting one, two
+    records leave each file and two arrive, and G000000003 gains a class.
+    --details writes every change as a TSV with a header."""
+    a, b = tmp_path / "a", tmp_path / "b"
+    assert main(arguments(inputs, a, "--database", ":memory:")) == 0
+    assert main(arguments(conflict, b, "--allow-violations")) == 0
+    capsys.readouterr()
+    details = tmp_path / "changes.tsv"
+    assert main(["diff", str(a), str(b), "--details", str(details)]) == 1
+    assert capsys.readouterr().out == (
+        f"old: {a} (no provenance)\n"
+        f"new: {b} (provenance: {b}.duckdb)\n"
+        "primary: 4 lines -> 4 lines; 2 added, 2 removed, 1 changed\n"
+        "  changed by rank: class 1\n"
+        "secondary: 1 line -> 1 line; 1 added, 1 removed, 0 changed\n"
+    )
+    lines = details.read_text().splitlines()
+    assert lines[0] == DIFF_COLUMNS
+    assert len(lines) == 8
+    assert (
+        "primary\tG000000003\tchanged\tgtdb\tclass\t"
+        "d__Bacteria; p__Bacillota; c__; o__; f__; g__; s__\t"
+        "d__Bacteria; p__Bacillota; c__Bacilli; o__Caryophanales; "
+        "f__Planococcaceae; g__Planococcus; s__Planococcus citreus\t\t\t\t\t\t"
+    ) in lines
+
+
+@pytest.mark.parametrize("trouble", ["missing output", "missing database"])
+def test_diff_exits_2_when_it_cannot_compare(inputs, tmp_path, capsys, trouble):
+    """2 means the outputs couldn't be compared: one is missing, or a database named
+    for provenance doesn't exist. The reason is printed."""
+    a = tmp_path / "a"
+    assert main(arguments(inputs, a, "--database", ":memory:")) == 0
+    capsys.readouterr()
+    if trouble == "missing output":
+        argv, missing = ["diff", str(a), str(tmp_path / "absent")], "absent"
+    else:
+        missing = str(tmp_path / "nowhere.duckdb")
+        argv = ["diff", str(a), str(a), "--old-database", missing]
+    assert main(argv) == 2
+    err = capsys.readouterr().err
+    assert "miintax: error: " in err
+    assert missing in err
+
+
+@pytest.mark.parametrize("command", ["check", "diff"])
+def test_an_existing_details_file_is_refused(inputs, tmp_path, capsys, command):
+    """--details never overwrites a file: a slip such as naming an output's own TSV
+    would destroy it. Like an existing output for build, it is a usage error, and the
+    file is left as it was."""
+    out = tmp_path / "out"
+    assert main(arguments(inputs, out, "--database", ":memory:")) == 0
+    capsys.readouterr()
+    details = tmp_path / "out.primary.tsv"
+    if command == "check":
+        argv = ["check", str(out), "--tree", inputs["tree"]]
+    else:
+        argv = ["diff", str(out), str(out)]
+    with pytest.raises(SystemExit) as exit:
+        main([*argv, "--details", str(details)])
+    assert exit.value.code == 2
+    err = capsys.readouterr().err
+    assert f"{details} exists: remove it or choose another --details" in err
+    assert details.read_bytes() == BUILD_PRIMARY.encode()
+
+
+def test_help_lists_the_commands(capsys):
+    """miintax --help exits 0 and lists build, check and diff."""
+    with pytest.raises(SystemExit) as exit:
+        main(["--help"])
+    assert exit.value.code == 0
+    out = capsys.readouterr().out
+    for command in ("build", "check", "diff"):
+        assert command in out
+
+
+def test_build_help_lists_allow_violations(capsys):
+    """build --help lists --allow-violations, which writes the files of a build that
+    violates an invariant."""
+    with pytest.raises(SystemExit) as exit:
+        main(["build", "--help"])
+    assert exit.value.code == 0
+    assert "--allow-violations" in capsys.readouterr().out
 
 
 def test_build_help_lists_the_options(capsys):

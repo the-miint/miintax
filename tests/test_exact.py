@@ -434,3 +434,19 @@ def test_duplicate_ltp_ids_raise(con):
     )
     with pytest.raises(ValueError, match="duplicate ids: L1"):
         exact_pass(con)
+
+
+def test_duplicate_gtdb_ids_raise(con):
+    """A GTDB id is a tree tip, so it has one lineage. The passes can run on tables
+    built elsewhere than load_gtdb, so they refuse a duplicated id too, by id."""
+    tables(
+        con,
+        [
+            ("G1", "dA;pA;cA;oA;fA;gA;gA sA"),
+            ("G1", "dA;pA;cA;oA;fA;gA;gA sB"),
+            ("G2", "dA;pA;cA;oA;fA;gB;gB sC"),
+        ],
+        [("L1", "dA;pA;cA;oA;fA;gA;gA sA")],
+    )
+    with pytest.raises(ValueError, match="gtdb_lineage: duplicate ids: G1$"):
+        exact_pass(con)

@@ -30,7 +30,9 @@ AMBIGUOUS = """
 @pytest.fixture
 def built(con, tmp_path, parity_directory, parity_input):
     """A connection after a build from the raw reference inputs, and the prefix its
-    two files were written to."""
+    two files were written to. The build violates I1, since the secondary fill puts
+    some LTP labels under parents GTDB doesn't give them, so its files are written with
+    allow_violations."""
     gtdb = str(parity_directory("../gtdb-r232"))
     build(
         con,
@@ -41,7 +43,7 @@ def built(con, tmp_path, parity_directory, parity_input):
         taxdump=str(parity_input("ncbi_taxdump")),
     )
     prefix = tmp_path / "miintax"
-    write_outputs(con, str(prefix))
+    write_outputs(con, str(prefix), allow_violations=True)
     return con, prefix
 
 
