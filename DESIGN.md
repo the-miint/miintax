@@ -83,6 +83,16 @@ These are the user's rules; CLAUDE.md repeats them.
   the form `# pltax defect D6: changes in M13`. The exception is M5b's polyphyletic pass: there the user chose
   correctness over parity (Q18, §3.5), and every difference from pltax is explained.
 
+### 2.4 Priority: stability first
+
+Decided by the user on 2026-11-13, while scoping M9: "I need miintax to get to a point of
+stability as a software project, and _then_ we can focus on broad improvement in the
+correctness of the scientific result."
+- The fix milestones (M9–M13) take the simplest rule the evidence defends, measured on
+  what is available. Correctness over parity (Q18) still holds within that bound.
+- Deeper questions are recorded as out of scope, for a later correctness phase, rather
+  than widening a milestone.
+
 ## 3. Background: pltax
 
 pltax was removed from the repository in M7. It is in the history at `8340342`, the
@@ -142,7 +152,7 @@ Appendix A gives the exact semantics.
 | D13 | Code with no effect on output: SILVA, the GenBank organism lookup, each LTP record's NCBI taxid, the SDSD01000000 correction, the placement parquet, GTDB 16S-from-tree, `niceify_gtdb` (rewrites `accession_gtdb`, which nothing reads), stripping `s__` from `qc_failed`'s `ncbi_species`, the taxid casts. | Code reading; confirmed by the reference runs | Dropped in M3 |
 | D14 | The synonym path uses the rank string literally. Dumps from before 2025 use `superkingdom`, so domain-level synonyms never match there. | Code reading | M13 |
 | D15 | The NCBI taxdump is loaded at import time from a cache relative to the current directory. | Created a stray `pltax/local-cache/` on 2026-11-04 | Removed by design (M1) |
-| D16 | When a record's species doesn't match, the exact pass falls back to its genus name, assuming the species is still in that genus. Where GTDB has moved the species to another genus and kept the old genus for the rest, the record gets the wrong genus. The result is the same every run, so comparing pltax runs can't reveal it. | GTDB r232 and LTP 10_2024: 241 of 1,470 unambiguous genus-level exact matches, and 23 of 35 unambiguous genus-level synonym matches, disagree with GTDB's classification of the same type strain. Example: Halomonas olivaria, whose type strain GTDB and NCBI both place in *Vreelandella* (§3.4). | M9 (proposed, Q11) |
+| D16 | When a record's species doesn't match, the exact pass falls back to its genus name, assuming the species is still in that genus. Where GTDB has moved the species to another genus and kept the old genus for the rest, the record gets the wrong genus. The result is the same every run, so comparing pltax runs can't reveal it. | GTDB r232 and LTP 10_2024: 241 of 1,470 unambiguous genus-level exact matches, and 23 of 35 unambiguous genus-level synonym matches, disagree with GTDB's classification of the same type strain. Example: Halomonas olivaria, whose type strain GTDB and NCBI both place in *Vreelandella* (§3.4). | M9 (type strains first; Q11, decided 2026-11-13) |
 | D17 | The polyphyletic pass puts a record into a piece of its own label even where the tree places it with another taxon. Usually GTDB has moved the species to a genus with a different name, so no piece of the record's label is right. | Against type strains (§3.5): 398 of 1,453 checkable pltax placements are wrong, 265 of them because the truth is outside the record's label. In 28% of placements, the record's nearest GTDB genome carries another label, and those are right 16% of the time. | M5b |
 
 ### 3.4 Name matching versus type strains
@@ -609,6 +619,11 @@ pins a pltax defect says so and names the milestone that changes it.
   with a record's name, its lineage is cut above genus, and the secondary fill
   completes it. Lines are compared as sets, since ref1 orders tied lineages
   arbitrarily (D10).
+- **From M9 (planned 2026-11-13):** a fourth set, *T*, is excluded with *U*, *A* and
+  *P*. It holds the LTP ids whose lineage M9's type-strain rule changes by decision,
+  each in a category measured by M9's prototype. *T*'s categories, and the expected
+  values that change, are recorded in M9 when Part 1's decisions are approved. *U* ⊆ *A*
+  still holds.
 - **Component parity** applies the same definition to intermediate tables. It uses a
   one-time dump of pltax's intermediate tables taken from a third pltax run (§6, M0).
 
@@ -2638,9 +2653,9 @@ skipped, in 18.5 s.
 invariant report and a `diff` against the previous milestone, with every changed record
 explained.*
 
-- **M9 Ambiguity policy** (D1, D3, D16): what to do when there is more than one
-  candidate (Q11). The evidence in §3.4 points to the type strain's genome as the main
-  evidence, which goes beyond choosing among candidates.
+- **M9 Type strains first** (D1, D3, D16; Q11, decided 2026-11-13): a record whose
+  type strain has a GTDB genome takes GTDB's lineage for it, and the other records keep
+  name matching and the tree under an ambiguity policy. Planned below.
 - **M10 qc_failed policy** (D1's source, D11): how much `qc_failed` lineages count, and
   whether domain-only records are kept (Q12).
 - **M11 Consensus parent for polyphyletic genera** (D2, D9). Decided: assign GTDB's
@@ -2656,6 +2671,201 @@ explained.*
   - declare `miintax/data/*.ndjson` as package data once code reads them:
     `packages = ["miintax"]` alone leaves them out of a wheel, though an editable
     install finds them.
+
+### M9: Type strains first
+
+*Status: plan approved (2026-11-13). Plan: required. One milestone in two parts, as M5b:
+a measured prototype that ends with the user's choice, then the implementation. The
+approved plan is below; each part's result will follow it.*
+
+- **Goal:** a record whose type strain has a GTDB genome takes GTDB's lineage for that
+  genome. The other records keep name matching and the tree, under an ambiguity policy
+  for D1, D3 and D16.
+- **Decided (2026-11-13):**
+  - **Q11, type strains first,** as §3.4 proposed.
+  - **The details come from the prototype,** and the user chooses among its measured
+    options before any code. The user's guidance on the evidence:
+    - the 16S of a GTDB genome, a tip of the tree, can be a contaminant or a poor
+      assembly of the ribosomal region;
+    - LTP's 16S, and its link to the type strain, are highly trusted;
+    - 16S resolves far less than a genome does, and one genome can carry several
+      slightly divergent 16S copies;
+    - the goal is the best that is pragmatic within these limits. M9 needn't solve it:
+      miintax must first be stable as a software project (§2.4). M9 takes a simple,
+      defensible rule, and the harder questions are recorded, not solved.
+  - **Parity:** `test_parity_build` stays byte-identical to ref1 outside *U*, *A*, *P*
+    and a new set *T* (§5.3): the records whose lineage M9 changes by decision, each in
+    a measured category. Its expected values change, with permission, when Part 2's
+    details are approved.
+
+#### M9 plan
+
+##### Measured during planning
+
+Read-only and in memory, on the reference inputs, after M8's `build()`.
+
+**The link,** as in §3.4:
+- The LTP binomial (`taxon_value(lin, 'species')`) is looked up in `ncbi_names` at rank
+  `species`, any name class. 16,258 records link by a scientific name and 842 by a
+  synonym. 11 binomials give two taxids.
+- GTDB metadata rows with that `ncbi_species_taxid` and
+  `gtdb_type_designation_ncbi_taxa = 'type strain of species'` are the record's type
+  genomes.
+- The designations in r232's metadata:
+
+  | Designation | Genomes |
+  |---|---|
+  | not type material | 871,339 |
+  | type strain of species | 29,083 |
+  | type strain of heterotypic synonym | 539 |
+  | type strain of subspecies | 361 |
+  | not used as type | 19 |
+
+**Coverage:** 17,097 of 20,286 LTP records.
+
+| Type genomes per record | 1 | 2 | 3 | 4 | 5 | 6 or more |
+|---|---|---|---|---|---|---|
+| Records | 12,355 | 3,292 | 975 | 263 | 99 | 113 |
+
+**The first rank where a record's type genomes disagree:**
+
+| Rank | phylum | class | order | family | genus | species | none |
+|---|---|---|---|---|---|---|---|
+| Records | 11 | 2 | 8 | 12 | 26 | 120 | 16,918 |
+
+The disagreements at phylum come from single outlier genomes. One of *Clostridium
+perfringens*' type genomes is in Bacteroidota in GTDB, and one of *Streptomyces
+cinereus*' is in Pseudomonadota.
+
+**Against M8's final lineage** (`ltp_assignment`), keeping only the ranks all of a
+record's type genomes share:
+
+| Outcome | Records |
+|---|---|
+| the same lineage | 14,051 |
+| the type strain is more specific | 2,156 |
+| M8 is more specific | 123 |
+| in conflict | 767 |
+
+- **The conflicts by rank:** phylum 14, class 9, order 47, family 56, genus 542,
+  species 99.
+- **The conflicts by M8's method and rank:**
+  - genus, synonym 287;
+  - genus, exact 241;
+  - species, phylogenetic 98;
+  - family, exact 86;
+  - genus, phylogenetic 40;
+  - other 15.
+- 281 of the conflicts have `n_alternatives > 1`.
+
+**The tree against the type strain,** for the 14,615 covered LTP records that are tips:
+- the nearest GTDB genome is one of the record's own type genomes for 3,682;
+- it agrees with the type strain at family for 14,335 of 14,445 (99%), at genus for
+  12,981 of 14,420 (90%), and at species for 4,659 of 14,310 (33%). The low agreement
+  at species fits the user's point that 16S resolves far less than a genome does.
+
+**Without a type genome:** 3,189 records, 3,008 of them tips.
+- By M8's method and rank: genus exact 1,347; genus phylogenetic 537; family exact 507;
+  species exact 483; others 315.
+- 50 have `n_alternatives > 1`.
+
+##### Step 0: this plan
+
+This section, Q11 decided, *T* planned in §5.3, and the priority in §2.4. One commit,
+`M9 plan: type strains first`, then stop.
+
+##### Part 1: prototype and decision (documentation only)
+
+The prototype runs in memory on the reference inputs, as the planning queries did:
+`build()`, then SQL over `read_gtdb_metadata(source := '../gtdb-r232')`, `ncbi_names`,
+`gtdb_lineage`, `ltp_assignment`, `nearest_genome` and `tree`. Its code stays out of the
+repository. A bounded set of variants:
+
+1. **Designations:**
+   - type strain of species only;
+   - also of subspecies;
+   - also of heterotypic synonyms.
+
+   For each, the coverage gained and its agreement with the tree.
+2. **Combining a record's type genomes:**
+   - unanimous: the ranks all of them share;
+   - majority: the label more than half of them hold, rank by rank from the domain
+     down, stopping at the first rank without a majority.
+
+   Measured: robustness to outliers, agreement with the tree (family and genus) and with
+   LTP's own lineage from phylum to family, and the records where the two rules differ.
+3. **Guards on the link:**
+   - binomials with two taxids;
+   - a type lineage whose domain differs from LTP's.
+
+   Measured: how many records each guard drops.
+4. **The tree as a check, not a veto,** following the user's guidance:
+   - conflicts between the type strain and the tree, per rank;
+   - a proposal to record a conflict in provenance, for later work;
+   - as an option, a veto at phylum, class or order only.
+5. **The records without a type genome,** under an ambiguity policy. Each choice is
+   scored on the covered records, as a proxy, by its agreement with their type strains:
+   - D1, ties in the exact pass: keep the ranks all candidates share, or keep today's
+     deterministic choice;
+   - D3, genus synonyms: keep them, or drop them, so the record falls to the next rank or
+     to the tree;
+   - D16, the genus fallback: keep it, or keep it only where the tree agrees at genus.
+6. **What each candidate policy changes:**
+   - the categories of changed records against M8's lines, which define *T*;
+   - the invariant report, I1 included.
+
+The results go into a new §3.6, *Type strains as evidence*. The user then chooses, from
+the measured options with a recommendation, simplest first. The decisions and Part 2's
+details are recorded here:
+- the tables and their columns;
+- the provenance values;
+- *T*'s categories;
+- every expected test value that changes.
+
+One commit, `M9 prototype: type strains as evidence`, then stop, so that Part 2's
+details can be approved.
+
+##### Part 2: implementation (a sketch; Part 1 fixes the details)
+
+- **`miintax/sources.py`:**
+  - `_gtdb_input` also keeps `ncbi_species_taxid` and `gtdb_type_designation_ncbi_taxa`
+    from the metadata. A missing column is an error naming the file, as `accession` is.
+    qc_failed rows get NULL, since its file has neither column.
+  - The release path shares `_load_gtdb`.
+  - `gtdb_raw` and `gtdb_lineage` gain both columns.
+- **`miintax/typestrain.py` (new):** `type_strain_pass(con)` reads `ltp_lineage`,
+  `ncbi_names` and `gtdb_lineage`, and creates:
+  - `type_strain_genomes(id, gtdb_id, taxid, designation)`;
+  - `type_strain_assignment(id, rank, lin, n_genomes, …)`, combined by the chosen rule.
+- **Precedence:** `ltp_assignment` takes the type strain first, then a placement, then
+  the exact or synonym match, under the chosen ambiguity policy (in the exact pass where
+  it applies). `method` gains `'type_strain'`, and `provenance` shows it.
+- **`pipeline.build()`:** load, then the exact pass, the type-strain pass, the
+  polyphyletic pass and the outputs.
+- **Tests:**
+  - **unit:** the link, by scientific name and by synonym; the designation filter; the
+    combination rule with an outlier genome; qc_failed rows never acting as type
+    genomes; precedence; the ambiguity policy;
+  - **parity:** `test_parity_build` gains *T*. The values that change in
+    `test_parity_exact`, `test_parity_phylo` and the invariant baseline are those
+    approved in Part 1.
+- **Exit** (§5.4): the invariant report, and `miintax diff` against M8 with every
+  changed record in a category. M8 is built from `646d5f8` in a worktree outside the
+  repository, with `--allow-violations`. Removing the worktree afterwards needs the
+  user's permission.
+
+##### Out of scope, recorded for the later correctness work
+
+- Resolving conflicts between a genome and the tree, beyond the chosen check.
+- Contaminated or poorly assembled 16S at GTDB tips, and divergent 16S copies.
+- qc_failed (M10) and the consensus parent (M11).
+
+##### Review and merge
+
+`/code-review medium` on the milestone diff, each finding verified, with review red and
+green commits; then the user's review; then the squash into `M9: Type strains first`
+with `m9-phases-backup`, keeping this plan's commit separate. `main` is then
+fast-forwarded.
 
 ### M14: Move reusable pieces into duckdb-miint
 
@@ -2707,7 +2917,7 @@ explained.*
 | Q8 | M6 | **Decided (2026-11-10):** no parquet. `miintax build` writes the two TSVs and keeps the database, by default `<prefix>.duckdb`; `--database :memory:` keeps nothing. |
 | Q9 | M6/M14 | **Decided (2026-11-10):** keep the internal base-plus-suffix struct through M7. **Extended in M7's review (2026-11-12):** keep it until M14, which moves lineage parsing and formatting into miint and decides the representation. |
 | Q10 | M8 | **Decided (2026-11-12):** fail on any violation. No TSV is written and the build exits 1; the database keeps `invariant_violations`. `--allow-violations` writes the files anyway, for measurement only (§4.5). |
-| Q11 | M9 | Policy for ambiguous matches: reject and fall through, choose by the tree, or take what the alternatives have in common? **Proposal (2026-11-05, from §3.4):** where the record's type strain has a genome in GTDB (84% of LTP 10_2024), take GTDB's lineage for it, keeping only the ranks its type-strain genomes agree on; otherwise an exact species match; otherwise the tree; genus-level names and synonyms last, if at all. Where candidates disagree, keep only the ranks they share. This changes the main evidence, not only how ties are broken, so M9 may need to be split. It needs `gtdb_type_designation_ncbi_taxa` and `ncbi_species_taxid` from the GTDB metadata, which `gtdb_raw` doesn't keep. |
+| Q11 | M9 | **Decided (2026-11-13): type strains first,** as proposed below. The details (designations, how a record's type genomes combine, guards, the tree's role, the policy for the other records) come from M9's prototype, and the user chooses among them. Policy for ambiguous matches: reject and fall through, choose by the tree, or take what the alternatives have in common? **Proposal (2026-11-05, from §3.4):** where the record's type strain has a genome in GTDB (84% of LTP 10_2024), take GTDB's lineage for it, keeping only the ranks its type-strain genomes agree on; otherwise an exact species match; otherwise the tree; genus-level names and synonyms last, if at all. Where candidates disagree, keep only the ranks they share. This changes the main evidence, not only how ties are broken, so M9 may need to be split. It needs `gtdb_type_designation_ncbi_taxa` and `ncbi_species_taxid` from the GTDB metadata, which `gtdb_raw` doesn't keep. |
 | Q12 | M10 | Policy for `qc_failed`, and whether to keep GTDB records that have only a domain? |
 | Q13 | M12 | **Decided in M5b:** the smallest enclosing clade, which is pltax's principle. The choice hardly changes accuracy (§3.5); the clade follows shared ancestry, not branch lengths. |
 | Q14 | M14 | Pin a miint version (community release or local build)? |
