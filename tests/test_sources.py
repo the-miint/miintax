@@ -5,7 +5,7 @@ import logging
 
 import duckdb
 import pytest
-from input_files import write_dmp, write_ltp, write_tsv
+from input_files import write_dmp, write_ltp, write_metadata, write_tsv
 
 from miintax.db import connect
 from miintax.sources import (
@@ -70,16 +70,10 @@ def gtdb_files(tmp_path, bacteria=(("GB_GCA_000000003.1", ACTINO),)):
         ["Accession", "GTDB taxonomy", "NCBI species"],
         [["GCA_000000001.1", ACTINO, "s__G s"]],
     )
-    ar53 = write_tsv(
-        tmp_path / "ar53_metadata_r232.tsv.gz",
-        ["accession", "gtdb_taxonomy"],
-        [["RS_GCF_000000002.1", ARC]],
+    ar53 = write_metadata(
+        tmp_path / "ar53_metadata_r232.tsv.gz", [("RS_GCF_000000002.1", ARC)]
     )
-    bac120 = write_tsv(
-        tmp_path / "bac120_metadata_r232.tsv.gz",
-        ["accession", "gtdb_taxonomy"],
-        [list(row) for row in bacteria],
-    )
+    bac120 = write_metadata(tmp_path / "bac120_metadata_r232.tsv.gz", bacteria)
     return [str(bac120), str(ar53)], str(qc)
 
 
@@ -182,6 +176,8 @@ def test_gtdb_lineage_has_ids_and_parsed_lineages(con, tmp_path):
         "id",
         "accession",
         "subset",
+        "ncbi_species_taxid",
+        "gtdb_type_designation_ncbi_taxa",
         "lineage",
         "lin",
     ]
@@ -190,6 +186,53 @@ def test_gtdb_lineage_has_ids_and_parsed_lineages(con, tmp_path):
     assert lin["G000000002"]["genus"] == "Nitrosopumilus"
     assert lin["G000000003"]["order"] == "Actinomycetia"
     assert lin["G000000003"]["order_poly"] == "A"
+
+
+def test_gtdb_keeps_each_genomes_ncbi_species_and_type_designation(con, tmp_path):
+    """A genome's NCBI species taxid and its type designation link LTP records to their
+    type strains, so both are kept, the taxid as an integer like ncbi_names'. qc_failed
+    has neither column, and its rows get NULL: they are never type material."""
+    _, qc_failed = gtdb_files(tmp_path)
+    bac120 = write_tsv(
+        tmp_path / "bac120_metadata_r232.tsv",
+        [
+            "accession",
+            "gtdb_taxonomy",
+            "ncbi_species_taxid",
+            "gtdb_type_designation_ncbi_taxa",
+        ],
+        [["RS_GCF_000000004.1", BAC, "1423", "type strain of species"]],
+    )
+    load_gtdb(con, [str(bac120)], qc_failed)
+    kept = "ncbi_species_taxid, gtdb_type_designation_ncbi_taxa"
+    assert sorted(rows(con, f"SELECT id, {kept} FROM gtdb_lineage")) == [
+        ("G000000001", None, None),
+        ("G000000004", 1423, "type strain of species"),
+    ]
+    assert sorted(rows(con, f"SELECT accession, {kept} FROM gtdb_raw")) == [
+        ("GCA_000000001.1", None, None),
+        ("RS_GCF_000000004.1", 1423, "type strain of species"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "missing", ["ncbi_species_taxid", "gtdb_type_designation_ncbi_taxa"]
+)
+def test_metadata_without_a_type_column_raises(con, tmp_path, missing):
+    """Without a genome's NCBI species or type designation, no LTP record could find
+    its type strain, and the build would silently fall back to names: it fails
+    instead, naming the file that lacks the column, and the column."""
+    header = ["accession", "gtdb_taxonomy", "ncbi_species_taxid"]
+    header += ["gtdb_type_designation_ncbi_taxa"]
+    header.remove(missing)
+    bad = write_tsv(
+        tmp_path / "bac120_metadata_r232.tsv",
+        header,
+        [["RS_GCF_000000004.1", BAC, "1423"]],
+    )
+    message = rf"bac120_metadata_r232\.tsv has no column '{missing}'"
+    with pytest.raises(ValueError, match=message):
+        load_gtdb(con, [str(bad)])
 
 
 def test_duplicate_ids_raise(con, tmp_path):

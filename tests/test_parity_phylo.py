@@ -69,7 +69,7 @@ def test_every_difference_from_pltax_is_explained(phylo, parity_file):
                  THEN 'the tree replaces a genus synonym'
             ELSE 'unexplained' END AS category,
             count(*)
-        FROM ltp_assignment o JOIN theirs t ON t.id = o.id
+        FROM name_assignment o JOIN theirs t ON t.id = o.id
         WHERE o.id NOT IN ({AMBIGUOUS})
         GROUP BY category"""
     ).fetchall()
@@ -114,11 +114,11 @@ def test_the_pass_per_rank(phylo):
 
 
 def test_the_final_assignment_by_method(phylo):
-    """Every LTP record has one row in ltp_assignment. The placements replace 1,716
+    """Every LTP record has one row in name_assignment. The placements replace 1,716
     exact matches and 120 synonym matches. The search finds a nearest genome for every
     LTP record in the tree, and 51 of those searches end in a tie."""
     by_method = phylo.execute(
-        "SELECT method, count(*) FROM ltp_assignment GROUP BY ALL"
+        "SELECT method, count(*) FROM name_assignment GROUP BY ALL"
     ).fetchall()
     assert dict(by_method) == {
         "exact": 17_212,
@@ -127,7 +127,7 @@ def test_the_final_assignment_by_method(phylo):
         None: 4,
     }
     records = phylo.execute(
-        "SELECT count(*), count(DISTINCT id) FROM ltp_assignment"
+        "SELECT count(*), count(DISTINCT id) FROM name_assignment"
     ).fetchone()
     assert records == (20_286, 20_286)
     searched = phylo.execute(

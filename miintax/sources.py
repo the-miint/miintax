@@ -99,16 +99,27 @@ def _gtdb_reader(argument, failed):
     return f"read_gtdb_metadata({argument})"
 
 
+# The metadata columns that link a genome to its NCBI species and say whether it is
+# that species' type strain. qc_failed has neither.
+_TYPE_COLUMNS = ("ncbi_species_taxid", "gtdb_type_designation_ncbi_taxa")
+
+
 def _gtdb_input(con, reader, what, failed):
-    """SQL for one GTDB input as (accession, gtdb_taxonomy, subset)."""
+    """SQL for one GTDB input as (accession, gtdb_taxonomy, subset,
+    ncbi_species_taxid, gtdb_type_designation_ncbi_taxa). Both of the last are NULL
+    for qc_failed."""
     query, columns = _normalized(con, reader, what)
-    for column in ("accession", "gtdb_taxonomy"):
+    required = ("accession", "gtdb_taxonomy")
+    if not failed:
+        required += _TYPE_COLUMNS
+    for column in required:
         if column not in columns:
             raise ValueError(
                 f"{what} has no column {column!r}; found: {', '.join(columns)}"
             )
     if failed:
         subset = "'failed'"
+        taxid, designation = "NULL", "NULL"
     else:
         domain = TAGS[RANKS[0]]
         subset = (
@@ -116,12 +127,19 @@ def _gtdb_input(con, reader, what, failed):
             f"WHEN {literal(domain + 'Archaea')} THEN 'archaea' "
             f"WHEN {literal(domain + 'Bacteria')} THEN 'bacteria' END"
         )
-    return f"SELECT accession, gtdb_taxonomy, {subset} AS subset FROM ({query})"
+        taxid, designation = _TYPE_COLUMNS
+    return (
+        f"SELECT accession, gtdb_taxonomy, {subset} AS subset, "
+        f"{taxid}::BIGINT AS ncbi_species_taxid, "
+        f"{designation}::VARCHAR AS gtdb_type_designation_ncbi_taxa FROM ({query})"
+    )
 
 
 def load_gtdb(con, metadata, qc_failed=None):
-    """Create gtdb_raw(accession, gtdb_taxonomy, subset) from qc_failed and the GTDB
-    metadata, and gtdb_lineage(id, accession, subset, lineage, lin) from it.
+    """Create gtdb_raw(accession, gtdb_taxonomy, subset, ncbi_species_taxid,
+    gtdb_type_designation_ncbi_taxa) from qc_failed and the GTDB metadata, and
+    gtdb_lineage(id, accession, subset, ncbi_species_taxid,
+    gtdb_type_designation_ncbi_taxa, lineage, lin) from it.
 
     Each input is a file, a URL, or a directory holding one release's files, read by
     miint. A metadata file is named for its domain, as GTDB names them
@@ -129,6 +147,8 @@ def load_gtdb(con, metadata, qc_failed=None):
 
     subset is 'failed' for qc_failed rows, otherwise the metadata row's domain. In
     qc_failed only, the first 'Actinomycetia' becomes 'Actinomycetes', as pltax did.
+    A genome's NCBI species taxid and its type designation link LTP records to their
+    type strains; qc_failed has neither, and its rows get NULL.
     A G-id on more than one row (the RS_ and GB_ versions of an assembly, or a genome
     in both qc_failed and the metadata) raises ValueError, naming the ids. Rows
     without a G-id are kept, and logged."""
@@ -165,7 +185,7 @@ def _load_gtdb(con, inputs, what):
     )
     source = (
         f"(SELECT {g_accession('accession')} AS id, accession, subset, "
-        f"{lineage} AS lineage FROM gtdb_raw)"
+        f"{', '.join(_TYPE_COLUMNS)}, {lineage} AS lineage FROM gtdb_raw)"
     )
     parse_lineages(
         con,
@@ -173,7 +193,7 @@ def _load_gtdb(con, inputs, what):
         "id",
         "lineage",
         "gtdb_lineage",
-        keep=("accession", "subset", "lineage"),
+        keep=("accession", "subset", *_TYPE_COLUMNS, "lineage"),
     )
 
     for subset, n in con.execute(

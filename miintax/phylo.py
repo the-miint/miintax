@@ -22,15 +22,18 @@ need no loop: a record's candidacies stop at the most specific rank where it is 
 Reads gtdb_lineage(id, lin), ltp_lineage(id, lin), tree (read_newick's schema), and
 the exact pass's polyphyly, ltp_taxa and exact_assignment. Creates the views gtdb_tips,
 ltp_tips and phylo_label_tips, and the tables nearest_genome, gtdb_tip_taxa,
-phylo_candidates, phylo_assignment and ltp_assignment, which are kept for inspection.
+phylo_candidates, phylo_assignment and name_assignment, which are kept for inspection.
+name_assignment is each LTP record's lineage from its names and the tree; the
+type-strain pass then decides the final lineage.
 """
 
 import logging
 import time
 
-from miintax.constants import RANKS, SPECIES
+from miintax.constants import SPECIES
 from miintax.lineage import (
     RANK_LIST,
+    at_rank,
     each_rank,
     scrub_below,
     taxon_value,
@@ -38,12 +41,6 @@ from miintax.lineage import (
 from miintax.sql import literal
 
 log = logging.getLogger(__name__)
-
-
-def _at_rank(rank, value):
-    """SQL for value(r), for the rank r named by the SQL expression rank."""
-    cases = " ".join(f"WHEN {literal(r)} THEN {value(r)}" for r in RANKS)
-    return f"CASE {rank} {cases} END"
 
 
 def _search(con):
@@ -94,7 +91,7 @@ def _build_candidates(con):
     # The exact match's field at the candidate's rank: set where the exact pass
     # matched the record, at that rank or a more specific one. A synonym match above
     # species doesn't resolve its own rank.
-    exact_field = _at_rank("t.rank", lambda r: f"(e.lin)[{literal(r)}]")
+    exact_field = at_rank("t.rank", lambda r: f"(e.lin)[{literal(r)}]")
     weak_synonym = f"e.method = 'ncbi_synonym' AND e.rank = t.rank AND e.rank <> {literal(SPECIES)}"
     con.execute(
         f"""CREATE TABLE phylo_candidates AS
@@ -142,8 +139,8 @@ def _build_assignment(con):
         JOIN tree tr ON tr.is_tip AND tr.name = x.id
         WHERE c.accepted"""
     )
-    cut = _at_rank("p.rank", lambda r: scrub_below("g.lin", r))
-    carries = _at_rank("p.rank", lambda r: taxon_value("g.lin", r))
+    cut = at_rank("p.rank", lambda r: scrub_below("g.lin", r))
+    carries = at_rank("p.rank", lambda r: taxon_value("g.lin", r))
     con.execute(
         f"""CREATE TABLE phylo_assignment AS
         WITH placed AS (
@@ -168,10 +165,10 @@ def _build_assignment(con):
     )
 
 
-def _build_ltp_assignment(con):
-    """ltp_assignment(id, lin, method, rank, n_alternatives, matched_gtdb_id): every
-    LTP record's final lineage. A placement comes first, then the exact or synonym
-    match; a record with neither has NULLs."""
+def _build_name_assignment(con):
+    """name_assignment(id, lin, method, rank, n_alternatives, matched_gtdb_id): every
+    LTP record's lineage from its names and the tree. A placement comes first, then the
+    exact or synonym match; a record with neither has NULLs."""
     placed = {
         "lin": "p.lin",
         "method": "'phylogenetic'",
@@ -183,7 +180,7 @@ def _build_ltp_assignment(con):
         for column, value in placed.items()
     )
     con.execute(
-        f"""CREATE TABLE ltp_assignment AS
+        f"""CREATE TABLE name_assignment AS
         SELECT l.id, {chosen}, p.matched_gtdb_id
         FROM ltp_lineage l
         LEFT JOIN phylo_assignment p ON p.id = l.id
@@ -230,12 +227,12 @@ def _log_pass(con, seconds):
 
 def phylo_pass(con):
     """Place LTP records in the pieces of their split labels where the tree agrees,
-    and create ltp_assignment, every record's final lineage, with the tables listed
-    in the module docstring."""
+    and create name_assignment, every record's lineage from its names and the tree,
+    with the tables listed in the module docstring."""
     start = time.perf_counter()
     _search(con)
     _build_tip_taxa(con)
     _build_candidates(con)
     _build_assignment(con)
-    _build_ltp_assignment(con)
+    _build_name_assignment(con)
     _log_pass(con, time.perf_counter() - start)

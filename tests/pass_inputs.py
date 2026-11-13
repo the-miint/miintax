@@ -1,12 +1,13 @@
-"""Inputs for the tests of the exact and polyphyletic passes: the records and tree of
-pltax's own tests, builders for the passes' input tables, and a runner for the
-passes."""
+"""Inputs for the tests of the exact, polyphyletic and type-strain passes: the records
+and tree of pltax's own tests, builders for the passes' input tables, and runners for
+the passes."""
 
 from miintax.constants import RANKS, SPECIES, TAGS
 from miintax.exact import exact_pass
 from miintax.lineage import POLY, parse_lineages
 from miintax.phylo import phylo_pass
 from miintax.tree import load_tree
+from miintax.typestrain import type_strain_pass
 
 # The GTDB and LTP records of pltax's test_integrate.py, which its tests of the exact
 # and polyphyletic passes share.
@@ -78,3 +79,21 @@ def run_passes(con, tmp_path, newick, gtdb, ltp, ncbi=()):
     path.write_text(newick + "\n")
     load_tree(con, str(path))
     phylo_pass(con)
+
+
+def run_all_passes(con, tmp_path, newick, gtdb, ltp, ncbi=(), types=None):
+    """run_passes, then the type-strain pass. The GTDB genomes in types
+    ({id: (taxid, designation)}) get that NCBI species taxid and type designation,
+    as load_gtdb keeps them; the others get NULL, as qc_failed rows do."""
+    run_passes(con, tmp_path, newick, gtdb, ltp, ncbi)
+    con.execute("ALTER TABLE gtdb_lineage ADD COLUMN ncbi_species_taxid BIGINT")
+    con.execute(
+        "ALTER TABLE gtdb_lineage ADD COLUMN gtdb_type_designation_ncbi_taxa VARCHAR"
+    )
+    for gtdb_id, (taxid, designation) in (types or {}).items():
+        con.execute(
+            "UPDATE gtdb_lineage SET ncbi_species_taxid = ?, "
+            "gtdb_type_designation_ncbi_taxa = ? WHERE id = ?",
+            [taxid, designation, gtdb_id],
+        )
+    type_strain_pass(con)

@@ -6,7 +6,7 @@ Its output goes to tax2tree. It is a port of pltax, the earlier polars implement
 DuckDB and duckdb-miint. pltax was removed in M7; it is in the history at `8340342`.
 
 **`DESIGN.md` is the source of truth.** It holds the goals, the milestones and their
-status, the defect registry (D1–D15), the data contract, the open questions, and an exact
+status, the defect registry (D1–D16), the data contract, the open questions, and an exact
 specification of pltax's behavior (Appendix A). Read the relevant sections before starting
 any work.
 

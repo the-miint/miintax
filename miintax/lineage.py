@@ -181,6 +181,13 @@ def scrub_below(lin, rank):
     )
 
 
+def at_rank(rank, value):
+    """SQL for value(r), for the rank r named by the SQL expression rank: NULL when
+    rank is NULL or names no rank."""
+    cases = " ".join(f"WHEN {literal(r)} THEN {value(r)}" for r in RANKS)
+    return f"CASE {rank} {cases} END"
+
+
 def each_rank(select):
     """The UNION ALL of the queries select(rank), one for each rank."""
     return " UNION ALL ".join(select(rank) for rank in RANKS)

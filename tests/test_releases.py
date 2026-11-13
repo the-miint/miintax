@@ -11,7 +11,7 @@ import threading
 
 import duckdb
 import pytest
-from input_files import write_tsv
+from input_files import write_metadata, write_tsv
 
 from miintax.db import connect
 from miintax.sources import (
@@ -98,16 +98,10 @@ def gtdb_server(tmp_path):
     base = tmp_path / "gtdb"
     release = base / "release232" / "232.0"
     (release / "auxillary_files").mkdir(parents=True)
-    write_tsv(
-        release / "bac120_metadata_r232.tsv.gz",
-        ["accession", "gtdb_taxonomy"],
-        [["GB_GCA_000000003.1", BAC]],
+    write_metadata(
+        release / "bac120_metadata_r232.tsv.gz", [("GB_GCA_000000003.1", BAC)]
     )
-    write_tsv(
-        release / "ar53_metadata_r232.tsv.gz",
-        ["accession", "gtdb_taxonomy"],
-        [["RS_GCF_000000002.1", ARC]],
-    )
+    write_metadata(release / "ar53_metadata_r232.tsv.gz", [("RS_GCF_000000002.1", ARC)])
     write_tsv(
         release / "auxillary_files" / "qc_failed_r232.tsv",
         ["Accession", "GTDB taxonomy"],

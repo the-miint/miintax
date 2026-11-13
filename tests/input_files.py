@@ -25,6 +25,24 @@ def write_tsv(path, header, rows):
     return path
 
 
+# The GTDB metadata columns miintax reads: a genome's accession and lineage, and its
+# NCBI species and type designation, which link LTP records to their type strains.
+METADATA_COLUMNS = [
+    "accession",
+    "gtdb_taxonomy",
+    "ncbi_species_taxid",
+    "gtdb_type_designation_ncbi_taxa",
+]
+
+
+def write_metadata(path, rows):
+    """A GTDB metadata file of (accession, gtdb_taxonomy) rows. No genome is type
+    material, so the type-strain pass leaves the records alone."""
+    return write_tsv(
+        path, METADATA_COLUMNS, [[*row, "1", "not type material"] for row in rows]
+    )
+
+
 def write_ltp(path, records, encoding="cp1252"):
     """LTP's csv: no header, tab-separated, cp1252, five columns of which the first
     three are accession, species and lineage. None becomes an empty field."""
@@ -70,15 +88,14 @@ def write_build_inputs(directory):
         ["Accession", "GTDB taxonomy", "NCBI species"],
         [["GCA_000000003.1", "d__Bacteria;p__Bacillota", "s__Bacillus"]],
     )
-    metadata = write_tsv(
+    metadata = write_metadata(
         directory / "bac120_metadata_r232.tsv",
-        ["accession", "gtdb_taxonomy"],
         [
-            [
+            (
                 "RS_GCF_000000001.1",
                 "d__Bacteria;p__Bacillota;c__Bacilli;o__Bacillales;f__Bacillaceae;"
                 "g__Bacillus;s__Bacillus subtilis",
-            ]
+            )
         ],
     )
     ltp = write_ltp(
@@ -163,11 +180,7 @@ def write_conflict_inputs(directory):
     """Write the conflicting build's inputs into directory, and return them as build()'s
     keyword arguments: GTDB's bacterial metadata, the LTP csv, a taxdump directory and
     the tree. There is no qc_failed."""
-    metadata = write_tsv(
-        directory / "bac120_metadata_r232.tsv",
-        ["accession", "gtdb_taxonomy"],
-        [list(row) for row in _CONFLICT_GTDB],
-    )
+    metadata = write_metadata(directory / "bac120_metadata_r232.tsv", _CONFLICT_GTDB)
     ltp = write_ltp(
         directory / "ltp.csv",
         [

@@ -615,7 +615,9 @@ miintax/
   sources.py      read and normalize GTDB, LTP and NCBI names; release shortcuts and cache
   exact.py        exact pass and NCBI-synonym pass
   tree.py         loading and checking the tree table
-  phylo.py        polyphyletic pass, on miint's nearest-genome search; ltp_assignment
+  phylo.py        polyphyletic pass, on miint's nearest-genome search; name_assignment
+  typestrain.py   type-strain pass: GTDB's lineage for each LTP record's type-strain
+                  genome, the tree as a check; ltp_assignment (M9)
   output.py       taxonomy tables (primary and secondary), provenance, TSV writer
   invariants.py   the invariant checks over an output's lines (M8)
   diff.py         comparing two outputs, joined with provenance (M8)
@@ -626,7 +628,7 @@ tests/
   conftest.py     fixtures for each tier (§5.1)
   reference.py    the parity reference, checked against manifest.json and SHA256SUMS
   pass_inputs.py  pltax's test records and tree, builders for the passes' input tables,
-                  and a runner for the passes
+                  and runners for the passes
   input_files.py  writers for small input files: GTDB TSVs, LTP csv, taxdump .dmp
   test_*.py
 DESIGN.md  CLAUDE.md  README.md  pyproject.toml
@@ -655,11 +657,11 @@ STRUCT(domain, phylum, class, "order", family, genus, species,
 
 | Table | Columns | Built in |
 |-------|---------|----------|
-| `gtdb_raw` | accession, gtdb_taxonomy, subset (`bacteria`/`archaea`/`failed`) | M3 |
+| `gtdb_raw` | accession, gtdb_taxonomy, subset (`bacteria`/`archaea`/`failed`), ncbi_species_taxid (BIGINT), gtdb_type_designation_ncbi_taxa: the last two NULL for qc_failed rows (M9) | M3 |
 | `ltp_raw` | accession, species, lineage | M3 |
 | `ncbi_names` | taxid, name, name_class, rank | M3 |
 | `tree` | node_index, parent_index, name, branch_length, edge_id, is_tip (the `read_newick` schema) | M3 |
-| `gtdb_lineage` | id (`G#########`), accession, subset, lineage, lin | M3 |
+| `gtdb_lineage` | id (`G#########`), accession, subset, ncbi_species_taxid, gtdb_type_designation_ncbi_taxa (M9), lineage, lin | M3 |
 | `ltp_lineage` | id, lineage, lin | M3 |
 | `polyphyly` | rank, taxon, is_poly | M4 |
 | `monophyletic` | rank, taxon, lin: each distinct GTDB lineage cut below the rank, for taxa that aren't polyphyletic | M4 |
@@ -670,7 +672,10 @@ STRUCT(domain, phylum, class, "order", family, genus, species,
 | `gtdb_tip_taxa` | id, rank, taxon: each taxon of each GTDB genome in the tree | M5b |
 | `phylo_candidates` | rank, id, taxon, gtdb_id, gtdb_taxon, accepted | M5b |
 | `phylo_assignment` | id, rank, matched_gtdb_id, lin, n_alternatives | M5b |
-| `ltp_assignment` | id, lin, method, rank, n_alternatives, matched_gtdb_id | M5b |
+| `name_assignment` | id, lin, method, rank, n_alternatives, matched_gtdb_id: each LTP record's lineage from its names and the tree; `ltp_assignment` until M9 | M5b |
+| `type_strain_genomes` | id, gtdb_id, taxid, name_class: each LTP record's type genomes, the NCBI species taxid linking them and the class of the name it was linked through | M9 |
+| `type_strain_assignment` | id, rank, lin, n_genomes, n_lineages, matched_gtdb_id, tree_conflict, outcome (`used`/`name_deeper`/`contradicted`/`no_shared_rank`): each linked record's type genomes combined, and whether they are used | M9 |
+| `ltp_assignment` | id, lin, method, rank, n_alternatives, matched_gtdb_id: every LTP record's final lineage | M9 (M5b–M8: the polyphyletic pass's final table) |
 | `taxonomy_primary`, `taxonomy_secondary` | id, domain, phylum, class, "order", family, genus, species, strain, lineage: the records written to the two TSVs | M6 |
 | `provenance` | id, source (`ltp`/`gtdb`), method, rank, n_alternatives, matched_gtdb_id: one row per distinct id in `taxonomy_primary`; NULLs for GTDB records | M6 |
 | `lines` | file (`primary`/`secondary`), id, lineage: the lines of the two TSVs, a view of the taxonomy tables | M8 |
@@ -713,13 +718,17 @@ with the most general rank that changed and each side's provenance for the id.
 - Every choice is a deterministic function of the inputs. Ties are broken by a stated
   rule: the smallest lineage struct, then id. The exact pass orders by the GG2 string
   first, then the struct, so the choice can be read off the output (M4).
-- Wherever pltax chose arbitrarily, miintax records `n_alternatives > 1`. Until M9 decides
-  the actual policy, the port keeps a single deterministic choice.
+- Wherever pltax chose arbitrarily, miintax records `n_alternatives > 1`. M9 keeps the
+  single deterministic choice for the records without a type genome: D1 moves to M10,
+  and D3 and D16 to M11.
 - Provenance per LTP record:
-  - `method`: `exact`, `ncbi_synonym`, `phylogenetic`, or NULL when unassigned;
+  - `method`: `type_strain` (M9), `exact`, `ncbi_synonym`, `phylogenetic`, or NULL when
+    unassigned;
   - `rank`: where it matched;
-  - `n_alternatives`;
-  - `matched_gtdb_id` for phylogenetic matches.
+  - `n_alternatives`; for a type strain, the number of distinct lineages among its type
+    genomes;
+  - `matched_gtdb_id`: for a placement, the nearest genome; for a type strain, its
+    smallest type genome id.
 
 ### 4.7 Inputs and configuration
 
@@ -811,7 +820,7 @@ with the most general rank that changed and each side's provenance for the id.
 
 | Tier | Needs | Content | Budget |
 |------|-------|---------|--------|
-| unit | miint (installed on first use, or `MIINT_EXTENSION`); in-memory DuckDB | SQL and Python on small fixtures written inside each test, including miint's readers | under 20 s for the whole tier (15 s until M8) |
+| unit | miint (installed on first use, or `MIINT_EXTENSION`); in-memory DuckDB | SQL and Python on small fixtures written inside each test, including miint's readers | under 25 s for the whole tier (15 s until M8, 20 s until M9) |
 | component parity | `MIINTAX_PARITY_DIR` | each stage's tables against pltax's intermediate tables on real inputs | minutes |
 | end-to-end parity | `MIINTAX_PARITY_DIR` | the full build against `ref1` (§5.3) | minutes |
 
@@ -872,6 +881,16 @@ pins a pltax defect says so and names the milestone that changes it.
   - *A* and *P* are computed on `name_assignment`, which holds what `ltp_assignment`
     held through M8.
   - *U* ⊆ *A* still holds.
+  - M9's build, with *T* excluded:
+
+    | File | miintax | ref1 | Excluded ids, miintax / ref1 | Kept lines, byte-equal |
+    |---|---|---|---|---|
+    | primary | 29,625 | 29,625 | 2,791 / 2,791 | 26,834 |
+    | secondary | 2,591 | 4,897 | 322 / 2,628 | 2,269 |
+
+    The secondary file holds the records whose lineage stops above species. 2,353 of
+    them now reach species through their type strain, so their secondary lines are
+    gone.
 - **Component parity** applies the same definition to intermediate tables. It uses a
   one-time dump of pltax's intermediate tables taken from a third pltax run (§6, M0).
 
@@ -2904,7 +2923,7 @@ explained.*
 - **M9 Type strains first** (D3, D16; Q11, decided 2026-11-13): a record whose type
   strain has a GTDB genome takes GTDB's lineage for it, and the other records keep
   name matching and the tree. D3 and D16 for those other records move to M11, and D1
-  to M10. Planned below.
+  to M10. **Done (2026-11-13);** see below.
 - **M10 qc_failed policy** (D1's source, D11): how much `qc_failed` lineages count, and
   whether domain-only records are kept (Q12).
 - **M11 Consensus parent for polyphyletic genera** (D2, D9). Decided: assign GTDB's
@@ -2915,6 +2934,18 @@ explained.*
 - **M12 Nearest-tip semantics** (D4, D5): **folded into M5b** (2026-11-10, Q18). The
   evidence is in §3.5.
 - **M13 Corrections and normalization** (D6, D7, D8, D14):
+  - **every correction is checked before any is applied.** The user asked for this on
+    2026-11-13, after spot checks raised concerns about some of them.
+    - Each record in `miintax/data/*.ndjson` is checked systematically, not sampled:
+      58 GTDB records and 108 LTP records.
+    - Each record needs its evidence or a stated reason for the correction, kept with
+      the record. Today none has either: the files hold only the accession, the
+      original and corrected names, and an NCBI taxid.
+    - 56 of the GTDB records and 49 of the LTP records have the same original and
+      corrected name, and add only the taxid. What each of these is for is part of
+      the check.
+    - M13's plan decides what happens to a record whose correction doesn't hold up, or
+      that has no evidence.
   - corrections become data that states the original value it expects, so a stale
     correction fails loudly;
   - apply the typo corrections;
@@ -2926,9 +2957,10 @@ explained.*
 
 ### M9: Type strains first
 
-*Status: Part 1 done (2026-11-13). Part 2's details await approval. Plan: required. One
-milestone in two parts, as M5b: a measured prototype that ends with the user's choice,
-then the implementation. The approved plan is below, followed by Part 1's result.*
+*Status: done (2026-11-13); reviewed and approved. Plan: required. One milestone in
+two parts, as M5b: a measured prototype that ends with the user's choice, then the
+implementation. The approved plan is below, followed by Part 1's and Part 2's
+results and the review.*
 
 - **Goal:** a record whose type strain has a GTDB genome takes GTDB's lineage for that
   genome. The other records keep name matching and the tree, under an ambiguity policy
@@ -3140,9 +3172,11 @@ among them.
 3. **Precedence:** the type strain's lineage, with two exceptions.
    - Where the name-and-tree lineage agrees with every rank the type strain has and goes
      deeper, the name-and-tree lineage stays (120 records).
-   - **Rule 2:** at phylum, class or order, where the record's nearest genome conflicts
-     with the type strain's lineage and the name-and-tree lineage agrees with the
-     nearest genome there, the type genomes aren't used (15 records).
+   - **Rule 2:** at order or above, where the record's nearest genome conflicts with
+     the type strain's lineage and the name-and-tree lineage agrees with the nearest
+     genome there, the type genomes aren't used (15 records, at phylum, class or
+     order). The domain is included, as the prototype measured it; the user confirmed
+     this at M9 green. The reference inputs have no conflict at domain.
 4. **The tree is otherwise a check:** the first rank where the nearest genome conflicts
    is recorded.
 5. **The defects:**
@@ -3263,12 +3297,149 @@ still holds.
   - genomes that disagree at genus give their shared family;
   - the type strain is used where it is more specific or conflicts;
   - the name-and-tree lineage is kept where it agrees and is deeper;
-  - rule 2 at phylum, class and order, but not at genus;
+  - rule 2 at domain, phylum, class and order, but not at genus;
   - a conflict with the tree alone is recorded, and the type strain is used;
   - a record without a type genome keeps its name-and-tree row.
 - **`test_sources`:** the new columns, the error for a missing column, and NULLs for
   qc_failed rows.
 - **A parity test:** the outcomes and the counts by method above.
+
+#### M9 Part 2 result
+
+Implemented as the Part 2 details say: red `9b7417d`, green `cf4ef91`, then refactor.
+
+##### The reference build
+
+- **The files are byte-identical to the prototype's,** so every number in Part 1's
+  result holds. Two builds give byte-identical files (I5).
+- **The link:** 17,097 records, 16,258 through a scientific name and 839 through a
+  synonym.
+- **Outcomes:** used 16,962, name_deeper 120, contradicted 15.
+- **Tree conflicts:** phylum 12, class 5, order 29, family 64, genus 1,329, species
+  8,216.
+- **`miintax check`** (exit 1):
+  ```
+  I1 each label has one parent: violated by 25 labels (family 1, genus 24)
+    f__Bacillaceae: o__Bacillales (primary 69, secondary 1); o__Caryophanales (secondary 24)
+    g__Ammoniphilus: f__Paenibacillaceae (secondary 1); f__RAOX-1 (primary 1)
+    g__Anaerotignum: f__Anaerotignaceae (primary 2); f__Lachnospiraceae (secondary 1)
+    g__Aquibacillus: f__Amphibacillaceae (primary 1); f__Bacillaceae (secondary 1)
+    g__Caloramator: f__Caloramatoraceae (primary 5); f__Clostridiaceae (secondary 2)
+    and 20 more
+  I2 each id appears once per file: holds
+  I3 every id is a tree tip: holds
+  I4 no gaps between ranks: holds
+  ```
+- **`miintax diff` against M8** (exit 1):
+  ```
+  primary: 29,625 lines -> 29,625 lines; 0 added, 0 removed, 2,476 changed
+    changed by rank: phylum 3, class 10, order 82, family 261, genus 932, species 1,188
+    changed LTP lines by method: exact -> type_strain 1,576, phylogenetic -> type_strain 602, ncbi_synonym -> type_strain 298
+  secondary: 4,944 lines -> 2,591 lines; 0 added, 2,353 removed, 17 changed
+    changed by rank: family 4, genus 13
+    changed LTP lines by method: ncbi_synonym -> type_strain 8, exact -> type_strain 7, phylogenetic -> type_strain 2
+  ```
+  Every changed line is a record whose type strain is used.
+- **Cost:** `miintax build` takes 11.8 s, with a peak of 2.2 GB. The type-strain pass
+  takes about 0.2 s.
+
+##### Deviations from the Part 2 details
+
+- **Rule 2 includes the domain,** as above.
+- **The link's scientific-name rule** follows Decision 1's wording: a binomial that is
+  the scientific name of any NCBI species links only through scientific names. The
+  prototype instead preferred scientific names where one of them reached a type genome.
+  On the reference inputs both link the same 17,097 records.
+- **`at_rank`** moved from `phylo.py` to `lineage.py`, which both passes use.
+- **A test runner:** `test_output`'s fixtures ran the two passes and then built the
+  outputs, which now need `ltp_assignment`. Red didn't catch this, because the
+  polyphyletic pass still created that table then. `tests/pass_inputs.run_all_passes`
+  runs all three passes; `test_output` and `test_typestrain` use it. No assertion
+  changed.
+- **Tests tightened, with permission:**
+  - the missing-column test now expects `<file> has no column '<column>'`. Its first
+    pattern also matched DuckDB's own binder error, which lists every input file;
+  - rule 2's test gains a domain case.
+
+##### Mutation checks
+
+Each mutant ran against `test_typestrain` and `test_sources`; all were killed.
+
+| Mutant | Tests failed |
+|---|---|
+| the designation filter removed | 4 |
+| scientific names not preferred | 1 |
+| scientific names only | 14 |
+| the first type genome's whole lineage | 3 |
+| the name-and-tree lineage never kept when deeper | 1 |
+| rule 2 removed | 4 |
+| rule 2 at every rank | 1 |
+| rule 2 without the domain | 1 |
+| rule 2 without the name agreeing with the tree | 1 |
+| the tree conflict at the most specific rank | 6 |
+| `n_alternatives` always 1 | 1 |
+| the largest type genome matched | 1 |
+| type genomes sharing no rank used | 1 |
+| no check for a missing type column | 2 |
+| the taxid not cast | 1 |
+
+##### Tests
+
+**336 pass on all tiers, in 122 s.** The unit tier has 315 passed and 21 skipped.
+- **The unit-tier budget is raised to 25 s** (§5.1; the user, 2026-11-13). The tier
+  takes about 21 s; it was 18.5 s at M8. The 17 new tests add about 2 s, and no single
+  test is slow.
+
+#### M9 review
+
+`/code-review medium` on `841e8c2..6e869a7` (red, green and refactor; 2026-11-13): 10
+findings, each checked against the code and the reference build.
+
+**Fixed:** the module docstring said that a subspecies' type strain doesn't count,
+which reads as if subspecies records weren't linked. It now says that a subspecies
+record links through its species' binomial, so a non-nominate subspecies takes its
+species' type strain: another strain, and another species where GTDB has raised the
+subspecies to one. There are 231 such records, all used at species. Part 1 recorded
+the trinomial link for later work. No code changed.
+
+**Dismissed, as decided in Part 1:**
+- **The name-and-tree lineage kept where it goes deeper,** without checking that a type
+  genome holds the deeper labels. Part 1 recorded the 4 records where none does.
+- **Rule 2 needs a name label at the conflicting rank.** Without one, the name can't
+  agree with the tree, and the tree alone doesn't overrule a type genome. Of the 31
+  records whose nearest genome conflicts at order or above and that keep their type
+  strain, 30 have a name label that disagrees with the tree, and 1 has none.
+- ***A* is read from `name_assignment`,** as the Part 2 details say. A type strain's
+  `n_lineages > 1` isn't an arbitrary choice: its lineage is cut to the ranks its type
+  genomes share.
+- **A missing type column fails** instead of building, as the Part 2 details say. The
+  example given, an older release through `--gtdb-release`, can't be built at M8
+  either: GTDB doesn't serve releases 89, 95, 202 or 207 at the paths miint reads
+  (404).
+
+**Dismissed, measured:**
+- **A binomial that links to several NCBI species** pools their type genomes, which are
+  then cut to the ranks they share. Only 2 records link through more than one taxid,
+  both through synonyms. On the reference inputs only scientific names and synonyms
+  link any record.
+- **A non-numeric `ncbi_species_taxid`** was said to fail with a bare conversion error.
+  miint reads GTDB's `none` as NULL, and any other value fails in `_create`, which
+  names the inputs.
+- **The pass's joins and per-rank scans** could be fewer. The pass takes about 0.2 s.
+- **`ltp_assignment`'s column-by-column `CASE`** could be a `UNION ALL`. It follows the
+  polyphyletic pass's `name_assignment`.
+
+**Recorded for later work:** GTDB's `ncbi_species_taxid` comes from NCBI at the time of
+the GTDB release, and the names from the taxdump given, so the link depends on the
+two being of similar date.
+- On the reference inputs, 290 type genomes (282 taxids) have a taxid that the
+  taxdump (September 2024) lacks. NCBI's merged list renames only 2 of them; the rest
+  are newer than the taxdump.
+- No record loses a link to this: only one LTP binomial names one of these genomes'
+  species, and that record links through another genome.
+- With a taxdump much newer or older than the GTDB release, records could miss their
+  type genomes without notice. Mapping both sides through NCBI's merged list, and
+  logging the type genomes whose taxid the taxdump lacks, would address it.
 
 ### M14: Move reusable pieces into duckdb-miint
 

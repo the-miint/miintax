@@ -14,6 +14,7 @@ from miintax.sources import (
     load_ncbi,
 )
 from miintax.tree import load_tree
+from miintax.typestrain import type_strain_pass
 
 log = logging.getLogger(__name__)
 
@@ -39,8 +40,8 @@ def build(
     without one, miint reads NCBI's current dump. tree is a Newick file.
 
     The arguments are checked before any input is read. Then GTDB, LTP, the NCBI names
-    and the tree are loaded, the exact and polyphyletic passes run, and the taxonomy
-    tables and provenance are built and their invariants checked, into
+    and the tree are loaded, the exact, polyphyletic and type-strain passes run, and
+    the taxonomy tables and provenance are built and their invariants checked, into
     invariant_violations; write_outputs writes the files."""
     if bool(gtdb_metadata) == (gtdb_release is not None):
         raise ValueError("give exactly one of gtdb_metadata and gtdb_release")
@@ -62,5 +63,6 @@ def build(
     load_tree(con, tree)
     exact_pass(con)
     phylo_pass(con)
+    type_strain_pass(con)
     build_outputs(con)
     log.info("build: %.1f s", time.perf_counter() - start)

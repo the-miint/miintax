@@ -10,7 +10,7 @@ lineage.
 
 import pytest
 from input_files import BUILD_PRIMARY, BUILD_SECONDARY, write_build_inputs
-from pass_inputs import PLTAX_GTDB, PLTAX_LTP, PLTAX_TREE, run_passes
+from pass_inputs import PLTAX_GTDB, PLTAX_LTP, PLTAX_TREE, run_all_passes
 
 import miintax.pipeline
 from miintax.output import build_outputs, read_outputs, write_outputs, write_tsv
@@ -56,8 +56,8 @@ TAXONOMY_COLUMNS = [
 
 @pytest.fixture
 def outputs(con, tmp_path):
-    """A connection after both passes on pltax's records and tree, and the outputs."""
-    run_passes(con, tmp_path, PLTAX_TREE.format(gd=0.01), PLTAX_GTDB, PLTAX_LTP)
+    """A connection after the passes on pltax's records and tree, and the outputs."""
+    run_all_passes(con, tmp_path, PLTAX_TREE.format(gd=0.01), PLTAX_GTDB, PLTAX_LTP)
     build_outputs(con)
     return con
 
@@ -95,7 +95,7 @@ def test_only_tree_tips_are_written(con, tmp_path):
         "((GA:0.1,LA:0.2):0.3,(GB:0.2,LB:0.1,GC:0.5):0.2,(GD:0.01,LC:0.2):0.2,"
         "LD:0.2)root;"
     )
-    run_passes(con, tmp_path, newick, PLTAX_GTDB, PLTAX_LTP)
+    run_all_passes(con, tmp_path, newick, PLTAX_GTDB, PLTAX_LTP)
     build_outputs(con)
     absent = {"GE", "LE"}
     assert lineages(con, "taxonomy_primary") == {
@@ -122,7 +122,7 @@ EXTRA_TREE = (
 @pytest.fixture
 def extended(con, tmp_path):
     """outputs, with EXTRA_LTP's records added to pltax's."""
-    run_passes(con, tmp_path, EXTRA_TREE, PLTAX_GTDB, PLTAX_LTP + EXTRA_LTP)
+    run_all_passes(con, tmp_path, EXTRA_TREE, PLTAX_GTDB, PLTAX_LTP + EXTRA_LTP)
     build_outputs(con)
     return con
 
@@ -359,6 +359,9 @@ STAGES = {
     "exact_assignment",
     "nearest_genome",
     "phylo_assignment",
+    "name_assignment",
+    "type_strain_genomes",
+    "type_strain_assignment",
     "ltp_assignment",
     "taxonomy_primary",
     "taxonomy_secondary",

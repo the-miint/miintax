@@ -22,20 +22,20 @@ L1_EXACT = ("genus", "exact", lin(f"{FAMILY};gA"), 1, None)
 
 
 def run(con, tmp_path, newick, gtdb, ltp, ncbi=()):
-    """Run the passes (see run_passes) and return ltp_assignment."""
+    """Run the passes (see run_passes) and return name_assignment."""
     run_passes(con, tmp_path, newick, gtdb, ltp, ncbi)
     return assignment(con)
 
 
 def assignment(con):
-    """ltp_assignment as {id: (rank, method, lin, n_alternatives, matched_gtdb_id)},
+    """name_assignment as {id: (rank, method, lin, n_alternatives, matched_gtdb_id)},
     after checking it has one row per id."""
     rows = con.execute(
         "SELECT id, rank, method, lin, n_alternatives, matched_gtdb_id "
-        "FROM ltp_assignment"
+        "FROM name_assignment"
     ).fetchall()
     result = {row[0]: tuple(row[1:]) for row in rows}
-    assert len(result) == len(rows), "ltp_assignment repeats an id"
+    assert len(result) == len(rows), "name_assignment repeats an id"
     return result
 
 
@@ -358,7 +358,7 @@ def test_a_tie_goes_to_the_smallest_name_and_is_counted(con, tmp_path):
 
 
 def test_a_record_without_a_match_has_an_empty_assignment(con, tmp_path):
-    """ltp_assignment has a row for every LTP record. One that neither pass matched
+    """name_assignment has a row for every LTP record. One that neither pass matched
     has NULLs, so the output step can tell it apart from a missing record."""
     result = run(
         con,
@@ -385,7 +385,7 @@ def test_the_polyphyletic_pass_keeps_its_tables(con, tmp_path):
             "accepted",
         ],
         "phylo_assignment": ["id", "rank", "matched_gtdb_id", "lin", "n_alternatives"],
-        "ltp_assignment": [
+        "name_assignment": [
             "id",
             "lin",
             "method",

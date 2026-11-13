@@ -10,8 +10,10 @@ earlier polars implementation, and reproduces its output apart from documented
 differences. pltax is in this repository's history at commit `8340342`.
 
 **Status:** the port is done, with the tools for measuring changes (`check` and
-`diff`); fixes to pltax's known defects come next. `DESIGN.md` has
-the design, the milestones and their status.
+`diff`), and the fixes to pltax's known defects have begun. An LTP record whose type
+strain has a genome in GTDB now takes GTDB's lineage for that genome; the other records
+are placed by their names and the tree. `DESIGN.md` has the design, the milestones and
+their status.
 
 ## Usage
 
