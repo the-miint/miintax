@@ -84,7 +84,7 @@ def run_passes(con, tmp_path, newick, gtdb, ltp, ncbi=()):
 def run_all_passes(con, tmp_path, newick, gtdb, ltp, ncbi=(), types=None):
     """run_passes, then the type-strain pass. The GTDB genomes in types
     ({id: (taxid, designation)}) get that NCBI species taxid and type designation,
-    as load_gtdb keeps them; the others get NULL, as qc_failed rows do."""
+    as load_gtdb keeps them; the others get NULL, as a genome without them would."""
     run_passes(con, tmp_path, newick, gtdb, ltp, ncbi)
     con.execute("ALTER TABLE gtdb_lineage ADD COLUMN ncbi_species_taxid BIGINT")
     con.execute(

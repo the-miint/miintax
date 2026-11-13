@@ -59,10 +59,11 @@ def write_dmp(path, records):
     path.write_text("".join("\t|\t".join(r) + "\t|\n" for r in records))
 
 
-# The tiny build: a GTDB genome of Bacillus subtilis; a qc_failed genome classified
-# only to phylum; an LTP record of Bacillus subtilis, which matches the genome exactly;
-# and an LTP record of a species GTDB lacks, which matches at genus, so the secondary
-# file completes it from LTP.
+# The tiny build: a GTDB genome of Bacillus subtilis; a GTDB genome classified only to
+# phylum; a GTDB genome with only a domain, which is neither written nor searched; an
+# LTP record of Bacillus subtilis, which matches the genome exactly; and an LTP record
+# of a species GTDB lacks, which matches at genus, so the secondary file completes it
+# from LTP.
 BUILD_LINEAGE = "Bacteria;Bacillota;Bacilli;Bacillales;Bacillaceae;Bacillus"
 BUILD_PRIMARY = (
     "G000000003\td__Bacteria; p__Bacillota; c__; o__; f__; g__; s__\n"
@@ -81,13 +82,8 @@ BUILD_SECONDARY = (
 
 def write_build_inputs(directory):
     """Write the tiny build's inputs into directory, and return them as build()'s
-    keyword arguments: GTDB's bacterial metadata and qc_failed, under GTDB's file
-    names, the LTP csv, a taxdump directory and the tree."""
-    qc_failed = write_tsv(
-        directory / "qc_failed_r232.tsv",
-        ["Accession", "GTDB taxonomy", "NCBI species"],
-        [["GCA_000000003.1", "d__Bacteria;p__Bacillota", "s__Bacillus"]],
-    )
+    keyword arguments: GTDB's bacterial metadata, under GTDB's file name, the LTP csv,
+    a taxdump directory and the tree."""
     metadata = write_metadata(
         directory / "bac120_metadata_r232.tsv",
         [
@@ -95,7 +91,9 @@ def write_build_inputs(directory):
                 "RS_GCF_000000001.1",
                 "d__Bacteria;p__Bacillota;c__Bacilli;o__Bacillales;f__Bacillaceae;"
                 "g__Bacillus;s__Bacillus subtilis",
-            )
+            ),
+            ("GB_GCA_000000003.1", "d__Bacteria;p__Bacillota"),
+            ("GB_GCA_000000004.1", "d__Bacteria;p__;c__;o__;f__;g__;s__"),
         ],
     )
     ltp = write_ltp(
@@ -107,11 +105,11 @@ def write_build_inputs(directory):
     )
     tree = directory / "tree.nwk"
     tree.write_text(
-        "((G000000001:0.1,AB000001:0.1):0.1,(AB000002:0.2,G000000003:0.3):0.1)root;\n"
+        "((G000000001:0.1,AB000001:0.1):0.1,"
+        "((AB000002:0.1,G000000004:0.1):0.1,G000000003:0.3):0.1)root;\n"
     )
     return {
         "gtdb_metadata": [str(metadata)],
-        "gtdb_qc_failed": str(qc_failed),
         "ltp": ltp,
         "taxdump": _write_taxdump(directory),
         "tree": str(tree),
@@ -179,7 +177,7 @@ CONFLICT_SECONDARY = (
 def write_conflict_inputs(directory):
     """Write the conflicting build's inputs into directory, and return them as build()'s
     keyword arguments: GTDB's bacterial metadata, the LTP csv, a taxdump directory and
-    the tree. There is no qc_failed."""
+    the tree."""
     metadata = write_metadata(directory / "bac120_metadata_r232.tsv", _CONFLICT_GTDB)
     ltp = write_ltp(
         directory / "ltp.csv",

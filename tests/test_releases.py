@@ -85,11 +85,10 @@ def serve():
         server.server_close()
 
 
-GTDB_FILES = (
-    "bac120_metadata_r232.tsv.gz",
-    "ar53_metadata_r232.tsv.gz",
-    "auxillary_files/qc_failed_r232.tsv",
-)
+# The release's metadata files, which miintax reads, and its qc_failed file, which it
+# doesn't.
+GTDB_FILES = ("bac120_metadata_r232.tsv.gz", "ar53_metadata_r232.tsv.gz")
+QC_FAILED = "auxillary_files/qc_failed_r232.tsv"
 
 
 def gtdb_server(tmp_path):
@@ -103,7 +102,7 @@ def gtdb_server(tmp_path):
     )
     write_metadata(release / "ar53_metadata_r232.tsv.gz", [("RS_GCF_000000002.1", ARC)])
     write_tsv(
-        release / "auxillary_files" / "qc_failed_r232.tsv",
+        release / QC_FAILED,
         ["Accession", "GTDB taxonomy"],
         [["GCA_000000001.1", BAC]],
     )
@@ -114,24 +113,26 @@ def assert_reads_like_the_files(cache, base, local):
     """Assert load_gtdb_release on base gives the same tables as load_gtdb on the
     release's files in local, the directory base serves."""
     release = f"{local}/release232/232.0"
-    metadata = [f"{release}/{name}" for name in GTDB_FILES[:2]]
+    metadata = [f"{release}/{name}" for name in GTDB_FILES]
     with connect() as a, connect() as b:
         load_gtdb_release(a, 232, cache_dir=cache, base=base)
-        load_gtdb(b, metadata, f"{release}/{GTDB_FILES[2]}")
+        load_gtdb(b, metadata)
         same_tables(a, b, "gtdb_raw", "gtdb_lineage")
 
 
 def test_load_gtdb_release_reads_like_load_gtdb_and_caches(tmp_path, serve):
-    """A release shortcut gives the same tables as the same files given as paths. miint
-    keeps each file, as served, in the gtdb directory of miintax's cache, so later runs
-    read the cache and need no network: here the server is gone by then."""
+    """A release shortcut gives the same tables as the same metadata files given as
+    paths. miint keeps each file it reads, as served, in the gtdb directory of
+    miintax's cache, so later runs read the cache and need no network: here the
+    server is gone by then. qc_failed, which miintax doesn't read, isn't
+    downloaded."""
     local = gtdb_server(tmp_path)
     base, server = serve(local)
     cache = tmp_path / "cache"
     assert_reads_like_the_files(cache, base, local)
     for name in GTDB_FILES:
-        cached = cache / "gtdb" / "232.0" / name.rsplit("/", 1)[-1]
-        assert cached.is_file(), name
+        assert (cache / "gtdb" / "232.0" / name).is_file(), name
+    assert not (cache / "gtdb" / "232.0" / QC_FAILED.rsplit("/", 1)[-1]).exists()
     # Closed, not just stopped, so a request is refused rather than left waiting.
     server.shutdown()
     server.server_close()

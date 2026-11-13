@@ -24,7 +24,6 @@ def build(
     *,
     tree,
     gtdb_metadata=(),
-    gtdb_qc_failed=None,
     gtdb_release=None,
     ltp=None,
     ltp_release=None,
@@ -33,8 +32,8 @@ def build(
 ):
     """Build the taxonomy on con from the inputs, keeping every stage's table.
 
-    GTDB comes from its files (gtdb_metadata, a list, and optionally gtdb_qc_failed) or
-    from a release (gtdb_release), and LTP from its csv (ltp) or a release
+    GTDB comes from its metadata files (gtdb_metadata, a list) or from a release
+    (gtdb_release), and LTP from its csv (ltp) or a release
     (ltp_release): exactly one of each. A release is downloaded once into cache_dir,
     by default the miintax cache. taxdump is a .tar.gz or an extracted directory;
     without one, miint reads NCBI's current dump. tree is a Newick file.
@@ -45,14 +44,12 @@ def build(
     invariant_violations; write_outputs writes the files."""
     if bool(gtdb_metadata) == (gtdb_release is not None):
         raise ValueError("give exactly one of gtdb_metadata and gtdb_release")
-    if gtdb_qc_failed is not None and not gtdb_metadata:
-        raise ValueError("gtdb_qc_failed needs gtdb_metadata")
     if (ltp is None) == (ltp_release is None):
         raise ValueError("give exactly one of ltp and ltp_release")
 
     start = time.perf_counter()
     if gtdb_release is None:
-        load_gtdb(con, gtdb_metadata, gtdb_qc_failed)
+        load_gtdb(con, gtdb_metadata)
     else:
         load_gtdb_release(con, gtdb_release, cache_dir=cache_dir)
     if ltp_release is None:

@@ -31,7 +31,6 @@ def build_reference(con, parity_directory, parity_input):
         con,
         tree=str(parity_input("tree")),
         gtdb_metadata=[gtdb],
-        gtdb_qc_failed=gtdb,
         ltp=str(parity_input("ltp_csv")),
         taxdump=str(parity_input("ncbi_taxdump")),
     )
@@ -60,28 +59,28 @@ def within(con):
 
 
 def test_the_reference_builds_baseline(con, tmp_path, parity_directory, parity_input):
-    """The build violates I1 for 25 labels (family 1, genus 24), every one involving
+    """The build violates I1 for 24 labels (family 1, genus 23), every one involving
     the secondary file: 11 have two parents within the secondary file alone, none
     within the primary. One is f__Bacillaceae, under o__Bacillales in GTDB and under
-    o__Caryophanales in 24 records the secondary file completes from LTP. I2-I4
+    o__Caryophanales in 23 records the secondary file completes from LTP. I2-I4
     hold. Type strains complete most records in the primary file, so few reach the
     secondary file. Checking the written files, as miintax check does, finds the same
     violations."""
     build_reference(con, parity_directory, parity_input)
     assert summary(con) == [
-        ("I1", "each label has one parent", 25, [("family", 1), ("genus", 24)]),
+        ("I1", "each label has one parent", 24, [("family", 1), ("genus", 23)]),
         *HOLDS,
     ]
     involving = con.execute(
         "SELECT count(*) FROM invariant_violations WHERE contains(detail, 'secondary')"
     ).fetchone()[0]
-    assert involving == 25
+    assert involving == 24
     assert within(con) == (11, 0)
     detail = con.execute(
         "SELECT detail FROM invariant_violations WHERE label = 'f__Bacillaceae'"
     ).fetchone()[0]
     assert detail == (
-        "o__Bacillales (primary 69, secondary 1); o__Caryophanales (secondary 24)"
+        "o__Bacillales (primary 69, secondary 1); o__Caryophanales (secondary 23)"
     )
 
     prefix = str(tmp_path / "build")

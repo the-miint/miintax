@@ -150,8 +150,8 @@ def test_a_scientific_name_is_preferred_to_a_synonym(con, tmp_path):
 )
 def test_only_type_strains_of_species_count(con, tmp_path, designation):
     """A subspecies' or a heterotypic synonym's type strain is another strain of the
-    species, and a genome without a designation (every qc_failed row) isn't type
-    material. With no type genome, L1 keeps the lineage its names give it."""
+    species, and a genome without a designation isn't type material. With no type
+    genome, L1 keeps the lineage its names give it."""
     result = run(
         con,
         tmp_path,

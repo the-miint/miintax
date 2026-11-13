@@ -101,8 +101,7 @@ commit the parity reference was made with.
 ### 3.1 Data flow
 
 ```
-GTDB bac120 + ar53 metadata ─┐
-GTDB qc_failed ──────────────┴─► GTDB lineages ──► polyphyly table
+GTDB bac120 + ar53 metadata ───► GTDB lineages ──► polyphyly table
                                        │                 │
 LTP csv ─► LTP lineages ─► exact pass (with NCBI synonyms) ─► polyphyletic pass ─► LTP assignments
 NCBI taxdump ─────────────────────┘                     ▲
@@ -137,7 +136,7 @@ Appendix A gives the exact semantics.
 
 | ID | Defect | Evidence | Fixed in |
 |----|--------|----------|----------|
-| D1 | The exact pass picks an arbitrary GTDB record for a label that has more than one parent lineage (`.unique`). | GTDB r226: 1,216 species labels, all involving `qc_failed`, whose taxonomy is stale. Example: Agathobacter faecis under p__Bacillota_A vs p__Bacillota. | M10. In r232, M9's prototype found 3 exact ties left: one has a type genome, and two come from qc_failed's stale class (§3.6) |
+| D1 | The exact pass picks an arbitrary GTDB record for a label that has more than one parent lineage (`.unique`). | GTDB r226: 1,216 species labels, all involving `qc_failed`, whose taxonomy is stale. Example: Agathobacter faecis under p__Bacillota_A vs p__Bacillota. | M10: `qc_failed`, its source, is no longer read. On the reference inputs the two species-level ties left take their type strains, and the deterministic tie-break, recorded in `n_alternatives`, stays for other inputs. |
 | D2 | A polyphyletic genus with no GTDB genome in the tree falls back to LTP's own higher-rank label, which can contradict where GTDB places the genus. | rc2: 17 records. Example: Tumebacillus ginsengisoli in f__Alicyclobacillaceae, while GTDB has f__Tumebacillaceae. | M11 |
 | D3 | The NCBI synonym path picks arbitrarily among several synonyms that are distinct GTDB taxa. | ref1 vs ref2 differ on 228 records. 222 are *Pseudomonas* records placed in g__Chryseomonas or g__Serpens; 5 flip between Kinneretia and Pelomonas. Each run sends the whole group one way. All 311 ambiguous synonym matches start from a genus GTDB has split, not renamed, and both choices are wrong for most of them: the type strains of 258 of the 304 *Pseudomonas* records are in g__Aquipseudomonas (§3.4). | M9 for records with a type genome; M11 for the rest, whose secondary line writes LTP's genus back (§3.6). In M5b, a genus synonym no longer keeps the tree from placing a record in a piece of its own split genus (§3.5) |
 | D4 | The nearest-tip search isn't restricted to the record's label. Targets are every GTDB tip carrying any polyphyletic label at that rank, and the match is dropped afterwards if the labels differ. | Measured in M5b's prototype (§3.5). Restricting the search to the record's label, the intended fix, adds 96 placements, most of them wrong. D4's dropped matches were partly catching D17. | Superseded in M5b: every GTDB genome is searched, and the name and the tree must agree |
@@ -147,7 +146,7 @@ Appendix A gives the exact semantics.
 | D8 | Non-breaking spaces in LTP names. 60 rows have them; in 2 rows they are UTF-8 bytes read as cp1252, producing `Â`. A non-breaking space inside a name fails the label regex, so the rank becomes NULL. | LTP 10_2024, e.g. OP696622 | M13 |
 | D9 | The secondary file puts LTP labels under GTDB parents that disagree with GTDB naming, so tax2tree sees the same label under two parents. | Consequence of D2. | M11 (M8 detects it) |
 | D10 | The order of rows with equal lineages is arbitrary (unstable sort). | | M6. Sorting by lineage then id is a permitted deviation that changes no content. |
-| D11 | GTDB records with only a domain assigned reach the primary file. | rc2: 824 records, from `qc_failed` | M10 (Q12) |
+| D11 | GTDB records with only a domain assigned reach the primary file. | rc2: 824 records, from `qc_failed`; 824 in r232 too | M10 (Q12): `qc_failed` isn't read, and records with only a domain are left out of `gtdb_lineage`, so they are neither written nor nearest genomes |
 | D12 | Duplicate G-accessions are possible (RS_ and GB_ versions of one assembly, or a genome in both `qc_failed` and the metadata). None observed in rc2. | None in the r232 parity reference: its 1,052,365 GTDB ids are distinct. pltax wrote one primary line per row. | M8: `load_gtdb` and the exact pass refuse a GTDB id with several rows, naming the ids |
 | D13 | Code with no effect on output: SILVA, the GenBank organism lookup, each LTP record's NCBI taxid, the SDSD01000000 correction, the placement parquet, GTDB 16S-from-tree, `niceify_gtdb` (rewrites `accession_gtdb`, which nothing reads), stripping `s__` from `qc_failed`'s `ncbi_species`, the taxid casts. | Code reading; confirmed by the reference runs | Dropped in M3 |
 | D14 | The synonym path uses the rank string literally. Dumps from before 2025 use `superkingdom`, so domain-level synonyms never match there. | Code reading | M13 |
@@ -561,7 +560,7 @@ where it agrees with every rank the type strain has and goes deeper.
   - the invariant checks.
 - Until a function is promoted, it is written in miintax with the semantics the miint
   version would have, so promotion (M14) is a swap verified by unchanged output.
-- **miint functions used:** `read_gtdb_metadata`, `read_gtdb_qc_failed`,
+- **miint functions used:** `read_gtdb_metadata` (`read_gtdb_qc_failed` until M10),
   `read_ncbi_taxdump`, `read_ncbi_taxdump_names`, `read_newick`, `tree_ancestors` and
   `tree_nearest_tip` (`miintax.db.MIINT_FUNCTIONS`, checked on every connection), plus
   httpfs for remote inputs.
@@ -657,11 +656,11 @@ STRUCT(domain, phylum, class, "order", family, genus, species,
 
 | Table | Columns | Built in |
 |-------|---------|----------|
-| `gtdb_raw` | accession, gtdb_taxonomy, subset (`bacteria`/`archaea`/`failed`), ncbi_species_taxid (BIGINT), gtdb_type_designation_ncbi_taxa: the last two NULL for qc_failed rows (M9) | M3 |
+| `gtdb_raw` | accession, gtdb_taxonomy, subset (`bacteria`/`archaea`; `failed` for qc_failed rows until M10), ncbi_species_taxid (BIGINT), gtdb_type_designation_ncbi_taxa (M9): the metadata as read | M3 |
 | `ltp_raw` | accession, species, lineage | M3 |
 | `ncbi_names` | taxid, name, name_class, rank | M3 |
 | `tree` | node_index, parent_index, name, branch_length, edge_id, is_tip (the `read_newick` schema) | M3 |
-| `gtdb_lineage` | id (`G#########`), accession, subset, ncbi_species_taxid, gtdb_type_designation_ncbi_taxa (M9), lineage, lin | M3 |
+| `gtdb_lineage` | id (`G#########`), accession, subset, ncbi_species_taxid, gtdb_type_designation_ncbi_taxa (M9), lineage, lin; without the records whose lineage, as GTDB wrote it, has no label below the domain (M10) | M3 |
 | `ltp_lineage` | id, lineage, lin | M3 |
 | `polyphyly` | rank, taxon, is_poly | M4 |
 | `monophyletic` | rank, taxon, lin: each distinct GTDB lineage cut below the rank, for taxa that aren't polyphyletic | M4 |
@@ -737,8 +736,7 @@ with the most general rank that changed and each side's provenance for the id.
   | Option | Notes |
   |--------|-------|
   | `--gtdb-metadata` | repeatable |
-  | `--gtdb-qc-failed` | optional |
-  | `--gtdb-release R` | instead of the two above: GTDB's release-R files, downloaded once |
+  | `--gtdb-release R` | instead of `--gtdb-metadata`: GTDB's release-R metadata, downloaded once |
   | `--ltp` | |
   | `--ltp-release LTP_MM_YYYY` | instead of `--ltp`: that LTP release's csv, downloaded once |
   | `--taxdump` | a `.tar.gz` or an extracted directory; omitted, miint's current dump |
@@ -748,12 +746,12 @@ with the most general rank that changed and each side's provenance for the id.
   | `--miint-extension PATH` | |
   | `--allow-violations` | write the TSVs even if an invariant is violated (M8, §4.5) |
 
-  Exactly one GTDB source and one LTP source are given; `--gtdb-qc-failed` comes only
-  with `--gtdb-metadata`. An argument error exits 2, before anything is created. miint
-  is loaded before the database is created, so a miint that fails to load leaves no
-  file. A failure during the build prints `miintax: error: …` and exits 1; a partial
-  database is kept for inspection, and the message says where it is. Both TSVs are
-  checked before either is written.
+  Exactly one GTDB source and one LTP source are given. `--gtdb-qc-failed` was removed
+  in M10, so it is now an unrecognized argument. An argument error exits 2, before
+  anything is created. miint is loaded before the database is created, so a miint that
+  fails to load leaves no file. A failure during the build prints `miintax: error: …`
+  and exits 1; a partial database is kept for inspection, and the message says where
+  it is. Both TSVs are checked before either is written.
 
   A build whose outputs violate an invariant writes no TSV and exits 1, unless
   `--allow-violations` is given (§4.5).
@@ -781,10 +779,10 @@ with the most general rank that changed and each side's provenance for the id.
 - `check` and `diff` both take `--miint-extension`, and exit as diff(1) does: 0 when
   every invariant holds or the outputs are identical, 1 when one is violated or they
   differ, 2 on a usage error or an unreadable or malformed input.
-- **GTDB inputs are read by miint** (`read_gtdb_metadata`, `read_gtdb_qc_failed`): a
-  `.tsv` or `.tsv.gz` file, a URL, or a directory holding one release's files. A
+- **GTDB inputs are read by miint** (`read_gtdb_metadata`): a `.tsv` or `.tsv.gz` file, a URL, or a directory holding one release's files. A
   metadata file is named for its domain, as GTDB names them (`bac120_metadata_r232.tsv.gz`,
   `ar53_…`). Parquet is no longer read for GTDB: pltax's GTDB caches can't be inputs.
+  GTDB's `qc_failed` file isn't read (M10).
 - **LTP's file type comes from the suffix.** `.parquet` (pltax's LTP cache layout) is
   read with `read_parquet`. Anything else is LTP's csv: no header, tab-separated, `"` as
   quote and escape, cp1252. The dialect is never guessed.
@@ -891,11 +889,18 @@ pins a pltax defect says so and names the milestone that changes it.
     The secondary file holds the records whose lineage stops above species. 2,353 of
     them now reach species through their type strain, so their secondary lines are
     gone.
-- **From M10 (planned, 2026-11-13):** a fifth set, *Q*, the GTDB ids the build leaves
+- **From M10 (decided 2026-11-13):** a fifth set, *Q*, the GTDB ids the build leaves
   out by decision: `qc_failed`'s genomes, which the test reads from GTDB's file
   (151,024 ids), and records with only a domain (none in the r232 metadata). ref1 has
-  a primary line for each of the 825 that are tree tips. The values are in M10's
-  plan.
+  a primary line for each of the 825 that are tree tips. M10's build, with all five
+  sets excluded:
+
+  | File | miintax | ref1 | Excluded ids, miintax / ref1 | Kept lines, byte-equal |
+  |---|---|---|---|---|
+  | primary | 28,800 | 29,625 | 2,777 / 3,602 | 26,023 |
+  | secondary | 2,591 | 4,897 | 309 / 2,615 | 2,282 |
+
+  *A* = 350, *P* = 547 and *T* = 2,907; M10's plan explains each record that moved.
 - **Component parity** applies the same definition to intermediate tables. It uses a
   one-time dump of pltax's intermediate tables taken from a third pltax run (§6, M0).
 
@@ -2931,7 +2936,7 @@ explained.*
   to M10. **Done (2026-11-13);** see below.
 - **M10 qc_failed policy** (D1's source, D11; Q12, decided 2026-11-13): `qc_failed` is
   dropped, and a GTDB record with only a domain is neither written nor used as a
-  nearest genome. Planned below.
+  nearest genome. **Done (2026-11-13);** see below.
 - **M11 Consensus parent for polyphyletic genera** (D2, D9). Decided: assign GTDB's
   consensus parent lineage. From M9, it also takes D3 and D16 for the records without
   a type genome. Their question is what the secondary file should say when the tree
@@ -3449,7 +3454,8 @@ two being of similar date.
 
 ### M10: qc_failed policy
 
-*Status: plan (2026-11-13), awaiting approval. Plan: required.*
+*Status: done (2026-11-13); reviewed and approved. Plan: required; approved
+2026-11-13. The plan is below, followed by the result and the review.*
 
 - **Goal:** settle what GTDB's `qc_failed` file, and GTDB records with only a domain,
   contribute (D1's source, D11; Q12).
@@ -3583,6 +3589,105 @@ two being of similar date.
 Red, green and refactor, one commit each, stopping after each; `/code-review medium`;
 the user's review; the squash into `M10: qc_failed policy`, keeping this plan's commit
 separate; `main` fast-forwarded; then ask about pushing.
+
+#### M10 result
+
+Implemented as the plan says: red `bd47a91`, green `88a56e2`, then refactor.
+
+- **The reference build** is byte-identical to the build without `qc_failed` that the
+  plan measured, so every number in the plan holds. The build logs "records with only
+  a domain, left out: 0" for r232's metadata.
+- **`miintax diff` against M9** (exit 1):
+  ```
+  primary: 29,625 lines -> 28,800 lines; 0 added, 825 removed, 13 changed
+    changed by rank: phylum 1, family 7, genus 5
+    changed LTP lines by method: exact -> phylogenetic 11, ncbi_synonym -> phylogenetic 2
+  secondary: 2,591 lines -> 2,591 lines; 0 added, 0 removed, 8 changed
+    changed by rank: order 1, family 7
+    changed LTP lines by method: exact -> phylogenetic 6, ncbi_synonym -> phylogenetic 2
+  ```
+- **`miintax check`** (exit 1): I1 is violated by 24 labels (family 1, genus 23), among
+  them `f__Bacillaceae: o__Bacillales (primary 69, secondary 1); o__Caryophanales
+  (secondary 23)`. I2–I4 hold.
+- **An old command** with `--gtdb-qc-failed` fails with "unrecognized arguments:
+  --gtdb-qc-failed" and creates nothing.
+- **Cost:** `miintax build` takes 9.4–11.5 s. Its peak memory was 2.7, 3.2 and 3.7 GB
+  over three runs: run-to-run variation, as M8's 2.8–3.0 GB and M9's single 2.2 GB
+  reading suggest.
+
+##### Deviations from the plan
+
+- **The tiny build** keeps G000000003, classified to phylum, now as a metadata genome,
+  and gains G000000004, with only a domain, beside AB000002. The plan had made
+  G000000003 the domain-only genome, which would have changed BUILD_PRIMARY, two
+  counts, and the CLI's diff-report test: the only CLI test of a changed line with its
+  rank. So none of those values changed.
+- **Tests added:**
+  - `--gtdb-qc-failed` is a usage error, so the option's removal has a test;
+  - *Q*'s size, 151,024, is asserted with *A*, *P* and *T*;
+  - in green, a record with an empty phylum but a species is kept: only a record with
+    no label below the domain is left out. It kills the mutant that read "only a
+    domain" as "no phylum".
+- **Removed with the Actinomycetia rename:** an assertion that the `qc_failed`
+  genome's class was renamed.
+- **Defect tags:** `test_exact`'s D1 tag is removed, since M10 settles D1, and its D3
+  tag now names M11, where M9 moved D3.
+
+##### Mutation checks
+
+Each mutant ran against the unit tier; all were killed.
+
+| Mutant | Tests failed |
+|---|---|
+| records with only a domain kept | 11 |
+| records missing any rank left out | 11 |
+| only a missing phylum taken as only a domain | 1 |
+| judged on the parsed lineage (review) | 1 |
+| the duplicate check after the deletion (review) | 1 |
+| no log of the records left out | 3 |
+| the release shortcut reading `qc_failed` too | 2 |
+| `--gtdb-qc-failed` accepted and ignored | 1 |
+
+The counts are after the review's fixes.
+
+##### Tests
+
+**337 pass on all tiers, in 125 s.** The unit tier has 316 passed and 21 skipped, in about 22 s.
+
+#### M10 review
+
+`/code-review medium` on `c975121..868f2d8` (red, green and refactor; 2026-11-13): 9
+findings, each checked.
+
+**Fixed,** with review red and green commits:
+- **A record whose labels don't parse was left out as if it had only a domain.** The
+  rule looked at the parsed lineage, where a label failing the label pattern (a
+  phylum with a space) is NULL. It now looks at the lineage as GTDB wrote it, and
+  leaves out only a record with no label below the domain. Such a record is kept, as
+  before M10.
+- **A duplicated G-id passed when one copy had only a domain,** because that copy was
+  deleted before the duplicate check. The check now runs first, so every duplicate
+  fails, as M8 decided.
+- **Smaller fixes:**
+  - the deletion counts its own rows instead of a second scan;
+  - `gtdb_type_designation_ncbi_taxa` is cast to VARCHAR again, as at M9; miint reads
+    every column as VARCHAR, so nothing changes;
+  - `tests/reference.left_out` no longer leaves out a `qc_failed` genome that is also
+    in the metadata (none in r232), whose metadata line must still match;
+  - two test docstrings no longer cite `qc_failed` as a source, and two over-long lines
+    are rewrapped.
+
+**Dismissed:**
+- **The parity set's domain-only rule** is written separately in
+  `tests/reference.py`, as a pattern on the raw string. Sharing miintax's code would
+  check the rule against itself; where the two disagree, the parity test fails, which
+  is the point.
+- **Leaving records out by deleting from `gtdb_lineage`** rather than filtering its
+  source: the duplicate check has to see every record first, and the deletion sits
+  where the table is built, so no later stage sees the records it removes.
+
+No output changed on the reference inputs: r232's metadata has no record with only a
+domain either way.
 
 ### M14: Move reusable pieces into duckdb-miint
 

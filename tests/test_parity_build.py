@@ -9,14 +9,16 @@ Four sets of ids are left out of the comparison:
   pltax's final state: the polyphyletic pass differs from pltax by decision, and each
   difference is explained in test_parity_phylo;
 - T, the LTP ids whose type strain changes their lineage: GTDB's lineage for a
-  record's type-strain genome comes before its names and the tree, by decision.
+  record's type-strain genome comes before its names and the tree, by decision;
+- Q, the GTDB ids miintax leaves out by decision: qc_failed's genomes, which GTDB
+  failed and no longer classifies, and records with only a domain.
 Every other line must be byte-identical to ref1's, in both files, and every unstable id
 must be one miintax flags as ambiguous: otherwise the source of pltax's instability
 hasn't been found.
 """
 
 import pytest
-from reference import pltax_final
+from reference import left_out, pltax_final
 
 from miintax.output import write_outputs
 from miintax.pipeline import build
@@ -39,16 +41,16 @@ def built(con, tmp_path, parity_directory, parity_input):
     """A connection after a build from the raw reference inputs, and the prefix its
     two files were written to. The build violates I1, since the secondary fill puts
     some LTP labels under parents GTDB doesn't give them, so its files are written with
-    allow_violations."""
+    allow_violations. The connection also holds left_out, the set Q."""
     gtdb = str(parity_directory("../gtdb-r232"))
     build(
         con,
         tree=str(parity_input("tree")),
         gtdb_metadata=[gtdb],
-        gtdb_qc_failed=gtdb,
         ltp=str(parity_input("ltp_csv")),
         taxdump=str(parity_input("ncbi_taxdump")),
     )
+    con.execute(f"CREATE TABLE left_out AS {left_out(gtdb)}")
     prefix = tmp_path / "miintax"
     write_outputs(con, str(prefix), allow_violations=True)
     return con, prefix
@@ -102,15 +104,15 @@ def _compare(con, ours, theirs, unstable):
 
 
 def test_the_build_matches_pltax_outside_the_excluded_ids(built, parity_file):
-    """Outside U, A, P and T, both files equal ref1's line for line, and every unstable
-    id is flagged ambiguous. Per file: our lines, ref1's, the excluded ids in ours and
-    in ref1's, the kept lines, the kept lines only one side has (none), the unstable
-    ids not flagged (none), and whether our file is well formed: every line ends in a
-    newline, none is empty, and none holds a '"' or a carriage return.
+    """Outside U, A, P, T and Q, both files equal ref1's line for line, and every
+    unstable id is flagged ambiguous. Per file: our lines, ref1's, the excluded ids in
+    ours and in ref1's, the kept lines, the kept lines only one side has (none), the
+    unstable ids not flagged (none), and whether our file is well formed: every line
+    ends in a newline, none is empty, and none holds a '"' or a carriage return.
 
-    The primary files have the same 29,625 lines, one for each tree tip that is a GTDB
-    genome or an LTP record. The secondary file has 2,306 lines fewer than ref1's, all
-    for excluded ids: a record whose type strain gives it a species is complete in the
+    Our primary file has 825 lines fewer than ref1's: the qc_failed genomes that are
+    tree tips, in Q. The secondary file has 2,306 lines fewer than ref1's, all for
+    excluded ids: a record whose type strain gives it a species is complete in the
     primary file, and needs no secondary line."""
     con, prefix = built
     theirs = pltax_final(parity_file("components/ltp_after_polyphyletic.parquet"))
@@ -126,14 +128,14 @@ def test_the_build_matches_pltax_outside_the_excluded_ids(built, parity_file):
     )
     con.execute(f"CREATE TABLE type_strains AS {BY_TYPE_STRAIN}")
     con.execute(
-        "CREATE TABLE by_decision AS "
-        "SELECT id FROM polyphyletic UNION SELECT id FROM type_strains"
+        "CREATE TABLE by_decision AS SELECT id FROM polyphyletic "
+        "UNION SELECT id FROM type_strains UNION SELECT id FROM left_out"
     )
     sizes = con.execute(
         "SELECT (SELECT count(*) FROM ambiguous), (SELECT count(*) FROM polyphyletic), "
-        "(SELECT count(*) FROM type_strains)"
+        "(SELECT count(*) FROM type_strains), (SELECT count(*) FROM left_out)"
     ).fetchone()
-    assert sizes == (351, 569, 2_908)
+    assert sizes == (350, 547, 2_907, 151_024)
 
     results = {
         name: _compare(
@@ -145,21 +147,21 @@ def test_the_build_matches_pltax_outside_the_excluded_ids(built, parity_file):
         for name in ("primary", "secondary")
     }
     assert results == {
-        "primary": (29_625, 29_625, 2_791, 2_791, 26_834, 0, 0, 0, True),
-        "secondary": (2_591, 4_897, 322, 2_628, 2_269, 0, 0, 0, True),
+        "primary": (28_800, 29_625, 2_777, 3_602, 26_023, 0, 0, 0, True),
+        "secondary": (2_591, 4_897, 309, 2_615, 2_282, 0, 0, 0, True),
     }
 
 
 def test_provenance_covers_the_primary_file(built):
-    """Provenance has one row per primary line: 12,002 GTDB genomes and 17,623 LTP
+    """Provenance has one row per primary line: 11,177 GTDB genomes and 17,623 LTP
     records, every LTP record in the tree."""
     con, _ = built
     rows = con.execute(
         "SELECT source, count(*), count(DISTINCT id) FROM provenance GROUP BY source"
     ).fetchall()
-    assert sorted(rows) == [("gtdb", 12_002, 12_002), ("ltp", 17_623, 17_623)]
+    assert sorted(rows) == [("gtdb", 11_177, 11_177), ("ltp", 17_623, 17_623)]
     lines = con.execute("SELECT count(*) FROM taxonomy_primary").fetchone()[0]
-    assert lines == 29_625
+    assert lines == 28_800
 
 
 def test_type_strains_decide_most_records(built):
@@ -179,9 +181,9 @@ def test_type_strains_decide_most_records(built):
     ).fetchall()
     assert dict(by_method) == {
         "type_strain": 16_962,
-        "exact": 2_552,
-        "ncbi_synonym": 133,
-        "phylogenetic": 635,
+        "exact": 2_541,
+        "ncbi_synonym": 131,
+        "phylogenetic": 648,
         None: 4,
     }
     conflicts = con.execute(
@@ -191,8 +193,8 @@ def test_type_strains_decide_most_records(built):
     assert dict(conflicts) == {
         "phylum": 12,
         "class": 5,
-        "order": 29,
-        "family": 64,
-        "genus": 1_329,
-        "species": 8_216,
+        "order": 30,
+        "family": 70,
+        "genus": 1_366,
+        "species": 8_296,
     }

@@ -9,8 +9,8 @@ that is a scientific name links only through scientific names, since an old syno
 another species would bring in that species' type strain; any other binomial links
 through every name class. The taxids found are the ncbi_species_taxid of the record's
 type genomes: GTDB genomes designated 'type strain of species'. Genomes designated the
-type strain of a subspecies or of a heterotypic synonym are other strains, and
-qc_failed rows have no designation, so none of them count.
+type strain of a subspecies or of a heterotypic synonym are other strains, so they
+don't count.
 
 A subspecies record links through its species' binomial, so a non-nominate subspecies
 takes its species' type strain. That is another strain, and where GTDB has raised the

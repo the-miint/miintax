@@ -19,7 +19,6 @@ MIINT_REPOSITORY = "https://ftp.microbio.me/pub/miint"
 # connect(), naming it, instead of inside a query later.
 MIINT_FUNCTIONS = (
     "read_gtdb_metadata",
-    "read_gtdb_qc_failed",
     "read_ncbi_taxdump",
     "read_ncbi_taxdump_names",
     "read_newick",

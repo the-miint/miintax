@@ -1,5 +1,5 @@
-"""Reading the inputs: GTDB metadata and qc_failed, LTP and NCBI names, by path or URL,
-plus release shortcuts that download GTDB's and LTP's files once into a cache.
+"""Reading the inputs: GTDB metadata, LTP and NCBI names, by path or URL, plus release
+shortcuts that download GTDB's and LTP's files once into a cache.
 
 A faithful port of pltax's GTDB and LTP readers. Every read goes through DuckDB. miint
 reads GTDB's files, and downloads and caches a GTDB release; LTP's are read by DuckDB,
@@ -13,7 +13,7 @@ from pathlib import Path
 import duckdb
 
 from miintax.constants import RANKS, TAGS
-from miintax.lineage import parse_lineages
+from miintax.lineage import field, parse_lineages, remove_tag
 from miintax.sql import duplicates, identifier, literal, sample
 
 log = logging.getLogger(__name__)
@@ -91,85 +91,70 @@ def _normalized(con, reader, what):
 # --- GTDB ------------------------------------------------------------------------------
 
 
-def _gtdb_reader(argument, failed):
-    """miint's reader of GTDB's qc_failed if failed, else of its metadata, called with
-    argument (source := … or release := …)."""
-    if failed:
-        return f"read_gtdb_qc_failed({argument})"
-    return f"read_gtdb_metadata({argument})"
-
-
 # The metadata columns that link a genome to its NCBI species and say whether it is
-# that species' type strain. qc_failed has neither.
+# that species' type strain.
 _TYPE_COLUMNS = ("ncbi_species_taxid", "gtdb_type_designation_ncbi_taxa")
 
 
-def _gtdb_input(con, reader, what, failed):
-    """SQL for one GTDB input as (accession, gtdb_taxonomy, subset,
-    ncbi_species_taxid, gtdb_type_designation_ncbi_taxa). Both of the last are NULL
-    for qc_failed."""
+def _gtdb_input(con, reader, what):
+    """SQL for one GTDB metadata input, read by reader, a miint call, as (accession,
+    gtdb_taxonomy, subset, ncbi_species_taxid, gtdb_type_designation_ncbi_taxa)."""
     query, columns = _normalized(con, reader, what)
-    required = ("accession", "gtdb_taxonomy")
-    if not failed:
-        required += _TYPE_COLUMNS
-    for column in required:
+    for column in ("accession", "gtdb_taxonomy", *_TYPE_COLUMNS):
         if column not in columns:
             raise ValueError(
                 f"{what} has no column {column!r}; found: {', '.join(columns)}"
             )
-    if failed:
-        subset = "'failed'"
-        taxid, designation = "NULL", "NULL"
-    else:
-        domain = TAGS[RANKS[0]]
-        subset = (
-            f"CASE split_part(gtdb_taxonomy, ';', 1) "
-            f"WHEN {literal(domain + 'Archaea')} THEN 'archaea' "
-            f"WHEN {literal(domain + 'Bacteria')} THEN 'bacteria' END"
-        )
-        taxid, designation = _TYPE_COLUMNS
+    domain = TAGS[RANKS[0]]
+    subset = (
+        f"CASE split_part(gtdb_taxonomy, ';', 1) "
+        f"WHEN {literal(domain + 'Archaea')} THEN 'archaea' "
+        f"WHEN {literal(domain + 'Bacteria')} THEN 'bacteria' END"
+    )
+    taxid, designation = _TYPE_COLUMNS
     return (
         f"SELECT accession, gtdb_taxonomy, {subset} AS subset, "
-        f"{taxid}::BIGINT AS ncbi_species_taxid, "
-        f"{designation}::VARCHAR AS gtdb_type_designation_ncbi_taxa FROM ({query})"
+        f"{taxid}::BIGINT AS {taxid}, {designation}::VARCHAR AS {designation} "
+        f"FROM ({query})"
     )
 
 
-def load_gtdb(con, metadata, qc_failed=None):
+def load_gtdb(con, metadata):
     """Create gtdb_raw(accession, gtdb_taxonomy, subset, ncbi_species_taxid,
-    gtdb_type_designation_ncbi_taxa) from qc_failed and the GTDB metadata, and
+    gtdb_type_designation_ncbi_taxa) from the GTDB metadata, and
     gtdb_lineage(id, accession, subset, ncbi_species_taxid,
     gtdb_type_designation_ncbi_taxa, lineage, lin) from it.
 
     Each input is a file, a URL, or a directory holding one release's files, read by
     miint. A metadata file is named for its domain, as GTDB names them
-    (bac120_metadata_r232.tsv.gz, ar53_metadata_r232.tsv.gz).
+    (bac120_metadata_r232.tsv.gz, ar53_metadata_r232.tsv.gz). GTDB's qc_failed file
+    isn't read: GTDB failed those genomes' QC and no longer classifies them.
 
-    subset is 'failed' for qc_failed rows, otherwise the metadata row's domain. In
-    qc_failed only, the first 'Actinomycetia' becomes 'Actinomycetes', as pltax did.
-    A genome's NCBI species taxid and its type designation link LTP records to their
-    type strains; qc_failed has neither, and its rows get NULL.
-    A G-id on more than one row (the RS_ and GB_ versions of an assembly, or a genome
-    in both qc_failed and the metadata) raises ValueError, naming the ids. Rows
+    subset is the row's domain. A genome's NCBI species taxid and its type designation
+    link LTP records to their type strains.
+
+    gtdb_lineage leaves out records with only a domain, which would tell tax2tree
+    nothing and give an LTP record's name no label to agree with; they stay in
+    gtdb_raw, and their number is logged. A G-id on more than one row of gtdb_lineage
+    (the RS_ and GB_ versions of an assembly) raises ValueError, naming the ids. Rows
     without a G-id are kept, and logged."""
-    inputs = ([(qc_failed, True)] if qc_failed else []) + [(m, False) for m in metadata]
-    names = ", ".join(str(source) for source, _ in inputs)
+    names = ", ".join(str(source) for source in metadata)
     _load_gtdb(
         con,
         [
-            (_gtdb_reader(f"source := {literal(source)}", failed), str(source), failed)
-            for source, failed in inputs
+            (f"read_gtdb_metadata(source := {literal(source)})", str(source))
+            for source in metadata
         ],
         f"GTDB ({names})",
     )
 
 
 def _load_gtdb(con, inputs, what):
-    """load_gtdb on inputs, each (miint reader call, its name for errors, whether it
-    reads qc_failed). what names them all in an error."""
+    """load_gtdb on inputs, each (miint reader call, its name for errors). what names
+    them all in an error."""
     if not inputs:
         raise ValueError("no GTDB inputs")
-    parts = [_gtdb_input(con, reader, name, failed) for reader, name, failed in inputs]
+    parts = [_gtdb_input(con, reader, name) for reader, name in inputs]
     _create(con, "gtdb_raw", " UNION ALL ".join(parts), what)
 
     outside = sample(con, "SELECT accession FROM gtdb_raw WHERE subset IS NULL")
@@ -178,14 +163,9 @@ def _load_gtdb(con, inputs, what):
             f"GTDB metadata rows outside d__Archaea and d__Bacteria: {outside}"
         )
 
-    lineage = (
-        "CASE WHEN subset = 'failed' "
-        "THEN regexp_replace(gtdb_taxonomy, 'Actinomycetia', 'Actinomycetes') "
-        "ELSE gtdb_taxonomy END"
-    )
     source = (
         f"(SELECT {g_accession('accession')} AS id, accession, subset, "
-        f"{', '.join(_TYPE_COLUMNS)}, {lineage} AS lineage FROM gtdb_raw)"
+        f"{', '.join(_TYPE_COLUMNS)}, gtdb_taxonomy AS lineage FROM gtdb_raw)"
     )
     parse_lineages(
         con,
@@ -200,9 +180,19 @@ def _load_gtdb(con, inputs, what):
         "SELECT subset, count(*) FROM gtdb_raw GROUP BY subset ORDER BY subset"
     ).fetchall():
         log.info("gtdb_raw: %d %s rows", n, subset)
+    # Every record counts here: two for one assembly are an error whatever they hold.
     duplicated = duplicates(con, "gtdb_lineage")
     if duplicated:
         raise ValueError(f"gtdb_lineage: duplicate ids: {duplicated}")
+    # Judged on the lineage as GTDB wrote it, so a label that fails to parse doesn't
+    # count as missing.
+    only_a_domain = " AND ".join(
+        f"coalesce({remove_tag(field('lineage', r), r)}, '') = ''" for r in RANKS[1:]
+    )
+    left_out = con.execute(
+        f"DELETE FROM gtdb_lineage WHERE {only_a_domain}"
+    ).fetchone()[0]
+    log.info("gtdb_lineage: records with only a domain, left out: %d", left_out)
     missing = con.execute(
         "SELECT count(*) FROM gtdb_lineage WHERE id IS NULL"
     ).fetchone()[0]
@@ -412,11 +402,8 @@ def load_gtdb_release(con, release, cache_dir=None, base=GTDB_BASE):
         name: con.execute(f"SELECT current_setting({literal(name)})").fetchone()[0]
         for name in settings
     }
-    argument = f"release := {literal(str(release))}"
-    inputs = [
-        (_gtdb_reader(argument, True), f"GTDB release {release} qc_failed", True),
-        (_gtdb_reader(argument, False), f"GTDB release {release} metadata", False),
-    ]
+    reader = f"read_gtdb_metadata(release := {literal(str(release))})"
+    inputs = [(reader, f"GTDB release {release} metadata")]
     try:
         for name, value in settings.items():
             con.execute(f"SET {name} = {literal(value)}")

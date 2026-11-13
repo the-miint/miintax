@@ -33,7 +33,6 @@ def arguments(inputs, output, *extra):
     for path in inputs.get("gtdb_metadata", ()):
         argv += ["--gtdb-metadata", path]
     for option, key in (
-        ("--gtdb-qc-failed", "gtdb_qc_failed"),
         ("--ltp", "ltp"),
         ("--taxdump", "taxdump"),
         ("--tree", "tree"),
@@ -90,16 +89,11 @@ def test_database_names_another_file_or_none(inputs, tmp_path):
     "change, extra, message",
     [
         (
-            {"gtdb_metadata": (), "gtdb_qc_failed": None},
+            {"gtdb_metadata": ()},
             [],
             "give exactly one of --gtdb-metadata and --gtdb-release",
         ),
         ({}, ["--gtdb-release", "232"], "exactly one of --gtdb-metadata and"),
-        (
-            {"gtdb_metadata": ()},
-            ["--gtdb-release", "232"],
-            "--gtdb-qc-failed needs --gtdb-metadata",
-        ),
         ({"ltp": None}, [], "give exactly one of --ltp and --ltp-release"),
         ({}, ["--ltp-release", "LTP_10_2024"], "exactly one of --ltp and"),
         ({"tree": None}, [], "--tree"),
@@ -108,8 +102,7 @@ def test_database_names_another_file_or_none(inputs, tmp_path):
 def test_an_invocation_without_one_source_of_each_exits_2(
     inputs, tmp_path, capsys, change, extra, message
 ):
-    """Exactly one GTDB source and one LTP source, qc_failed only with GTDB's files,
-    and a tree. Anything else is a usage error, reported before any input is read
+    """Exactly one GTDB source and one LTP source, and a tree. Anything else is a usage error, reported before any input is read
     and before the database is created, so the same command can be rerun once
     corrected."""
     with pytest.raises(SystemExit) as exit:
@@ -430,7 +423,6 @@ def test_build_help_lists_the_options(capsys):
     out = capsys.readouterr().out
     for option in (
         "--gtdb-metadata",
-        "--gtdb-qc-failed",
         "--gtdb-release",
         "--ltp",
         "--ltp-release",
@@ -441,6 +433,18 @@ def test_build_help_lists_the_options(capsys):
         "--miint-extension",
     ):
         assert option in out
+
+
+def test_gtdb_qc_failed_is_no_longer_an_option(inputs, tmp_path, capsys):
+    """miintax no longer reads GTDB's qc_failed file: GTDB failed those genomes' QC and
+    no longer classifies them. An old command that names it is a usage error, so it
+    isn't silently built without it."""
+    argv = arguments(inputs, tmp_path / "out", "--gtdb-qc-failed", "qc_failed_r232.tsv")
+    with pytest.raises(SystemExit) as exit:
+        main(argv)
+    assert exit.value.code == 2
+    assert "--gtdb-qc-failed" in capsys.readouterr().err
+    assert not (tmp_path / "out.duckdb").exists()
 
 
 def test_the_module_runs_as_a_script():

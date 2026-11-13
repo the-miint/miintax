@@ -20,13 +20,14 @@ their status.
 ```bash
 miintax build \
   --gtdb-metadata bac120_metadata_r232.tsv.gz --gtdb-metadata ar53_metadata_r232.tsv.gz \
-  --gtdb-qc-failed qc_failed_r232.tsv --ltp LTP_10_2024.csv \
-  --taxdump taxdump.tar.gz --tree placement.rt.nwk --output gg2
+  --ltp LTP_10_2024.csv --taxdump taxdump.tar.gz --tree placement.rt.nwk --output gg2
 ```
 
 This writes `gg2.primary.tsv` and `gg2.secondary.tsv` for tax2tree, and keeps every
-stage in `gg2.duckdb`. `--gtdb-release 232` and `--ltp-release LTP_10_2024` download a
-release once into a cache instead. `miintax build --help` lists every option.
+stage in `gg2.duckdb`. miintax reads GTDB's metadata only: GTDB's `qc_failed` file, of
+genomes that failed GTDB's quality checks, isn't used. `--gtdb-release 232` and
+`--ltp-release LTP_10_2024` download a release once into a cache instead. `miintax build
+--help` lists every option.
 
 Before writing, a build checks that its outputs hold four invariants:
 - each label has exactly one parent, over both files;

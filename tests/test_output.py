@@ -384,6 +384,20 @@ def test_build_runs_every_stage_from_the_input_files(con, tmp_path):
     assert (tmp_path / "out.secondary.tsv").read_bytes() == BUILD_SECONDARY.encode()
 
 
+def test_a_genome_with_only_a_domain_is_neither_written_nor_searched(con, tmp_path):
+    """The tiny build's G000000004 has only a domain: it would tell tax2tree nothing,
+    and it has no label for an LTP record's name to agree with. So it gets no primary
+    line, and though it is AB000002's sister in the tree, AB000002's nearest genome is
+    G000000003, in the next clade out."""
+    build(con, **write_build_inputs(tmp_path))
+    ids = {row[0] for row in con.execute("SELECT id FROM taxonomy_primary").fetchall()}
+    assert ids == {"AB000001", "AB000002", "G000000001", "G000000003"}
+    nearest = con.execute(
+        "SELECT gtdb_id FROM nearest_genome WHERE id = 'AB000002'"
+    ).fetchone()[0]
+    assert nearest == "G000000003"
+
+
 def test_build_reads_releases_through_the_shortcuts(con, tmp_path, monkeypatch):
     """A GTDB or LTP release goes to its release shortcut, with the cache directory."""
     inputs = write_build_inputs(tmp_path)
@@ -391,7 +405,7 @@ def test_build_reads_releases_through_the_shortcuts(con, tmp_path, monkeypatch):
 
     def gtdb_release(con, release, cache_dir=None):
         calls.append(("gtdb", release, cache_dir))
-        load_gtdb(con, inputs["gtdb_metadata"], inputs["gtdb_qc_failed"])
+        load_gtdb(con, inputs["gtdb_metadata"])
 
     def ltp_release(con, release, cache_dir=None):
         calls.append(("ltp", release, cache_dir))
@@ -417,18 +431,13 @@ def test_build_reads_releases_through_the_shortcuts(con, tmp_path, monkeypatch):
     [
         ({"gtdb_metadata": ()}, "exactly one of gtdb_metadata and gtdb_release"),
         ({"gtdb_release": "232"}, "exactly one of gtdb_metadata and gtdb_release"),
-        (
-            {"gtdb_metadata": (), "gtdb_release": "232"},
-            "gtdb_qc_failed needs gtdb_metadata",
-        ),
         ({"ltp": None}, "exactly one of ltp and ltp_release"),
         ({"ltp_release": "LTP_10_2024"}, "exactly one of ltp and ltp_release"),
     ],
 )
 def test_build_needs_one_source_of_each(con, tmp_path, change, message):
     """GTDB comes from files or a release, and LTP from a file or a release: exactly
-    one of each, and qc_failed only with GTDB's files. Anything else raises before
-    any input is read."""
+    one of each. Anything else raises before any input is read."""
     inputs = write_build_inputs(tmp_path) | change
     with pytest.raises(ValueError, match=message):
         build(con, **inputs)

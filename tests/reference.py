@@ -8,7 +8,12 @@ from pathlib import Path
 import pytest
 
 from miintax.constants import RANKS
+from miintax.sources import g_accession
 from miintax.sql import literal
+
+# A GTDB taxonomy with no label below the domain, as GTDB writes one: 'd__Bacteria', or
+# with empty tags.
+_ONLY_A_DOMAIN = r"^d__[^;]+(;[pcofgs]__)*$"
 
 
 class ParityReference:
@@ -138,6 +143,21 @@ def pltax_final(path):
         FROM (SELECT accession_ltp AS id, lineage_greengenes2_struct AS s,
                      processing_messages[-1] AS msg
               FROM read_parquet({literal(path)}))"""
+
+
+def left_out(gtdb):
+    """SQL for the GTDB ids miintax leaves out by decision, and pltax kept: the genomes
+    in the qc_failed file of the GTDB release in directory gtdb, which miintax doesn't
+    read, and the metadata records in gtdb_raw, as load_gtdb creates it, with only a
+    domain. Read here without miintax's lineage parser. A qc_failed genome that is also
+    in the metadata isn't left out: its metadata line must still match."""
+    return f"""
+        (SELECT {g_accession('"Accession"')} AS id
+         FROM read_gtdb_qc_failed(source := {literal(gtdb)})
+         EXCEPT SELECT {g_accession("accession")} FROM gtdb_raw)
+        UNION
+        SELECT {g_accession("accession")} FROM gtdb_raw
+        WHERE regexp_matches(gtdb_taxonomy, {literal(_ONLY_A_DOMAIN)})"""
 
 
 def assert_same_rows(con, ours, theirs):

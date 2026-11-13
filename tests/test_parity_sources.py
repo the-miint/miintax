@@ -2,7 +2,7 @@
 reference inputs, and the reference tree and taxdump load."""
 
 import pytest
-from reference import assert_same_rows, from_pltax
+from reference import assert_same_rows, from_pltax, left_out
 
 from miintax.sources import load_gtdb, load_ltp, load_ncbi
 from miintax.sql import literal
@@ -12,19 +12,23 @@ pytestmark = pytest.mark.parity
 
 
 def test_gtdb_lineage_matches_pltax(con, parity_directory, parity_file):
-    """Every GTDB r232 record (qc_failed, ar53, bac120) gets pltax's G-id, corrected
-    lineage string and struct. The raw release files are read, as GTDB serves them,
-    rather than pltax's parquet caches of them."""
+    """Every GTDB r232 metadata record (ar53, bac120) gets pltax's G-id, lineage string
+    and struct. The raw release files are read, as GTDB serves them, rather than
+    pltax's parquet caches of them. pltax also kept qc_failed's 151,024 genomes, which
+    miintax doesn't read; the metadata has no record with only a domain."""
     release = str(parity_directory("../gtdb-r232"))
-    load_gtdb(con, [release], release)
+    load_gtdb(con, [release])
+    con.execute(f"CREATE TABLE left_out AS {left_out(release)}")
     theirs = parity_file("components/gtdb_lineage.parquet")
-    assert con.execute("SELECT count(*) FROM gtdb_lineage").fetchone()[0] == 1_052_365
+    assert con.execute("SELECT count(*) FROM gtdb_lineage").fetchone()[0] == 901_341
     assert_same_rows(
         con,
         "SELECT id, lineage, lin FROM gtdb_lineage",
         f"""SELECT accession_greengenes2, lineage_gtdb,
                    {from_pltax("lineage_gtdb_struct")}
-            FROM read_parquet({literal(theirs)})""",
+            FROM read_parquet({literal(theirs)})
+            WHERE accession_greengenes2 NOT IN
+                  (SELECT id FROM left_out WHERE id IS NOT NULL)""",
     )
 
 

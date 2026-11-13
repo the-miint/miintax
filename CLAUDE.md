@@ -50,7 +50,7 @@ MIINT_EXTENSION=~/ResearchWork/software/duckdb-miint/build/release/extension/mii
 # violate I1, so a build without --allow-violations exits 1 and writes no TSV.
 M=~/miniconda3/envs/miintax/bin/miintax
 $M build \
-  --gtdb-metadata ../gtdb-r232 --gtdb-qc-failed ../gtdb-r232 --ltp LTP_10_2024.csv \
+  --gtdb-metadata ../gtdb-r232 --ltp LTP_10_2024.csv \
   --taxdump ../taxdump.tar.gz --tree ../2026.04.01-placements/placement.rt.nwk \
   --output PREFIX --allow-violations
 $M check PREFIX --tree ../2026.04.01-placements/placement.rt.nwk   # the invariant report

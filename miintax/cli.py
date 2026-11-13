@@ -63,9 +63,6 @@ def _parser():
         ),
     )
     gtdb.add_argument(
-        "--gtdb-qc-failed", metavar="PATH", help="qc_failed, with --gtdb-metadata"
-    )
-    gtdb.add_argument(
         "--gtdb-release",
         metavar="R",
         help="GTDB release R's files (e.g. 232), downloaded once into the cache",
@@ -167,8 +164,6 @@ def _check_build(build_parser, args):
     outputs don't exist yet. Return the database path."""
     if bool(args.gtdb_metadata) == (args.gtdb_release is not None):
         build_parser.error("give exactly one of --gtdb-metadata and --gtdb-release")
-    if args.gtdb_qc_failed is not None and not args.gtdb_metadata:
-        build_parser.error("--gtdb-qc-failed needs --gtdb-metadata")
     if (args.ltp is None) == (args.ltp_release is None):
         build_parser.error("give exactly one of --ltp and --ltp-release")
     directory = os.path.dirname(args.output) or "."
@@ -200,7 +195,6 @@ def _build(build_parser, args):
                 con,
                 tree=args.tree,
                 gtdb_metadata=args.gtdb_metadata,
-                gtdb_qc_failed=args.gtdb_qc_failed,
                 gtdb_release=args.gtdb_release,
                 ltp=args.ltp,
                 ltp_release=args.ltp_release,

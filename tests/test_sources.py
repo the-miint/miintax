@@ -24,7 +24,7 @@ ARC = (
     "d__Archaea;p__Thermoproteota;c__Nitrososphaeria;o__Nitrososphaerales;"
     "f__Nitrosopumilaceae;g__Nitrosopumilus;s__Nitrosopumilus maritimus"
 )
-# Actinomycetia twice, to show that only the first is corrected.
+# Actinomycetia twice, which the metadata's lineage keeps as written.
 ACTINO = (
     "d__Bacteria;p__Actinomycetota;c__Actinomycetia;o__Actinomycetia_A;f__F;g__G;s__G s"
 )
@@ -53,8 +53,8 @@ def columns(con, query):
 )
 def test_g_accession(con, accession, expected):
     """The GG2 tree names a GTDB genome 'G' plus the nine digits of its assembly
-    accession, as pltax derived it; qc_failed's accessions lack the RS_/GB_ prefix but
-    give the same id. Without those digits there is no id."""
+    accession, as pltax derived it. An accession without the RS_/GB_ prefix, as in
+    GTDB's qc_failed file, gives the same id. Without those digits there is no id."""
     sql = f"SELECT {g_accession('x')} FROM (SELECT ?::VARCHAR AS x)"
     assert con.execute(sql, [accession]).fetchone()[0] == expected
 
@@ -63,9 +63,10 @@ def test_g_accession(con, accession, expected):
 
 
 def gtdb_files(tmp_path, bacteria=(("GB_GCA_000000003.1", ACTINO),)):
-    """qc_failed (with its own header style), ar53 and bac120 inputs, under GTDB's
-    file names: miint tells a metadata file's domain from its name."""
-    qc = write_tsv(
+    """The ar53 and bac120 metadata, under GTDB's file names: miint tells a metadata
+    file's domain from its name. Beside them, as in a GTDB release, is a qc_failed
+    file, which miintax doesn't read."""
+    write_tsv(
         tmp_path / "qc_failed_r232.tsv",
         ["Accession", "GTDB taxonomy", "NCBI species"],
         [["GCA_000000001.1", ACTINO, "s__G s"]],
@@ -74,40 +75,72 @@ def gtdb_files(tmp_path, bacteria=(("GB_GCA_000000003.1", ACTINO),)):
         tmp_path / "ar53_metadata_r232.tsv.gz", [("RS_GCF_000000002.1", ARC)]
     )
     bac120 = write_metadata(tmp_path / "bac120_metadata_r232.tsv.gz", bacteria)
-    return [str(bac120), str(ar53)], str(qc)
+    return [str(bac120), str(ar53)]
 
 
 def test_load_gtdb_unions_the_inputs_with_their_subsets(con, tmp_path):
-    """GTDB's records are qc_failed plus the archaeal and bacterial metadata. The subset
-    is 'failed' for qc_failed rows, and the domain for the others, so a later policy
-    for qc_failed's stale taxonomy can find them."""
-    metadata, qc_failed = gtdb_files(tmp_path)
-    load_gtdb(con, metadata, qc_failed)
+    """GTDB's records are the archaeal and bacterial metadata, and each row's subset is
+    its domain."""
+    load_gtdb(con, gtdb_files(tmp_path))
     assert sorted(rows(con, "SELECT accession, subset FROM gtdb_raw")) == [
         ("GB_GCA_000000003.1", "bacteria"),
-        ("GCA_000000001.1", "failed"),
         ("RS_GCF_000000002.1", "archaea"),
     ]
 
 
-def test_load_gtdb_without_qc_failed(con, tmp_path):
-    """qc_failed is optional."""
-    metadata, _ = gtdb_files(tmp_path)
+@pytest.mark.parametrize(
+    "lineage", ["d__Bacteria", "d__Bacteria;p__;c__;o__;f__;g__;s__"]
+)
+def test_a_record_with_only_a_domain_is_left_out_and_logged(
+    con, tmp_path, caplog, lineage
+):
+    """A GTDB record with only a domain, written bare or with empty tags, would tell
+    tax2tree nothing beyond the domain, and has no label for an LTP record's name to
+    agree with. It stays in gtdb_raw, as read, but not in gtdb_lineage, so no pass
+    and no output sees it; the number left out is logged."""
+    metadata = gtdb_files(
+        tmp_path,
+        bacteria=(("GB_GCA_000000003.1", ACTINO), ("RS_GCF_000000004.1", lineage)),
+    )
+    caplog.set_level(logging.INFO, logger="miintax")
     load_gtdb(con, metadata)
-    assert sorted(rows(con, "SELECT subset FROM gtdb_raw")) == [
-        ("archaea",),
-        ("bacteria",),
-    ]
+    raw = [row[0] for row in rows(con, "SELECT accession FROM gtdb_raw")]
+    assert "RS_GCF_000000004.1" in raw
+    ids = {row[0] for row in rows(con, "SELECT id FROM gtdb_lineage")}
+    assert ids == {"G000000002", "G000000003"}
+    assert "records with only a domain, left out: 1" in caplog.text
+
+
+def test_a_record_with_any_label_below_the_domain_is_kept(con, tmp_path):
+    """Only a record with no label below the domain is left out. One with an empty
+    phylum but a species, as qc_failed's Elulimicrobium humile had in r232, is kept: if
+    it is a tree tip, the gap in its line is I4's to report."""
+    lineage = "d__Bacteria;p__;c__;o__;f__;g__;s__Elulimicrobium humile"
+    load_gtdb(con, gtdb_files(tmp_path, bacteria=(("RS_GCF_000000004.1", lineage),)))
+    ids = {row[0] for row in rows(con, "SELECT id FROM gtdb_lineage")}
+    assert ids == {"G000000002", "G000000004"}
+
+
+def test_a_record_whose_labels_dont_parse_is_kept(con, tmp_path, caplog):
+    """GTDB gives this record a phylum and a class, but neither parses: a label with a
+    space fails the label pattern. It isn't a record with only a domain, so it is
+    kept, as before; leaving it out would count a parse failure as one."""
+    lineage = "d__Bacteria;p__Foo bar;c__Baz qux"
+    caplog.set_level(logging.INFO, logger="miintax")
+    load_gtdb(con, gtdb_files(tmp_path, bacteria=(("RS_GCF_000000004.1", lineage),)))
+    ids = {row[0] for row in rows(con, "SELECT id FROM gtdb_lineage")}
+    assert ids == {"G000000002", "G000000004"}
+    assert "records with only a domain, left out: 0" in caplog.text
 
 
 def test_an_unexpected_domain_raises(con, tmp_path):
     """A metadata row outside Archaea and Bacteria means the input is not what it
     claims to be; it is named rather than given a made-up subset."""
-    metadata, qc_failed = gtdb_files(
+    metadata = gtdb_files(
         tmp_path, bacteria=(("RS_GCF_000000004.1", "d__Viruses;p__X"),)
     )
     with pytest.raises(ValueError, match="RS_GCF_000000004.1"):
-        load_gtdb(con, metadata, qc_failed)
+        load_gtdb(con, metadata)
 
 
 def test_a_missing_column_raises(con, tmp_path):
@@ -131,13 +164,13 @@ def test_a_metadata_file_not_named_for_a_domain_raises(con, tmp_path):
 
 def test_a_release_directory_reads_like_its_files(con, tmp_path):
     """A directory holding one release's files, such as a copy of GTDB's release or
-    miint's cache of it, can be given for both the metadata and qc_failed. It gives the
-    same tables as the files given one by one."""
-    metadata, qc_failed = gtdb_files(tmp_path)
-    load_gtdb(con, [str(tmp_path)], str(tmp_path))
+    miint's cache of it, can be given for the metadata. It gives the same tables as the
+    files given one by one: the release's qc_failed file isn't read."""
+    metadata = gtdb_files(tmp_path)
+    load_gtdb(con, [str(tmp_path)])
     by_directory = sorted(rows(con, "SELECT * FROM gtdb_lineage"), key=str)
     with connect() as other:
-        load_gtdb(other, metadata, qc_failed)
+        load_gtdb(other, metadata)
         assert by_directory == sorted(
             rows(other, "SELECT * FROM gtdb_lineage"), key=str
         )
@@ -153,25 +186,10 @@ def test_an_html_page_given_as_metadata_raises(con, tmp_path):
         load_gtdb(con, [str(page)])
 
 
-def test_actinomycetia_is_corrected_once_and_only_in_qc_failed(con, tmp_path):
-    """qc_failed's taxonomy is older than the metadata's: pltax renamed the first
-    Actinomycetia there to Actinomycetes. gtdb_raw keeps the string as read."""
-    metadata, qc_failed = gtdb_files(tmp_path)
-    load_gtdb(con, metadata, qc_failed)
-    lineage = dict(rows(con, "SELECT accession, lineage FROM gtdb_lineage"))
-    assert lineage["GCA_000000001.1"] == ACTINO.replace(
-        "Actinomycetia", "Actinomycetes", 1
-    )
-    assert lineage["GB_GCA_000000003.1"] == ACTINO
-    raw = dict(rows(con, "SELECT accession, gtdb_taxonomy FROM gtdb_raw"))
-    assert raw["GCA_000000001.1"] == ACTINO
-
-
 def test_gtdb_lineage_has_ids_and_parsed_lineages(con, tmp_path):
     """gtdb_lineage is what the passes match against: the G-id, the accession and
     subset for provenance, the corrected lineage string, and its struct."""
-    metadata, qc_failed = gtdb_files(tmp_path)
-    load_gtdb(con, metadata, qc_failed)
+    load_gtdb(con, gtdb_files(tmp_path))
     assert columns(con, "SELECT * FROM gtdb_lineage") == [
         "id",
         "accession",
@@ -182,7 +200,6 @@ def test_gtdb_lineage_has_ids_and_parsed_lineages(con, tmp_path):
         "lin",
     ]
     lin = dict(rows(con, "SELECT id, lin FROM gtdb_lineage"))
-    assert lin["G000000001"]["class"] == "Actinomycetes"
     assert lin["G000000002"]["genus"] == "Nitrosopumilus"
     assert lin["G000000003"]["order"] == "Actinomycetia"
     assert lin["G000000003"]["order_poly"] == "A"
@@ -190,9 +207,7 @@ def test_gtdb_lineage_has_ids_and_parsed_lineages(con, tmp_path):
 
 def test_gtdb_keeps_each_genomes_ncbi_species_and_type_designation(con, tmp_path):
     """A genome's NCBI species taxid and its type designation link LTP records to their
-    type strains, so both are kept, the taxid as an integer like ncbi_names'. qc_failed
-    has neither column, and its rows get NULL: they are never type material."""
-    _, qc_failed = gtdb_files(tmp_path)
+    type strains, so both are kept, the taxid as an integer like ncbi_names'."""
     bac120 = write_tsv(
         tmp_path / "bac120_metadata_r232.tsv",
         [
@@ -203,14 +218,12 @@ def test_gtdb_keeps_each_genomes_ncbi_species_and_type_designation(con, tmp_path
         ],
         [["RS_GCF_000000004.1", BAC, "1423", "type strain of species"]],
     )
-    load_gtdb(con, [str(bac120)], qc_failed)
+    load_gtdb(con, [str(bac120)])
     kept = "ncbi_species_taxid, gtdb_type_designation_ncbi_taxa"
-    assert sorted(rows(con, f"SELECT id, {kept} FROM gtdb_lineage")) == [
-        ("G000000001", None, None),
+    assert rows(con, f"SELECT id, {kept} FROM gtdb_lineage") == [
         ("G000000004", 1423, "type strain of species"),
     ]
-    assert sorted(rows(con, f"SELECT accession, {kept} FROM gtdb_raw")) == [
-        ("GCA_000000001.1", None, None),
+    assert rows(con, f"SELECT accession, {kept} FROM gtdb_raw") == [
         ("RS_GCF_000000004.1", 1423, "type strain of species"),
     ]
 
@@ -236,22 +249,30 @@ def test_metadata_without_a_type_column_raises(con, tmp_path, missing):
 
 
 def test_duplicate_ids_raise(con, tmp_path):
-    """RS_ and GB_ versions of one assembly share a G-id, as would a genome in both
-    qc_failed and the metadata. pltax kept both rows and wrote two primary lines for
-    one tree tip. The load fails instead, naming the ids."""
-    metadata, qc_failed = gtdb_files(
+    """RS_ and GB_ versions of one assembly share a G-id. pltax kept both rows and
+    wrote two primary lines for one tree tip. The load fails instead, naming the
+    ids."""
+    metadata = gtdb_files(
         tmp_path, bacteria=(("GB_GCA_000000002.1", BAC), ("foo", BAC))
     )
     with pytest.raises(ValueError, match="gtdb_lineage: duplicate ids: G000000002"):
-        load_gtdb(con, metadata, qc_failed)
+        load_gtdb(con, metadata)
+
+
+def test_a_duplicate_id_raises_even_when_one_copy_has_only_a_domain(con, tmp_path):
+    """Two records for one assembly are an error in the input whatever they hold, so
+    the check sees every record, before those with only a domain are left out."""
+    metadata = gtdb_files(tmp_path, bacteria=(("GB_GCA_000000002.1", "d__Bacteria"),))
+    with pytest.raises(ValueError, match="gtdb_lineage: duplicate ids: G000000002"):
+        load_gtdb(con, metadata)
 
 
 def test_rows_without_an_id_are_kept_and_logged(con, tmp_path, caplog):
     """An accession without nine digits has no G-id, so it can't be a tree tip, but
     its lineage still counts when LTP records are matched by name, as in pltax."""
-    metadata, qc_failed = gtdb_files(tmp_path, bacteria=(("foo", BAC),))
+    metadata = gtdb_files(tmp_path, bacteria=(("foo", BAC),))
     caplog.set_level(logging.WARNING, logger="miintax")
-    load_gtdb(con, metadata, qc_failed)
+    load_gtdb(con, metadata)
     ids = [row[0] for row in rows(con, "SELECT id FROM gtdb_lineage")]
     assert ids.count(None) == 1
     assert "have no id" in caplog.text

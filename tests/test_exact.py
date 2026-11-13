@@ -81,11 +81,10 @@ def test_a_polyphyletic_label_is_not_matched_exactly(con):
 
 
 def test_a_label_with_two_parent_lineages_counts_both(con):
-    """GTDB can carry one species under two lineages (stale qc_failed records, such as
-    Agathobacter faecis under p__Bacillota_A and p__Bacillota). pltax kept an arbitrary
-    one; miintax keeps the one whose GG2 string sorts first and records that there
-    were 2."""
-    # pltax defect D1: changes in M9
+    """GTDB can carry one species under two lineages, as r226's stale qc_failed
+    records did (Agathobacter faecis under p__Bacillota_A and p__Bacillota). pltax kept
+    an arbitrary one; miintax keeps the one whose GG2 string sorts first and records
+    that there were 2."""
     tail = "c__Clostridia;o__Lachnospirales;f__Lachnospiraceae;g__Agathobacter"
     species = "s__Agathobacter faecis"
     result = run(
@@ -151,7 +150,7 @@ def test_synonyms_that_are_different_gtdb_taxa_count_both(con):
     genera. pltax picked one arbitrarily, which made 222 Pseudomonas records flip
     between runs; miintax picks the one whose GG2 string sorts first and records that
     there were 2."""
-    # pltax defect D3: changes in M9
+    # pltax defect D3: changes in M11
     result = run(
         con,
         [
