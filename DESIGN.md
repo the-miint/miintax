@@ -2937,11 +2937,12 @@ explained.*
 - **M10 qc_failed policy** (D1's source, D11; Q12, decided 2026-11-13): `qc_failed` is
   dropped, and a GTDB record with only a domain is neither written nor used as a
   nearest genome. **Done (2026-11-13);** see below.
-- **M11 Consensus parent for polyphyletic genera** (D2, D9). Decided: assign GTDB's
-  consensus parent lineage. From M9, it also takes D3 and D16 for the records without
-  a type genome. Their question is what the secondary file should say when the tree
-  contradicts LTP's genus: cutting the primary line alone leaves the secondary file
-  writing that genus back (§3.6).
+- **M11 Consensus parent and a consistent secondary file** (D2, D9; decided
+  2026-11-13): a record of a genus GTDB splits, which its names and the tree leave
+  above genus, takes GTDB's consensus parent; the secondary file takes GTDB's lineage
+  above the most specific LTP label GTDB uses, and keeps LTP's names below it. D3 and
+  D16 for the records without a type genome, which M9 moved here, are recorded for the
+  later correctness work. **Plan written;** see below.
 - **M12 Nearest-tip semantics** (D4, D5): **folded into M5b** (2026-11-10, Q18). The
   evidence is in §3.5.
 - **M13 Corrections and normalization** (D6, D7, D8, D14):
@@ -3688,6 +3689,275 @@ findings, each checked.
 
 No output changed on the reference inputs: r232's metadata has no record with only a
 domain either way.
+
+### M11: Consensus parent and a consistent secondary file
+
+*Status: plan approved 2026-11-13; the expected values below, measured in step 0,
+await approval. Plan: required.*
+
+- **Goal:** a plain build of the reference inputs passes its invariants, keeping LTP's
+  information. At M10 every reference build violates I1 for 24 labels, all through the
+  secondary file, so `miintax build` needs `--allow-violations` and no build can be a
+  release (D2, D9).
+- **Decided (2026-11-13):**
+  1. **The consensus parent (D2).** An LTP record of a genus GTDB splits, which its
+     names and the tree leave above genus, takes GTDB's consensus parent: the ranks
+     that all GTDB genomes of the genus share. It is part of the polyphyletic pass,
+     before the type-strain pass, so a type strain still comes first. Example: GTDB's
+     *Tumebacillus* and *Tumebacillus_A* both sit in o__Tumebacillales;
+     f__Tumebacillaceae, while LTP files the genus in f__Alicyclobacillaceae, where
+     the name match took it.
+  2. **The secondary file is a consistent taxonomic system with the primary (D9),**
+     and keeps LTP's information. In the user's words: "the secondary taxonomy should
+     obviously be a consistent taxonomic system with the primary", and "when LTP has a
+     species and/or genus name that is not in GTDB (which is plausible as there are a
+     lot of type strains without genomes), then we still need to make sure we retain
+     the information from LTP."
+  3. **D3 and D16 for the records without a type genome stay as they are,** recorded
+     for the later correctness work. M9 had moved them here.
+
+#### M11 plan
+
+##### Measured on M10's build of the reference inputs
+
+- **The secondary file** has 2,591 lines. It holds each LTP record whose final lineage
+  stops above species, with each missing rank filled with the base name from LTP's own
+  lineage. The final lineages stop at genus 1,952 times, family 502, order 82, class 42
+  and phylum 13. Of the labels filled above species, 226 sit under GTDB's own parent,
+  65 are GTDB labels under another parent, and 553 are new to GTDB.
+- **51 lines put a label GTDB uses under a parent GTDB doesn't give it:**
+  - the first such label is a family in 23 and a genus in 28;
+  - by the final lineage's method and rank: phylogenetic at class 23, exact at order 14,
+    exact at family 8, exact at class 3, ncbi_synonym at order 2, type_strain at
+    family 1;
+  - 47 of the 51 have a genus GTDB splits.
+
+  Leaving the 51 out would take I1 from 24 to 0, and lose their LTP names.
+
+##### The rules
+
+**The consensus parent (D2),** in the polyphyletic pass (`miintax/phylo.py`), as the
+last step of `name_assignment`:
+- **`genus_consensus(genus, rank, lin)`:** for each GTDB genus base name, the most
+  specific rank above genus at which all GTDB genomes with that base name, in every
+  piece, share one label, suffix included, as they do at every rank above it. `lin` is
+  their lineage cut below that rank. Both are NULL when the genomes don't share a
+  domain.
+  - On r232: 36,646 genera, 438 of them split. The split genera share a family 406
+    times, an order 17, a class 10, a phylum 2 and only a domain 3.
+- **It applies to** an LTP record whose name-and-tree lineage has no genus, and whose
+  LTP genus base name GTDB splits (`polyphyly` at genus).
+- **The record's lineage is compared with the consensus** at the ranks both have,
+  suffixes included:
+  - they agree, and the consensus is deeper: the lineage is **extended** to the
+    consensus;
+  - they conflict, and the lineage came from a name match (exact or ncbi_synonym) or
+    from nothing: it is **replaced** by the consensus;
+  - they conflict, and the lineage is a tree placement: it is kept. The tree is
+    evidence about this record; the consensus is only about its genus;
+  - otherwise, it is kept.
+- **Provenance:** an extended or replaced record gets method `consensus`, the
+  consensus rank, `n_alternatives` 1 (no choice is made among lineages) and no
+  `matched_gtdb_id`.
+
+**The secondary file (D9),** in `miintax/output.py`:
+- **It starts from today's line:** the final lineage, each missing rank filled with the
+  base name from LTP's own lineage.
+- **`gtdb_labels(rank, label, lin)`:** each label GTDB uses, at each rank, as a GG2
+  line writes it (with its suffix; at species, the genus and the epithet), with its
+  GTDB lineage cut below it. It is built from every GTDB record, where the secondary
+  file is built.
+  - On r232: 2 domains, 197 phyla, 645 classes, 2,351 orders, 6,747 families, 37,503
+    genera and 199,923 species.
+  - **No label has two lineages above it,** in r232. The anchor relies on this, so the
+    build checks it, and fails naming the labels if one has.
+- **The anchor** is the most specific filled rank whose label, as written, GTDB uses at
+  that rank.
+- **With an anchor,** the line is GTDB's lineage down to the anchor, suffixes included,
+  then LTP's names below it. Each label below the anchor is new to GTDB at its rank, so
+  a genus or species with no genome in GTDB keeps its LTP name.
+- **Without an anchor,** when every filled label is new to GTDB, the line is today's.
+- **The line is left out** when the anchor's GTDB lineage contradicts the record's own
+  primary line at a rank both have. LTP's name is then somewhere else in GTDB than the
+  evidence puts the record, and writing it would give that name two parents.
+- **Unchanged:** only complete lines, with all seven ranks, are written, and only for
+  tree tips.
+- **Logged:** the lines anchored, by the anchor's rank, and the lines left out.
+
+##### The expected result, measured with a prototype
+
+The prototype applies these rules by replacing miintax's own functions (in the
+scratch directory, not the repository) and builds the reference inputs.
+
+- **I1–I4 all hold,** so a plain build passes, and the reference inputs no longer need
+  `--allow-violations`.
+  - The consensus parent alone fixes 22 of the 24 labels.
+  - The anchor fixes `f__Bacillaceae`: 9 lines had it under LTP's o__Caryophanales.
+  - Leaving AF125581's line out fixes `g__Mycoplasma` (below).
+  - The anchor alone, without the consensus parent, also reaches I1 0, but leaves 9
+    lines out: AF125581, and 8 of the 9 records the consensus parent replaces.
+- **`miintax diff` against M10:**
+  ```
+  primary: 28,800 lines -> 28,800 lines; 0 added, 0 removed, 56 changed
+    changed by rank: order 23, family 33
+    changed LTP lines by method: exact -> consensus 40, phylogenetic -> consensus 14, ncbi_synonym -> consensus 2
+  secondary: 2,591 lines -> 2,590 lines; 0 added, 1 removed, 65 changed
+    changed by rank: order 32, family 33
+    changed LTP lines by method: exact -> consensus 40, phylogenetic -> consensus 14, phylogenetic -> phylogenetic 9, ncbi_synonym -> consensus 2
+  ```
+- **The consensus parent** applies to 792 records: 177 are extended, 19 replaced, one
+  conflicting placement is kept, and 595 are kept because the consensus is no deeper.
+  Of the 196 changed, 130 then take their type strain. One more keeps the consensus,
+  which agrees with its type genomes and goes deeper (name_deeper). So 66 records end
+  with method `consensus`, at family 62 and at class 4. The 56 tree tips among them are
+  all at family:
+  - **extended** (47 tips): an exact order match 28 times, a placement at class 14, an
+    exact class match 3, a synonym order match 2. Example: AB971838 (*Halobacillus*),
+    placed in c__Bacilli, becomes o__Bacillales; f__Halobacillaceae.
+  - **replaced** (9 tips), every one an exact family match through LTP's own family
+    label:
+    - AB245375, JX233496 and KP050358 (*Tumebacillus*): o__Alicyclobacillales;
+      f__Alicyclobacillaceae becomes o__Tumebacillales; f__Tumebacillaceae;
+    - Y14580 (*Ammoniphilus*): o__Paenibacillales; f__Paenibacillaceae becomes
+      o__Aneurinibacillales; f__RAOX-1;
+    - X75788 and AF104215 (*Caloramator*): f__Clostridiaceae becomes
+      f__Caloramatoraceae;
+    - AB298756 (*Anaerotignum*): f__Lachnospiraceae becomes f__Anaerotignaceae;
+    - HF558386 (*Hungatella*): o__Clostridiales; f__Clostridiaceae becomes
+      o__Lachnospirales; f__Lachnospiraceae;
+    - Y16716 (*Natronincola*): o__Clostridiales; f__Clostridiaceae becomes
+      o__Peptostreptococcales; f__Natronincolaceae.
+  - **the kept placement:** KY462210 (*Metabacillus*), placed in f__Bacillaceae_H where
+    the consensus is f__Bacillaceae. Its type strain decides it.
+  - **The type-strain pass doesn't change:** no record's outcome or tree conflict
+    moves (used 16,962, name_deeper 120, contradicted 15).
+- **The secondary file:** 2,590 lines. 65 are anchored at species (none changes), 264
+  at genus (5 change) and 5 at family (4 change); 2,256 have no anchor.
+  - **The 9 lines the anchor changes** are LTP records in Bacillaceae whose final
+    lineage stops at class. LTP files Bacillaceae under Caryophanales, GTDB under
+    Bacillales, so o__Caryophanales becomes o__Bacillales, and LTP's genus and species
+    stay. Anchored at family: EU281853 (*Alkalilactibacillus ikkensis*), KC404830,
+    KF933847 and KY427816, whose genera GTDB lacks. Anchored at g__Bacillus: AM503357
+    (*Bacillus isabeliae*), DQ465405, LC036257, MH454613 and Z26939.
+  - **The other 56 changed lines** are the records the consensus parent changes.
+  - **One line is left out:** AF125581, *Mycoplasma arginini*. Its type strain puts it
+    in f__Metamycoplasmataceae (type_strain at family), and GTDB's g__Mycoplasma, the
+    label LTP's genus writes, is in f__Mycoplasmataceae. Its line would have put
+    g__Mycoplasma under two families. The plan expected no line left out once the
+    consensus parent applied; this record isn't one it changes, since its name match
+    agrees with its genus's consensus, o__Mycoplasmatales.
+- **Parity** (§5.3):
+  - *P* grows from 547 to 671: the 124 records outside *A* whose name-and-tree lineage
+    the consensus parent changes. The polyphyletic pass now includes the consensus
+    parent, and `test_parity_phylo` explains each difference.
+  - *A* (350), *T* (2,907) and *Q* (151,024) don't change, and *U* ⊆ *A* still holds.
+  - Every line the anchor changes, and AF125581, is in *P*, so the parity test can't see
+    the anchor; its unit tests and I1 pin it.
+
+##### The conflicting build
+
+`tests/input_files.write_conflict_inputs`, which the CLI and invariant tests use for a
+build that violates I1, no longer violates it: its record AB000009, filed by LTP in
+Bacillaceae under Caryophanales, matches only o__Caryophanales, and GTDB's
+f__Bacillaceae is under o__Bacillales, so its secondary line is left out. That case
+becomes a unit test of the rule.
+
+The proposed replacement violates I1 the way the rules still allow: **LTP files one
+genus under two families, and GTDB lacks the genus,** so nothing anchors it. LTP
+10_2024 files 12 genera under two families, *Spirosoma* under Spirosomaceae and
+Spirosomataceae among them, though GTDB has each of those 12.
+- GTDB: G000000001 (*Bacillus subtilis*, o__Bacillales; f__Bacillaceae) and
+  G000000003 (*Planococcus citreus*, o__Caryophanales; f__Planococcaceae).
+- LTP: AB000009 *Quasibacillus rarus* in Bacillales; Bacillaceae, and AB000010
+  *Quasibacillus alter* in Caryophanales; Planococcaceae. Each matches its family
+  exactly.
+- Tree: `((G000000001:0.1,AB000009:0.1):0.1,(AB000010:0.1,G000000003:0.1):0.1)root;`
+- Measured with the prototype:
+  ```
+  CONFLICT_PRIMARY
+  AB000009	d__Bacteria; p__Bacillota; c__Bacilli; o__Bacillales; f__Bacillaceae; g__; s__
+  G000000001	d__Bacteria; p__Bacillota; c__Bacilli; o__Bacillales; f__Bacillaceae; g__Bacillus; s__Bacillus subtilis
+  AB000010	d__Bacteria; p__Bacillota; c__Bacilli; o__Caryophanales; f__Planococcaceae; g__; s__
+  G000000003	d__Bacteria; p__Bacillota; c__Bacilli; o__Caryophanales; f__Planococcaceae; g__Planococcus; s__Planococcus citreus
+  CONFLICT_SECONDARY
+  AB000009	d__Bacteria; p__Bacillota; c__Bacilli; o__Bacillales; f__Bacillaceae; g__Quasibacillus; s__Quasibacillus rarus
+  AB000010	d__Bacteria; p__Bacillota; c__Bacilli; o__Caryophanales; f__Planococcaceae; g__Quasibacillus; s__Quasibacillus alter
+  ```
+  The violation: I1, `g__Quasibacillus`, `f__Bacillaceae (secondary 1); f__Planococcaceae
+  (secondary 1)`.
+
+##### Tests
+
+- **New:**
+  - `test_phylo`: the consensus parent extends a name match; replaces a conflicting
+    name match, and a record with no match; extends an agreeing placement; keeps a
+    conflicting placement; leaves alone a record with a genus, and one whose genus GTDB
+    doesn't split; `genus_consensus`'s rank, including a genus whose pieces share only
+    an order; and the provenance of a consensus row.
+  - `test_typestrain`: a used type strain still comes before the consensus parent.
+  - `test_output`: the anchor at genus and at family; no anchor, giving today's line;
+    GTDB's suffixes above the anchor; LTP's names below it, for a genus with no genome;
+    a line left out (the old conflicting build's AB000009) beside one corrected (its
+    lineage stopping at class); the check that no GTDB label has two lineages above it;
+    the logging.
+- **Expected values that change** (permission asked with this plan):
+  - **The conflicting build** (`tests/input_files.py`), replaced as above.
+    - `test_cli`: the violation becomes `g__Quasibacillus` (genus 1), with
+      CONFLICT_PRIMARY and CONFLICT_SECONDARY above. `check` reports
+      `violated by 1 label (genus 1)` and
+      `  g__Quasibacillus: f__Bacillaceae (secondary 1); f__Planococcaceae (secondary 1)`.
+      The diff from the tiny build: `secondary: 1 line -> 2 lines; 2 added, 1 removed,
+      0 changed` (was 1 added), and 9 detail lines (was 8). The primary summary and
+      G000000003's changed line stay.
+    - `test_invariants`: the violation `("I1", None, None, "g__Quasibacillus",
+      "f__Bacillaceae (secondary 1); f__Planococcaceae (secondary 1)")`, and the warning
+      `I1 each label has one parent: violated by 1 label (genus 1)`.
+  - **`test_parity_build`:**
+    - sizes (350, 671, 2,907, 151,024) for *A*, *P*, *T*, *Q* (*P* was 547);
+    - primary `(28,800, 29,625, 2,800, 3,625, 26,000, 0, 0, 0, True)` (was 2,777,
+      3,602, 26,023 in the middle);
+    - secondary `(2,590, 4,897, 331, 2,638, 2,259, 0, 0, 0, True)` (was 2,591, 309,
+      2,615, 2,282); the docstring's 2,306 lines fewer than ref1's becomes 2,307;
+    - by method: exact 2,491, ncbi_synonym 129, phylogenetic 634, consensus 66 (was
+      2,541, 131, 648 and none); type_strain 16,962 and none 4 stay;
+    - the fixture writes its files without `allow_violations`.
+  - **`test_parity_invariants`:** the reference build's baseline becomes "every
+    invariant holds": I1 0, and its files are written without `allow_violations`. The
+    assertions on the 24 labels, `within` (11, 0) and `f__Bacillaceae`'s detail go.
+    ref1's baseline doesn't change.
+  - **`test_parity_phylo`:**
+    - a new category, the consensus parent: 201;
+    - same 19,268 (was 19,392); the tree conflicts with the name 431 (was 481); placed
+      at another rank 44 (was 71). Placed in another piece (10) and the tree replaces a
+      genus synonym (17) stay. 77 of the 201 were in the two categories that shrink:
+      pltax placed them, and miintax's placement or name match is now extended or
+      replaced. The other 124 matched pltax before;
+    - by method in `name_assignment`: exact 17,048, ncbi_synonym 1,224, phylogenetic
+      1,809, consensus 201 (was 17,212, 1,234, 1,836); none 4 stays. On pltax's tables
+      the consensus parent extends 145 exact matches, 10 synonym matches and 27
+      placements, and replaces 19 exact matches;
+    - the per-rank and type-strain agreement tests don't change: they read
+      `phylo_candidates` and `phylo_assignment`.
+  - **Unchanged:** the tiny build, `test_parity_exact`, `test_parity_lineage` and
+    `test_parity_sources`. With the prototype installed, exactly these 11 tests fail
+    and the other 328 pass.
+- **Refactor:**
+  - DESIGN.md: the result, the tables, the provenance method `consensus`, §4.6, §5.3,
+    §5.4, D2 and D9 fixed, D3 and D16 recorded for the later correctness work.
+  - CLAUDE.md and README: builds no longer need `--allow-violations`.
+  - `test_exact`'s tag `# pltax defect D3: changes in M11` needs new wording, since D3
+    for the records without a type genome is now recorded for later; the user words it.
+  - Mutation checks: each branch of the consensus rule, the anchor's rank, GTDB's
+    suffixes against LTP's base names, the left-out condition and the uniqueness check.
+- **Exit:** the invariant report, and `miintax diff` against M10, with every changed line
+  explained, as above.
+
+##### Process
+
+Red, green and refactor, one commit each, stopping after each; `/code-review medium`;
+the user's review; the squash into `M11: Consensus parent and a consistent secondary
+file`, keeping this plan's commit separate; `main` fast-forwarded; then ask about
+pushing.
 
 ### M14: Move reusable pieces into duckdb-miint
 
