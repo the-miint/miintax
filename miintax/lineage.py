@@ -181,6 +181,17 @@ def scrub_below(lin, rank):
     )
 
 
+def conflicts(a, b):
+    """SQL true when structs a and b both have some rank and differ there, in its base
+    label or its suffix: one lineage puts the record where the other doesn't."""
+    return " OR ".join(
+        f"({_get(a, r)} IS NOT NULL AND {_get(b, r)} IS NOT NULL "
+        f"AND ({_get(a, r)} <> {_get(b, r)} "
+        f"OR {_get(a, POLY[r])} IS DISTINCT FROM {_get(b, POLY[r])}))"
+        for r in RANKS
+    )
+
+
 def at_rank(rank, value):
     """SQL for value(r), for the rank r named by the SQL expression rank: NULL when
     rank is NULL or names no rank."""
@@ -188,9 +199,36 @@ def at_rank(rank, value):
     return f"CASE {rank} {cases} END"
 
 
-def each_rank(select):
-    """The UNION ALL of the queries select(rank), one for each rank."""
-    return " UNION ALL ".join(select(rank) for rank in RANKS)
+def each_rank(select, ranks=RANKS):
+    """The UNION ALL of the queries select(rank), one for each rank of ranks."""
+    return " UNION ALL ".join(select(rank) for rank in ranks)
+
+
+def shared_rank(source, key, ranks=RANKS):
+    """SQL for (key, rank): for each key of source, a table or CTE with columns key and
+    lin, the most specific rank of ranks at which all the key's lineages have a label
+    and are one lineage cut there, as they then are at every rank above; NULL when they
+    share no rank. ranks runs from domain down."""
+    if list(ranks) != list(RANKS[: len(ranks)]):
+        raise ValueError(f"ranks must run from domain down: {ranks}")
+
+    def select(rank):
+        return (
+            f"SELECT {key}, {literal(rank)} AS rank, "
+            f"count(DISTINCT {scrub_below('lin', rank)}) = 1 "
+            f"AND bool_and(lin[{literal(rank)}] IS NOT NULL) AS shared "
+            f"FROM {source} GROUP BY {key}"
+        )
+
+    # The rank before the most general one not shared; the last rank if all are.
+    depth = (
+        f"coalesce(min(list_position({RANK_LIST}, rank)) FILTER (NOT shared), "
+        f"{len(ranks) + 1}) - 1"
+    )
+    return (
+        f"SELECT {key}, {RANK_LIST}[nullif({depth}, 0)] AS rank "
+        f"FROM ({each_rank(select, ranks)}) GROUP BY {key}"
+    )
 
 
 def build_polyphyly(con, source, target):

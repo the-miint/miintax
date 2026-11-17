@@ -2,12 +2,27 @@
 
 taxonomy_primary holds every tree tip that is an LTP record or a GTDB genome: an LTP
 record with its final lineage, a genome with its own. taxonomy_secondary holds the LTP
-records whose final lineage stops above species, each missing rank filled with the base
-name from LTP's own lineage, and keeps those this completes; a filled rank gets no
-suffix. Both are restricted to tree tips, and have miint's lineage columns (domain to
+records whose final lineage stops above species, completed from LTP's own lineage, as
+one taxonomy with the primary file's:
+- each missing rank is filled with the base name from LTP's own lineage, without a
+  suffix;
+- where a filled label, as written, is one GTDB uses at its rank, the most specific
+  such label is the anchor: the line takes GTDB's lineage down to it, suffixes
+  included, and LTP's names below it, which GTDB doesn't use. So a label GTDB uses
+  keeps the one parent GTDB gives it, and a genus or species GTDB has no genome of
+  keeps its LTP name;
+- a filled genus that GTDB has only in suffixed pieces (gK_A and gK_B, but no gK)
+  takes the one piece whose GTDB lineage the record's final lineage doesn't
+  contradict: the piece is the anchor, and the species is written with it (gK_A sN).
+  Where the lineage allows several pieces, or none, nothing says which piece the
+  record is in, and the genus keeps its LTP name;
+- a line whose anchor's GTDB lineage contradicts the record's final lineage is left
+  out: LTP's label is somewhere else in GTDB than the evidence puts the record;
+- only the lines this completes are kept.
+Both tables are restricted to tree tips, and have miint's lineage columns (domain to
 species as bare names, GTDB suffixes kept, the species as a binomial; strain always
 NULL), plus id and the GG2 lineage string. provenance says how each primary record got
-its lineage.
+its lineage. gtdb_labels and secondary_fill are kept for inspection.
 
 The files are <prefix>.primary.tsv and <prefix>.secondary.tsv: one 'id<TAB>lineage'
 line per row, no header, sorted by lineage and then by id. This is the format pltax
@@ -20,9 +35,18 @@ import logging
 
 import duckdb
 
-from miintax.constants import RANKS
+from miintax.constants import GENUS, RANKS, TAGS
 from miintax.invariants import check_invariants, check_lines, enforce_invariants
-from miintax.lineage import POLY, bare_names, format_gg2
+from miintax.lineage import (
+    POLY,
+    RANK_LIST,
+    at_rank,
+    bare_names,
+    conflicts,
+    each_rank,
+    format_gg2,
+    scrub_below,
+)
 from miintax.sql import identifier, literal, sample
 
 log = logging.getLogger(__name__)
@@ -62,10 +86,129 @@ def _any_rank_null(lin):
     return " OR ".join(f"({lin})[{literal(rank)}] IS NULL" for rank in RANKS)
 
 
+def _build_gtdb_labels(con):
+    """gtdb_labels(rank, label, lin): each label GTDB uses at each rank, as a GG2 line
+    writes it without the tag (the suffix kept; at species, genus and epithet), and its
+    GTDB lineage cut below it. Raise ValueError, naming the labels, if GTDB gives a
+    label more than one lineage above it: the anchor relies on there being one."""
+    names = bare_names("lin")
+
+    def select(rank):
+        return (
+            f"SELECT {literal(rank)} AS rank, {names[rank]} AS label, "
+            f"{scrub_below('lin', rank)} AS lin FROM gtdb_lineage"
+        )
+
+    con.execute(
+        f"""CREATE TABLE gtdb_labels AS
+        SELECT DISTINCT rank, label, lin FROM ({each_rank(select)})
+        WHERE label IS NOT NULL"""
+    )
+    tag = at_rank("rank", lambda r: literal(TAGS[r]))
+    repeated = sample(
+        con,
+        f"""SELECT {tag} || label AS label FROM gtdb_labels
+        GROUP BY rank, label HAVING count(*) > 1 ORDER BY label""",
+    )
+    if repeated:
+        raise ValueError(
+            "GTDB gives these labels more than one lineage above them, so the "
+            f"secondary file can't take GTDB's lineage for them: {repeated}"
+        )
+
+
+def _anchored(anchor):
+    """Struct n.lin, GTDB's lineage for the anchor, down to rank anchor, suffixes
+    included; then struct f.lin, the filled line, below it."""
+    above = RANKS[: RANKS.index(anchor) + 1]
+    fields = [
+        f"{literal(name)}: {'n' if rank in above else 'f'}.lin[{literal(name)}]"
+        for rank in RANKS
+        for name in (rank, POLY[rank])
+    ]
+    return "{" + ", ".join(fields) + "}"
+
+
+def _only_in_pieces(genus):
+    """SQL true when GTDB has genus, a base name, only in suffixed pieces: it uses
+    gK_A or gK_B as a genus label, but not gK. genus must name its table: inside, an
+    unqualified lin is gtdb_labels' own."""
+    rank = literal(GENUS)
+    return (
+        f"NOT EXISTS (SELECT 1 FROM gtdb_labels w "
+        f"WHERE w.rank = {rank} AND w.label = {genus}) "
+        f"AND EXISTS (SELECT 1 FROM gtdb_labels w "
+        f"WHERE w.rank = {rank} AND w.lin[{rank}] = {genus})"
+    )
+
+
+def _build_secondary_fill(con):
+    """secondary_fill(id, lin, anchor, piece, in_pieces, left_out): each LTP record
+    whose final lineage lacks a rank, its line completed from LTP and anchored to GTDB
+    as the module docstring says, the anchor's rank (NULL without one), whether the
+    anchor is the one piece of a split genus that the final lineage allows, whether the
+    genus is filled from LTP and GTDB has it only in suffixed pieces, and whether the
+    line is left out because the anchor's GTDB lineage contradicts the final
+    lineage."""
+    names = bare_names("lin")
+    genus = literal(GENUS)
+
+    def select(rank):
+        return (
+            f"SELECT id, {literal(rank)} AS rank, {names[rank]} AS label "
+            f"FROM filled WHERE final[{literal(rank)}] IS NULL"
+        )
+
+    con.execute(
+        f"""CREATE TABLE secondary_fill AS
+        WITH completed AS (
+            SELECT a.id, a.lin AS final, {_filled("a.lin", "l.lin")} AS lin
+            FROM ltp_assignment a JOIN ltp_lineage l ON l.id = a.id
+            WHERE {_any_rank_null("a.lin")}
+        ),
+        filled AS (
+            SELECT c.*,
+                   c.final[{genus}] IS NULL
+                   AND {_only_in_pieces(f"c.lin[{genus}]")} AS in_pieces
+            FROM completed c
+        ),
+        labelled AS ({each_rank(select)}),
+        written AS (
+            SELECT x.id, x.rank, g.lin, false AS piece
+            FROM labelled x
+            JOIN gtdb_labels g ON g.rank = x.rank AND g.label = x.label
+        ),
+        pieces AS (
+            SELECT f.id, {genus} AS rank, any_value(g.lin) AS lin, true AS piece
+            FROM filled f
+            JOIN gtdb_labels g ON g.rank = {genus} AND g.lin[{genus}] = f.lin[{genus}]
+            WHERE f.in_pieces
+              AND NOT coalesce({conflicts("f.final", "g.lin")}, false)
+            GROUP BY f.id
+            HAVING count(*) = 1
+        ),
+        anchors AS (
+            SELECT * FROM (SELECT * FROM written UNION ALL SELECT * FROM pieces)
+            QUALIFY row_number() OVER (
+                PARTITION BY id ORDER BY list_position({RANK_LIST}, rank) DESC
+            ) = 1
+        )
+        SELECT f.id,
+               CASE WHEN n.id IS NULL THEN f.lin
+                    ELSE {at_rank("n.rank", _anchored)} END AS lin,
+               n.rank AS anchor,
+               coalesce(n.piece, false) AS piece,
+               f.in_pieces,
+               coalesce({conflicts("f.final", "n.lin")}, false) AS left_out
+        FROM filled f LEFT JOIN anchors n USING (id)"""
+    )
+
+
 def build_outputs(con):
     """Create taxonomy_primary, taxonomy_secondary and provenance from ltp_assignment,
-    gtdb_lineage, ltp_lineage and tree; the view lines(file, id, lineage) of the two
-    tables; and invariant_violations, checking the invariants on lines."""
+    gtdb_lineage, ltp_lineage and tree, with gtdb_labels and secondary_fill; the view
+    lines(file, id, lineage) of the two tables; and invariant_violations, checking the
+    invariants on lines."""
     con.execute(
         f"""CREATE TABLE taxonomy_primary AS
         WITH records AS (
@@ -75,15 +218,12 @@ def build_outputs(con):
         )
         SELECT id, {_taxonomy("lin")} FROM records WHERE id IN ({_TIPS})"""
     )
+    _build_gtdb_labels(con)
+    _build_secondary_fill(con)
     con.execute(
         f"""CREATE TABLE taxonomy_secondary AS
-        WITH filled AS (
-            SELECT a.id, {_filled("a.lin", "l.lin")} AS lin
-            FROM ltp_assignment a JOIN ltp_lineage l ON l.id = a.id
-            WHERE {_any_rank_null("a.lin")}
-        )
-        SELECT id, {_taxonomy("lin")} FROM filled
-        WHERE NOT ({_any_rank_null("lin")}) AND id IN ({_TIPS})"""
+        SELECT id, {_taxonomy("lin")} FROM secondary_fill
+        WHERE NOT left_out AND NOT ({_any_rank_null("lin")}) AND id IN ({_TIPS})"""
     )
     con.execute(
         """CREATE TABLE provenance AS
@@ -105,13 +245,47 @@ def build_outputs(con):
 
 
 def _log_outputs(con):
-    """Log the records in each taxonomy table, by source."""
+    """Log the records in each taxonomy table, by source; the secondary lines anchored
+    to a GTDB label, by the anchor's rank, most specific first; of the secondary lines
+    whose genus GTDB has only in suffixed pieces, those that take the one piece their
+    lineage allows and those that keep LTP's plain name; and the lines left out of the
+    secondary file that would otherwise be written."""
     for source, n in con.execute(
         "SELECT source, count(*) FROM provenance GROUP BY source ORDER BY source"
     ).fetchall():
         log.info("taxonomy_primary: %d %s records", n, source)
     n = con.execute("SELECT count(*) FROM taxonomy_secondary").fetchone()[0]
     log.info("taxonomy_secondary: %d LTP records", n)
+    for rank, n in con.execute(
+        f"""SELECT anchor, count(*) FROM secondary_fill
+        WHERE anchor IS NOT NULL AND id IN (SELECT id FROM taxonomy_secondary)
+        GROUP BY anchor ORDER BY list_position({RANK_LIST}, anchor) DESC"""
+    ).fetchall():
+        log.info(
+            "taxonomy_secondary: lines anchored to a GTDB label at %s: %d", rank, n
+        )
+    taken, kept = con.execute(
+        """SELECT count(*) FILTER (piece), count(*) FILTER (in_pieces AND NOT piece)
+        FROM secondary_fill WHERE id IN (SELECT id FROM taxonomy_secondary)"""
+    ).fetchone()
+    log.info(
+        "taxonomy_secondary: lines whose genus takes the one GTDB piece their lineage "
+        "allows: %d",
+        taken,
+    )
+    log.info(
+        "taxonomy_secondary: lines keeping an LTP genus GTDB has only in pieces: %d",
+        kept,
+    )
+    left_out = con.execute(
+        f"""SELECT count(*) FROM secondary_fill
+        WHERE left_out AND NOT ({_any_rank_null("lin")}) AND id IN ({_TIPS})"""
+    ).fetchone()[0]
+    log.info(
+        "taxonomy_secondary: lines left out, GTDB placing their LTP label "
+        "elsewhere: %d",
+        left_out,
+    )
 
 
 def _check_writable(con, table, path):

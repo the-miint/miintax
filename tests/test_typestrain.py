@@ -315,3 +315,30 @@ def test_a_record_without_a_type_genome_keeps_its_names(con, tmp_path):
     assert result["L2"] == L1_NAMES
     assert set(result) == {"L1", "L2"}
     assert set(type_strains(con)) == {"L1"}
+
+
+def test_a_type_strain_comes_before_the_consensus_parent(con, tmp_path):
+    """GTDB splits L1's genus, gA, into pieces in oT; fT, so its names and the tree give
+    it that consensus parent. But GTDB has L1's type strain, T1, in oV; fV; gV: GTDB
+    has moved the species out of gA. The type strain is about the organism itself, and
+    the consensus only about the genus the name gives it, so L1 takes T1's lineage."""
+    result = run(
+        con,
+        tmp_path,
+        "((L1:0.1,T1:0.1):0.1,(G1:0.1,G2:0.1):0.1)root;",
+        [
+            ("G1", "dA;pA;cA;oT;fT;gA_A;gA_A sX"),
+            ("G2", "dA;pA;cA;oT;fT;gA_B;gA_B sY"),
+            ("T1", "dA;pA;cA;oV;fV;gV;gV sA"),
+        ],
+        {"T1": (1, SPECIES)},
+        ltp=[("L1", "dA;pA;cA;oQ;fQ;gA;gA sA")],
+    )
+    assert result == {
+        "L1": ("species", "type_strain", lin("dA;pA;cA;oV;fV;gV;gV sA"), 1, "T1"),
+    }
+    names = con.execute(
+        "SELECT rank, method, lin FROM name_assignment WHERE id = 'L1'"
+    ).fetchone()
+    assert names == ("family", "consensus", lin("dA;pA;cA;oT;fT"))
+    assert type_strains(con)["L1"][-1] == "used"

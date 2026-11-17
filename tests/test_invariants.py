@@ -286,9 +286,9 @@ def test_a_build_checks_its_own_lines(con, tmp_path):
 
 
 def test_a_build_that_violates_an_invariant_writes_no_file(con, tmp_path):
-    """The conflicting build's secondary file puts f__Bacillaceae under
-    o__Caryophanales, while the primary file has it under o__Bacillales. The build
-    keeps the violation in invariant_violations, and writing fails before either file
+    """The conflicting build's secondary file puts g__Quasibacillus, a genus GTDB
+    lacks, under f__Bacillaceae for one record and f__Planococcaceae for another, as
+    LTP files them. The build keeps the violation in invariant_violations, and writing fails before either file
     is written, saying where to look and how to write them anyway."""
     build(con, **write_conflict_inputs(tmp_path))
     assert violations(con) == [
@@ -296,8 +296,8 @@ def test_a_build_that_violates_an_invariant_writes_no_file(con, tmp_path):
             "I1",
             None,
             None,
-            "f__Bacillaceae",
-            "o__Bacillales (primary 1); o__Caryophanales (secondary 1)",
+            "g__Quasibacillus",
+            "f__Bacillaceae (secondary 1); f__Planococcaceae (secondary 1)",
         ),
     ]
     assert issubclass(InvariantViolations, ValueError)
@@ -324,5 +324,5 @@ def test_allow_violations_writes_the_files_and_logs_each_invariant(
     assert (tmp_path / "out.secondary.tsv").read_bytes() == CONFLICT_SECONDARY.encode()
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert warnings == [
-        "I1 each label has one parent: violated by 1 label (family 1)",
+        "I1 each label has one parent: violated by 1 label (genus 1)",
     ]

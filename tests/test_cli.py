@@ -214,8 +214,8 @@ def test_a_miint_that_fails_to_load_leaves_no_database(inputs, tmp_path, capsys)
 
 
 def test_a_build_that_violates_an_invariant_writes_no_file(conflict, tmp_path, capsys):
-    """The conflicting build's files would put f__Bacillaceae under two orders. The
-    build exits 1, writes neither file, and says which invariant failed and how to
+    """The conflicting build's files would put g__Quasibacillus under two families.
+    The build exits 1, writes neither file, and says which invariant failed and how to
     write the files anyway. Every stage was built, so the database keeps them all, and
     the violations; the message says so, rather than that it stopped early."""
     assert main(arguments(conflict, tmp_path / "out")) == 1
@@ -231,7 +231,7 @@ def test_a_build_that_violates_an_invariant_writes_no_file(conflict, tmp_path, c
     assert not list(tmp_path.glob("out.*.tsv"))
     with duckdb.connect(str(tmp_path / "out.duckdb"), read_only=True) as con:
         rows = con.execute("SELECT invariant, label FROM invariant_violations")
-        assert rows.fetchall() == [("I1", "f__Bacillaceae")]
+        assert rows.fetchall() == [("I1", "g__Quasibacillus")]
 
 
 def test_allow_violations_writes_the_files(conflict, tmp_path):
@@ -270,14 +270,15 @@ def test_check_exits_1_and_reports_each_violation(conflict, tmp_path, capsys):
     argv = ["check", str(out), "--tree", conflict["tree"], "--details", str(details)]
     assert main(argv) == 1
     assert capsys.readouterr().out.splitlines()[:3] == [
-        "I1 each label has one parent: violated by 1 label (family 1)",
-        "  f__Bacillaceae: o__Bacillales (primary 1); o__Caryophanales (secondary 1)",
+        "I1 each label has one parent: violated by 1 label (genus 1)",
+        "  g__Quasibacillus: f__Bacillaceae (secondary 1); "
+        "f__Planococcaceae (secondary 1)",
         "I2 each id appears once per file: holds",
     ]
     assert details.read_text() == (
         "invariant\tfile\tid\tlabel\tdetail\n"
-        "I1\t\t\tf__Bacillaceae\t"
-        "o__Bacillales (primary 1); o__Caryophanales (secondary 1)\n"
+        "I1\t\t\tg__Quasibacillus\t"
+        "f__Bacillaceae (secondary 1); f__Planococcaceae (secondary 1)\n"
     )
 
 
@@ -331,7 +332,8 @@ def test_diff_of_two_builds_from_the_same_inputs_exits_0(inputs, tmp_path, capsy
 
 def test_diff_exits_1_and_reports_the_changes(inputs, conflict, tmp_path, capsys):
     """Between the tiny build, kept without a database, and the conflicting one, two
-    records leave each file and two arrive, and G000000003 gains a class.
+    LTP records leave the primary file and two arrive, one leaves the secondary file and
+    two arrive, and G000000003 gains a class.
     --details writes every change as a TSV with a header."""
     a, b = tmp_path / "a", tmp_path / "b"
     assert main(arguments(inputs, a, "--database", ":memory:")) == 0
@@ -344,11 +346,11 @@ def test_diff_exits_1_and_reports_the_changes(inputs, conflict, tmp_path, capsys
         f"new: {b} (provenance: {b}.duckdb)\n"
         "primary: 4 lines -> 4 lines; 2 added, 2 removed, 1 changed\n"
         "  changed by rank: class 1\n"
-        "secondary: 1 line -> 1 line; 1 added, 1 removed, 0 changed\n"
+        "secondary: 1 line -> 2 lines; 2 added, 1 removed, 0 changed\n"
     )
     lines = details.read_text().splitlines()
     assert lines[0] == DIFF_COLUMNS
-    assert len(lines) == 8
+    assert len(lines) == 9
     assert (
         "primary\tG000000003\tchanged\tgtdb\tclass\t"
         "d__Bacteria; p__Bacillota; c__; o__; f__; g__; s__\t"

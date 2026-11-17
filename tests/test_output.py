@@ -8,9 +8,11 @@ same records in miint's lineage columns, and provenance says how each record got
 lineage.
 """
 
+import logging
+
 import pytest
 from input_files import BUILD_PRIMARY, BUILD_SECONDARY, write_build_inputs
-from pass_inputs import PLTAX_GTDB, PLTAX_LTP, PLTAX_TREE, run_all_passes
+from pass_inputs import PLTAX_GTDB, PLTAX_LTP, PLTAX_TREE, lin, run_all_passes
 
 import miintax.pipeline
 from miintax.output import build_outputs, read_outputs, write_outputs, write_tsv
@@ -153,6 +155,309 @@ def test_a_record_without_a_match_has_empty_tags_and_ltps_lineage(extended):
     assert lineages(extended, "taxonomy_secondary").get("LH") == (
         "d__dZ; p__pZ; c__cZ; o__oZ; f__fZ; g__gZ; s__gZ sZ"
     )
+
+
+# --- the secondary file's anchor -------------------------------------------------------
+
+# GTDB splits gG between cA_C; oG; fG and cA_D; oP; fP, so its genomes share only a
+# phylum, and fH between oH and oI. Each LTP record below matches only its phylum, and
+# its nearest genome, G3, carries none of the split labels, so the tree places none of
+# them.
+ANCHOR_GTDB = [
+    ("G1", "dA;pA;cA_C;oG;fG;gG;gG sG"),
+    ("G2", "dA;pA;cA_D;oP;fP;gG_A;gG_A sP"),
+    ("G4", "dA;pA;cA_C;oH;fH;gH;gH sH"),
+    ("G5", "dA;pA;cA_D;oI;fH_A;gI;gI sI"),
+    ("G3", "dA;pA;cQ;oQ;fQ;gQ;gQ sQ"),
+]
+ANCHOR_TREE = "((L1:0.1,G3:0.1):0.1,(G1:0.1,G2:0.1,G4:0.1,G5:0.1):0.1)root;"
+
+
+@pytest.mark.parametrize(
+    "record, line",
+    [
+        (
+            # LTP files gG in fH. GTDB has both, gG in fG.
+            "dA;pA;cA;oX;fH;gG;gG sN",
+            "d__dA; p__pA; c__cA_C; o__oG; f__fG; g__gG; s__gG sN",
+        ),
+        (
+            # GTDB has fH, but no genus gN and no species gN sN.
+            "dA;pA;cA;oX;fH;gN;gN sN",
+            "d__dA; p__pA; c__cA_C; o__oH; f__fH; g__gN; s__gN sN",
+        ),
+        (
+            # GTDB uses none of LTP's labels below the phylum.
+            "dA;pA;cA;oX;fX;gN;gN sN",
+            "d__dA; p__pA; c__cA; o__oX; f__fX; g__gN; s__gN sN",
+        ),
+    ],
+    ids=["anchored at genus", "anchored at family", "no anchor"],
+)
+def test_the_secondary_takes_gtdbs_lineage_above_ltps_last_gtdb_label(
+    con, tmp_path, record, line
+):
+    """L1's names give it only its phylum, so the secondary file completes it from
+    LTP. Where LTP writes a label GTDB uses, the line takes GTDB's lineage down to the
+    most specific such label, the anchor, GTDB's suffixes included (cA_C), so the label
+    keeps the one parent GTDB gives it. Below the anchor, LTP's names stay, though GTDB
+    has no genome of them (gN, gN sN): many type strains have none. Where GTDB uses no
+    filled label, the line is LTP's, as before."""
+    run_all_passes(con, tmp_path, ANCHOR_TREE, ANCHOR_GTDB, [("L1", record)])
+    build_outputs(con)
+    assert lineages(con, "taxonomy_primary")["L1"] == (
+        "d__dA; p__pA; c__; o__; f__; g__; s__"
+    )
+    assert lineages(con, "taxonomy_secondary") == {"L1": line}
+
+
+# The old conflicting build: GTDB splits Bacillaceae, and has it under Bacillales.
+BACILLI = "Bacteria;Bacillota;Bacilli"
+BACILLACEAE_GTDB = [
+    ("G1", f"{BACILLI};Bacillales;Bacillaceae;Bacillus;Bacillus subtilis"),
+    (
+        "G2",
+        f"{BACILLI};Bacillales;Bacillaceae_A;Alkalihalobacillus;"
+        "Alkalihalobacillus alcalophilus",
+    ),
+    (
+        "G4",
+        f"{BACILLI};Lactobacillales;Lactobacillaceae;Lactobacillus;"
+        "Lactobacillus delbrueckii",
+    ),
+]
+CARYOPHANALES = (
+    "G3",
+    f"{BACILLI};Caryophanales;Planococcaceae;Planococcus;Planococcus citreus",
+)
+# LTP files Bacillaceae under Caryophanales.
+QUASIBACILLUS = (
+    "AB000009",
+    f"{BACILLI};Caryophanales;Bacillaceae;Quasibacillus;Quasibacillus rarus",
+)
+
+
+@pytest.mark.parametrize(
+    "gtdb, primary, secondary, logged",
+    [
+        (
+            [*BACILLACEAE_GTDB, CARYOPHANALES],
+            "d__Bacteria; p__Bacillota; c__Bacilli; o__Caryophanales; f__; g__; s__",
+            None,
+            [
+                "taxonomy_secondary: lines left out, GTDB placing their LTP label "
+                "elsewhere: 1",
+            ],
+        ),
+        (
+            BACILLACEAE_GTDB,
+            "d__Bacteria; p__Bacillota; c__Bacilli; o__; f__; g__; s__",
+            "d__Bacteria; p__Bacillota; c__Bacilli; o__Bacillales; f__Bacillaceae; "
+            "g__Quasibacillus; s__Quasibacillus rarus",
+            [
+                "taxonomy_secondary: lines anchored to a GTDB label at family: 1",
+                "taxonomy_secondary: lines left out, GTDB placing their LTP label "
+                "elsewhere: 0",
+            ],
+        ),
+    ],
+    ids=["matched in Caryophanales", "matched in Bacilli"],
+)
+def test_a_line_contradicting_its_primary_line_is_left_out(
+    con, tmp_path, caplog, gtdb, primary, secondary, logged
+):
+    """AB000009's LTP family, Bacillaceae, is under Bacillales in GTDB. Where its names
+    put it in o__Caryophanales, a line with GTDB's lineage for f__Bacillaceae would
+    contradict its primary line, and LTP's would put f__Bacillaceae under two orders:
+    the line is left out, and the primary line stays. Where its names give only
+    c__Bacilli, the line is anchored, and Caryophanales, LTP's alone, gives way to
+    GTDB's Bacillales. The anchors, by rank, and the lines left out are logged."""
+    caplog.set_level(logging.INFO, logger="miintax")
+    run_all_passes(
+        con,
+        tmp_path,
+        "((G1:0.1,G2:0.1):0.1,(AB000009:0.1,G4:0.1):0.1,G3:0.3)root;",
+        gtdb,
+        [QUASIBACILLUS],
+    )
+    build_outputs(con)
+    assert lineages(con, "taxonomy_primary")["AB000009"] == primary
+    assert lineages(con, "taxonomy_secondary").get("AB000009") == secondary
+    messages = [r.getMessage() for r in caplog.records]
+    for message in logged:
+        assert message in messages
+
+
+def test_a_contradiction_in_a_suffix_alone_leaves_a_line_out(con, tmp_path):
+    """The tree places L1 in fF_A, a piece of LTP's family fF, and GTDB's gG, the genus
+    LTP gives L1, is in fF. The two lineages differ only in the family's suffix, but
+    fF and fF_A are different families: a line with GTDB's lineage for g__gG would
+    contradict L1's primary line, and one with L1's would give g__gG a second parent.
+    So the line is left out."""
+    run_all_passes(
+        con,
+        tmp_path,
+        "((L1:0.1,G2:0.1):0.1,(G1:0.1,G3:0.1):0.1)root;",
+        [
+            ("G1", "dA;pA;cA;oF;fF;gG;gG sG"),
+            ("G2", "dA;pA;cA;oF;fF_A;gH;gH sH"),
+            ("G3", "dA;pA;cA;oF;fF_A;gG_B;gG_B sB"),
+        ],
+        [("L1", "dA;pA;cA;oF;fF;gG;gG sN")],
+    )
+    build_outputs(con)
+    assert lineages(con, "taxonomy_primary")["L1"] == (
+        "d__dA; p__pA; c__cA; o__oF; f__fF_A; g__; s__"
+    )
+    assert "L1" not in lineages(con, "taxonomy_secondary")
+
+
+# GTDB splits gK into gK_A, in fG, and gK_B, in fH. G4 is a third genome, set per test;
+# only in the last test is it a plain gK. G3, L1's nearest genome, carries none of these
+# labels.
+PIECES_GTDB = [
+    ("G1", "dA;pA;cA;oG;fG;gK_A;gK_A sA"),
+    ("G2", "dA;pA;cA;oG;fH;gK_B;gK_B sB"),
+    ("G3", "dA;pA;cQ;oQ;fQ;gQ;gQ sQ"),
+]
+PIECES_TREE = "((L1:0.1,G3:0.1):0.1,(G1:0.1,G2:0.1,G4:0.1):0.1)root;"
+IN_FF = "dA;pA;cA;oG;fF;gF;gF sF"
+
+
+@pytest.mark.parametrize(
+    "family, g4, line, anchor, taken, kept",
+    [
+        ("fG", IN_FF, "f__fG; g__gK_A; s__gK_A sN", ("genus", True, True), 1, 0),
+        (
+            "fG",
+            "dA;pA;cA;oG;fG;gK_C;gK_C sC",
+            "f__fG; g__gK; s__gK sN",
+            (None, False, True),
+            0,
+            1,
+        ),
+        ("fF", IN_FF, "f__fF; g__gK; s__gK sN", (None, False, True), 0, 1),
+        (
+            "fG",
+            "dA;pA;cA;oG;fG;gK;gK sK",
+            "f__fG; g__gK; s__gK sN",
+            ("genus", False, False),
+            0,
+            0,
+        ),
+    ],
+    ids=[
+        "one piece allowed",
+        "two pieces allowed",
+        "no piece allowed",
+        "GTDB uses gK as written",
+    ],
+)
+def test_a_genus_gtdb_has_only_in_pieces_takes_the_one_its_lineage_allows(
+    con, tmp_path, caplog, family, g4, line, anchor, taken, kept
+):
+    """LTP gives L1 the genus gK, which GTDB has only in pieces. L1's names match at
+    its family, and the tree places it nowhere, so the secondary file fills its genus
+    from LTP. A plain g__gK would be a genus no GTDB genome carries, so the line takes
+    the one piece L1's final lineage allows: in fG, gK_A, with GTDB's lineage down to
+    it, and the species written with it. Where the lineage allows two pieces (gK_A and
+    gK_C, both in fG) or none (L1 in fF), nothing says which piece L1 is in, and the
+    line keeps LTP's plain name rather than lose LTP's genus and species; it isn't left
+    out. Where GTDB also uses gK as written, the plain label anchors the line, as any
+    label GTDB uses does, and no piece is considered or counted. secondary_fill keeps
+    the anchor, whether it is a piece, and whether the genus is one GTDB has only in
+    pieces, and the pieces taken and the plain names kept are logged."""
+    caplog.set_level(logging.INFO, logger="miintax")
+    run_all_passes(
+        con,
+        tmp_path,
+        PIECES_TREE,
+        [*PIECES_GTDB, ("G4", g4)],
+        [("L1", f"dA;pA;cA;oG;{family};gK;gK sN")],
+    )
+    build_outputs(con)
+    above = "d__dA; p__pA; c__cA; o__oG; "
+    assert lineages(con, "taxonomy_primary")["L1"] == f"{above}f__{family}; g__; s__"
+    assert lineages(con, "taxonomy_secondary") == {"L1": above + line}
+    assert (
+        con.execute(
+            "SELECT anchor, piece, in_pieces FROM secondary_fill WHERE id = 'L1'"
+        ).fetchone()
+        == anchor
+    )
+    messages = [r.getMessage() for r in caplog.records]
+    assert (
+        "taxonomy_secondary: lines whose genus takes the one GTDB piece their lineage "
+        f"allows: {taken}"
+    ) in messages
+    assert (
+        f"taxonomy_secondary: lines keeping an LTP genus GTDB has only in pieces: {kept}"
+    ) in messages
+
+
+def test_a_piece_the_tree_gives_is_neither_taken_nor_kept(con, tmp_path, caplog):
+    """The tree places L1 beside G1, in gK_A, so its final lineage has the genus, and
+    the secondary file fills only its species, written with gK_A. The rule for a genus
+    GTDB has only in pieces concerns a genus the line takes from LTP, so this line
+    neither takes a piece nor keeps a plain name, and the log counts it in neither: on
+    the reference inputs, 16 lines are placed so."""
+    caplog.set_level(logging.INFO, logger="miintax")
+    run_all_passes(
+        con,
+        tmp_path,
+        "((L1:0.1,G1:0.1):0.1,(G2:0.1,G3:0.1,G4:0.1):0.1)root;",
+        [*PIECES_GTDB, ("G4", IN_FF)],
+        [("L1", "dA;pA;cA;oG;fG;gK;gK sN")],
+    )
+    build_outputs(con)
+    assert lineages(con, "taxonomy_secondary") == {
+        "L1": "d__dA; p__pA; c__cA; o__oG; f__fG; g__gK_A; s__gK_A sN"
+    }
+    assert con.execute(
+        "SELECT anchor, piece, in_pieces FROM secondary_fill WHERE id = 'L1'"
+    ).fetchone() == (None, False, False)
+    messages = [r.getMessage() for r in caplog.records]
+    assert (
+        "taxonomy_secondary: lines whose genus takes the one GTDB piece their lineage "
+        "allows: 0"
+    ) in messages
+    assert (
+        "taxonomy_secondary: lines keeping an LTP genus GTDB has only in pieces: 0"
+    ) in messages
+
+
+def test_gtdbs_labels_are_kept_with_the_lineage_above_them(outputs):
+    """gtdb_labels holds each label GTDB uses, at each rank, as a line writes it (the
+    suffix kept; at species, genus and epithet), with GTDB's lineage cut below it: what
+    the secondary file anchors to."""
+    columns = outputs.execute(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_name = 'gtdb_labels' ORDER BY ordinal_position"
+    ).fetchall()
+    assert [row[0] for row in columns] == ["rank", "label", "lin"]
+    rows = outputs.execute(
+        "SELECT rank, label, lin FROM gtdb_labels "
+        "WHERE label IN ('gB_A', 'gB_A sB') ORDER BY rank"
+    ).fetchall()
+    assert rows == [
+        ("genus", "gB_A", lin("dA;pXB;cB;oB;fB;gB_A")),
+        ("species", "gB_A sB", lin("dA;pXB;cB;oB;fB;gB_A;gB_A sB")),
+    ]
+
+
+def test_a_gtdb_label_with_two_lineages_above_it_raises(con, tmp_path):
+    """GTDB gives each label one lineage above it, and the secondary file's anchor
+    relies on that. Inputs where it doesn't hold would anchor a line to an arbitrary
+    one, so the build fails instead, naming the labels."""
+    run_all_passes(
+        con,
+        tmp_path,
+        "((LA:0.1,G1:0.1):0.1,G2:0.1)root;",
+        [("G1", "dA;pA;cA;oA;fA;gA;gA sA"), ("G2", "dA;pA;cA;oB;fA;gB;gB sB")],
+        [("LA", "dA;pA;cA;oA;fA;gA;gA sA")],
+    )
+    with pytest.raises(ValueError, match=r"lineage.*f__fA"):
+        build_outputs(con)
 
 
 # --- the taxonomy tables ---------------------------------------------------------------

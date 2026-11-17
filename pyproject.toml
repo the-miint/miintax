@@ -11,7 +11,7 @@ requires-python = ">=3.12"
 dependencies = ["duckdb==2.0.0"]
 
 [project.optional-dependencies]
-dev = ["pytest", "ruff"]
+dev = ["pytest", "pytest-xdist", "ruff"]
 
 [project.scripts]
 miintax = "miintax.cli:main"
@@ -21,8 +21,11 @@ packages = ["miintax"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-# -ra reports every skip with its reason, so a skipped tier is never silent.
-addopts = "-ra --strict-markers"
+# -ra reports every skip with its reason, so a skipped tier is never silent. Tests run
+# in parallel (pytest-xdist, in the dev extra), one worker per CPU. A file's tests share
+# a worker, so its parity builds, about 4 GB each, run one at a time; different files'
+# builds run at once, about 14 GB in all. -n 0 runs the tests serially.
+addopts = "-ra --strict-markers -n auto --dist loadfile"
 markers = [
   "parity: needs the pltax parity reference; set MIINTAX_PARITY_DIR",
 ]

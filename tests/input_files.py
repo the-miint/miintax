@@ -135,22 +135,17 @@ def _write_taxdump(directory):
     return str(taxdump)
 
 
-# The conflicting build, a small copy of how the secondary file puts one label under two
-# parents. GTDB splits Bacillaceae (G1's and G2's families), so the LTP record AB000009,
-# which LTP files in Bacillaceae under Caryophanales, matches only at order. Its nearest
-# genome, G3, is in another family, so the tree doesn't place it either. The secondary
-# file then completes it from LTP, with f__Bacillaceae under o__Caryophanales, while G1's
-# primary line has f__Bacillaceae under o__Bacillales.
+# The conflicting build, a small copy of how the secondary file can still put one label
+# under two parents: LTP files one genus under two families, and GTDB lacks the genus,
+# so no GTDB label anchors it. LTP 10_2024 files 12 genera under two families,
+# Spirosoma under Spirosomaceae and Spirosomataceae among them, though GTDB has each of
+# those. Here AB000009 matches f__Bacillaceae exactly and AB000010 f__Planococcaceae,
+# and the secondary file completes each from LTP, with g__Quasibacillus under both.
 _CONFLICT_GTDB = [
     (
         "RS_GCF_000000001.1",
         "d__Bacteria;p__Bacillota;c__Bacilli;o__Bacillales;f__Bacillaceae;"
         "g__Bacillus;s__Bacillus subtilis",
-    ),
-    (
-        "RS_GCF_000000002.1",
-        "d__Bacteria;p__Bacillota;c__Bacilli;o__Bacillales;f__Bacillaceae_A;"
-        "g__Alkalihalobacillus;s__Alkalihalobacillus alcalophilus",
     ),
     (
         "RS_GCF_000000003.1",
@@ -159,18 +154,20 @@ _CONFLICT_GTDB = [
     ),
 ]
 CONFLICT_PRIMARY = (
+    "AB000009\td__Bacteria; p__Bacillota; c__Bacilli; o__Bacillales; "
+    "f__Bacillaceae; g__; s__\n"
     "G000000001\td__Bacteria; p__Bacillota; c__Bacilli; o__Bacillales; "
     "f__Bacillaceae; g__Bacillus; s__Bacillus subtilis\n"
-    "G000000002\td__Bacteria; p__Bacillota; c__Bacilli; o__Bacillales; "
-    "f__Bacillaceae_A; g__Alkalihalobacillus; s__Alkalihalobacillus alcalophilus\n"
-    "AB000009\td__Bacteria; p__Bacillota; c__Bacilli; o__Caryophanales; "
-    "f__; g__; s__\n"
+    "AB000010\td__Bacteria; p__Bacillota; c__Bacilli; o__Caryophanales; "
+    "f__Planococcaceae; g__; s__\n"
     "G000000003\td__Bacteria; p__Bacillota; c__Bacilli; o__Caryophanales; "
     "f__Planococcaceae; g__Planococcus; s__Planococcus citreus\n"
 )
 CONFLICT_SECONDARY = (
-    "AB000009\td__Bacteria; p__Bacillota; c__Bacilli; o__Caryophanales; "
+    "AB000009\td__Bacteria; p__Bacillota; c__Bacilli; o__Bacillales; "
     "f__Bacillaceae; g__Quasibacillus; s__Quasibacillus rarus\n"
+    "AB000010\td__Bacteria; p__Bacillota; c__Bacilli; o__Caryophanales; "
+    "f__Planococcaceae; g__Quasibacillus; s__Quasibacillus alter\n"
 )
 
 
@@ -185,13 +182,18 @@ def write_conflict_inputs(directory):
             (
                 "AB000009",
                 "Quasibacillus rarus",
-                "Bacteria;Bacillota;Bacilli;Caryophanales;Bacillaceae;Quasibacillus",
-            )
+                "Bacteria;Bacillota;Bacilli;Bacillales;Bacillaceae;Quasibacillus",
+            ),
+            (
+                "AB000010",
+                "Quasibacillus alter",
+                "Bacteria;Bacillota;Bacilli;Caryophanales;Planococcaceae;Quasibacillus",
+            ),
         ],
     )
     tree = directory / "tree.nwk"
     tree.write_text(
-        "((G000000001:0.1,G000000002:0.1):0.1,(AB000009:0.1,G000000003:0.1):0.1)root;\n"
+        "((G000000001:0.1,AB000009:0.1):0.1,(AB000010:0.1,G000000003:0.1):0.1)root;\n"
     )
     return {
         "gtdb_metadata": [str(metadata)],

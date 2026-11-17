@@ -137,21 +137,21 @@ Appendix A gives the exact semantics.
 | ID | Defect | Evidence | Fixed in |
 |----|--------|----------|----------|
 | D1 | The exact pass picks an arbitrary GTDB record for a label that has more than one parent lineage (`.unique`). | GTDB r226: 1,216 species labels, all involving `qc_failed`, whose taxonomy is stale. Example: Agathobacter faecis under p__Bacillota_A vs p__Bacillota. | M10: `qc_failed`, its source, is no longer read. On the reference inputs the two species-level ties left take their type strains, and the deterministic tie-break, recorded in `n_alternatives`, stays for other inputs. |
-| D2 | A polyphyletic genus with no GTDB genome in the tree falls back to LTP's own higher-rank label, which can contradict where GTDB places the genus. | rc2: 17 records. Example: Tumebacillus ginsengisoli in f__Alicyclobacillaceae, while GTDB has f__Tumebacillaceae. | M11 |
-| D3 | The NCBI synonym path picks arbitrarily among several synonyms that are distinct GTDB taxa. | ref1 vs ref2 differ on 228 records. 222 are *Pseudomonas* records placed in g__Chryseomonas or g__Serpens; 5 flip between Kinneretia and Pelomonas. Each run sends the whole group one way. All 311 ambiguous synonym matches start from a genus GTDB has split, not renamed, and both choices are wrong for most of them: the type strains of 258 of the 304 *Pseudomonas* records are in g__Aquipseudomonas (§3.4). | M9 for records with a type genome; M11 for the rest, whose secondary line writes LTP's genus back (§3.6). In M5b, a genus synonym no longer keeps the tree from placing a record in a piece of its own split genus (§3.5) |
+| D2 | A polyphyletic genus with no GTDB genome in the tree falls back to LTP's own higher-rank label, which can contradict where GTDB places the genus. | rc2: 17 records. Example: Tumebacillus ginsengisoli in f__Alicyclobacillaceae, while GTDB has f__Tumebacillaceae. | M11: the record takes its genus's consensus parent, the ranks all GTDB genomes of the genus share, unless the tree places it elsewhere. On the reference inputs 196 records change; 66 keep the consensus after the type-strain pass |
+| D3 | The NCBI synonym path picks arbitrarily among several synonyms that are distinct GTDB taxa. | ref1 vs ref2 differ on 228 records. 222 are *Pseudomonas* records placed in g__Chryseomonas or g__Serpens; 5 flip between Kinneretia and Pelomonas. Each run sends the whole group one way. All 311 ambiguous synonym matches start from a genus GTDB has split, not renamed, and both choices are wrong for most of them: the type strains of 258 of the 304 *Pseudomonas* records are in g__Aquipseudomonas (§3.4). | M9 for records with a type genome. The rest are left for the later correctness work (decided 2026-11-13, M11). In M5b, a genus synonym no longer keeps the tree from placing a record in a piece of its own split genus (§3.5) |
 | D4 | The nearest-tip search isn't restricted to the record's label. Targets are every GTDB tip carrying any polyphyletic label at that rank, and the match is dropped afterwards if the labels differ. | Measured in M5b's prototype (§3.5). Restricting the search to the record's label, the intended fix, adds 96 placements, most of them wrong. D4's dropped matches were partly catching D17. | Superseded in M5b: every GTDB genome is searched, and the name and the tree must agree |
 | D5 | Nearest-tip selection compares children by the distance below each child and ignores the edge to the child itself, so it isn't the nearest tip. | `cache_nearest_tip` sorts children by their own cached distance. With pltax's targets, miint's search differs from pltax on 61 records, from D5 and ties (§3.5). | M5b (miint's path lengths) |
 | D6 | The KF303137 manual correction runs after the species is appended to the lineage, so it deletes the species. | rc2 output: `s__` | M13 |
 | D7 | pltax's `data/*-corrections.ndjson` files (now `miintax/data/`) are never applied, so typos remain. | LTP 10_2024 still has "Yersinia rochesterensi", "Halomonas bachuensi", "Pseudomonas neuropathic". | M13 |
 | D8 | Non-breaking spaces in LTP names. 60 rows have them; in 2 rows they are UTF-8 bytes read as cp1252, producing `Â`. A non-breaking space inside a name fails the label regex, so the rank becomes NULL. | LTP 10_2024, e.g. OP696622 | M13 |
-| D9 | The secondary file puts LTP labels under GTDB parents that disagree with GTDB naming, so tax2tree sees the same label under two parents. | Consequence of D2. | M11 (M8 detects it) |
+| D9 | The secondary file puts LTP labels under GTDB parents that disagree with GTDB naming, so tax2tree sees the same label under two parents. | Consequence of D2, and of LTP filing a label under another parent than GTDB, as Bacillaceae under Caryophanales. M10's reference build: 24 labels. | M11: the line takes GTDB's lineage down to the most specific LTP label GTDB uses, and keeps LTP's names below it; a line that would contradict its primary line is left out. A genus GTDB has only in suffixed pieces takes the one piece the final lineage allows, and otherwise keeps LTP's name (M11's addendum). I1 holds on the reference inputs. M8 detects any violation |
 | D10 | The order of rows with equal lineages is arbitrary (unstable sort). | | M6. Sorting by lineage then id is a permitted deviation that changes no content. |
 | D11 | GTDB records with only a domain assigned reach the primary file. | rc2: 824 records, from `qc_failed`; 824 in r232 too | M10 (Q12): `qc_failed` isn't read, and records with only a domain are left out of `gtdb_lineage`, so they are neither written nor nearest genomes |
 | D12 | Duplicate G-accessions are possible (RS_ and GB_ versions of one assembly, or a genome in both `qc_failed` and the metadata). None observed in rc2. | None in the r232 parity reference: its 1,052,365 GTDB ids are distinct. pltax wrote one primary line per row. | M8: `load_gtdb` and the exact pass refuse a GTDB id with several rows, naming the ids |
 | D13 | Code with no effect on output: SILVA, the GenBank organism lookup, each LTP record's NCBI taxid, the SDSD01000000 correction, the placement parquet, GTDB 16S-from-tree, `niceify_gtdb` (rewrites `accession_gtdb`, which nothing reads), stripping `s__` from `qc_failed`'s `ncbi_species`, the taxid casts. | Code reading; confirmed by the reference runs | Dropped in M3 |
 | D14 | The synonym path uses the rank string literally. Dumps from before 2025 use `superkingdom`, so domain-level synonyms never match there. | Code reading | M13 |
 | D15 | The NCBI taxdump is loaded at import time from a cache relative to the current directory. | Created a stray `pltax/local-cache/` on 2026-11-04 | Removed by design (M1) |
-| D16 | When a record's species doesn't match, the exact pass falls back to its genus name, assuming the species is still in that genus. Where GTDB has moved the species to another genus and kept the old genus for the rest, the record gets the wrong genus. The result is the same every run, so comparing pltax runs can't reveal it. | GTDB r232 and LTP 10_2024: 241 of 1,470 unambiguous genus-level exact matches, and 23 of 35 unambiguous genus-level synonym matches, disagree with GTDB's classification of the same type strain. Example: Halomonas olivaria, whose type strain GTDB and NCBI both place in *Vreelandella* (§3.4). | M9 for records with a type genome; M11 for the rest, whose secondary line writes LTP's genus back (§3.6) |
+| D16 | When a record's species doesn't match, the exact pass falls back to its genus name, assuming the species is still in that genus. Where GTDB has moved the species to another genus and kept the old genus for the rest, the record gets the wrong genus. The result is the same every run, so comparing pltax runs can't reveal it. | GTDB r232 and LTP 10_2024: 241 of 1,470 unambiguous genus-level exact matches, and 23 of 35 unambiguous genus-level synonym matches, disagree with GTDB's classification of the same type strain. Example: Halomonas olivaria, whose type strain GTDB and NCBI both place in *Vreelandella* (§3.4). | M9 for records with a type genome. The rest are left for the later correctness work (decided 2026-11-13, M11) |
 | D17 | The polyphyletic pass puts a record into a piece of its own label even where the tree places it with another taxon. Usually GTDB has moved the species to a genus with a different name, so no piece of the record's label is right. | Against type strains (§3.5): 398 of 1,453 checkable pltax placements are wrong, 265 of them because the truth is outside the record's label. In 28% of placements, the record's nearest GTDB genome carries another label, and those are right 16% of the time. | M5b |
 
 ### 3.4 Name matching versus type strains
@@ -519,7 +519,8 @@ a proxy, by agreement with their type strain.
 
   So for the records without a type genome, the question is what the secondary file
   should say when the tree contradicts LTP's genus. That belongs with the secondary
-  fill, in M11.
+  fill, in M11. M11 made the secondary file consistent with the primary, and left
+  this question for the later correctness work.
 
 **The policies, against M8's files.** Every policy uses type strains of species, with
 scientific names preferred unless noted. "Kept" means the name-and-tree lineage stays
@@ -671,10 +672,14 @@ STRUCT(domain, phylum, class, "order", family, genus, species,
 | `gtdb_tip_taxa` | id, rank, taxon: each taxon of each GTDB genome in the tree | M5b |
 | `phylo_candidates` | rank, id, taxon, gtdb_id, gtdb_taxon, accepted | M5b |
 | `phylo_assignment` | id, rank, matched_gtdb_id, lin, n_alternatives | M5b |
-| `name_assignment` | id, lin, method, rank, n_alternatives, matched_gtdb_id: each LTP record's lineage from its names and the tree; `ltp_assignment` until M9 | M5b |
+| `genus_consensus` | genus, rank, lin: for each GTDB genus base name, the most specific rank above genus whose label all its genomes share, and their lineage cut there; NULLs when they share no domain | M11 |
+| `consensus_cases` | id, rank, lin, outcome (`extended`/`replaced`/`placement kept`/NULL): each record without a genus whose LTP genus GTDB splits, its genus's consensus, and what the consensus does to it; NULL where its lineage agrees and is as deep | M11 |
+| `name_assignment` | id, lin, method, rank, n_alternatives, matched_gtdb_id: each LTP record's lineage from its names and the tree, with the consensus parent (M11); `ltp_assignment` until M9 | M5b |
 | `type_strain_genomes` | id, gtdb_id, taxid, name_class: each LTP record's type genomes, the NCBI species taxid linking them and the class of the name it was linked through | M9 |
 | `type_strain_assignment` | id, rank, lin, n_genomes, n_lineages, matched_gtdb_id, tree_conflict, outcome (`used`/`name_deeper`/`contradicted`/`no_shared_rank`): each linked record's type genomes combined, and whether they are used | M9 |
 | `ltp_assignment` | id, lin, method, rank, n_alternatives, matched_gtdb_id: every LTP record's final lineage | M9 (M5b–M8: the polyphyletic pass's final table) |
+| `gtdb_labels` | rank, label, lin: each label GTDB uses at each rank, as a GG2 line writes it without the tag, and its GTDB lineage cut below it | M11 |
+| `secondary_fill` | id, lin, anchor, piece, in_pieces, left_out: each LTP record whose final lineage lacks a rank, its line completed from LTP and anchored to GTDB, the anchor's rank (NULL without one), whether the anchor is the one piece of a genus GTDB has only in pieces that the final lineage allows, whether the genus is filled from LTP and GTDB has it only in pieces, and whether the line is left out. `WHERE in_pieces AND NOT piece` lists the lines that keep LTP's plain genus | M11 |
 | `taxonomy_primary`, `taxonomy_secondary` | id, domain, phylum, class, "order", family, genus, species, strain, lineage: the records written to the two TSVs | M6 |
 | `provenance` | id, source (`ltp`/`gtdb`), method, rank, n_alternatives, matched_gtdb_id: one row per distinct id in `taxonomy_primary`; NULLs for GTDB records | M6 |
 | `lines` | file (`primary`/`secondary`), id, lineage: the lines of the two TSVs, a view of the taxonomy tables | M8 |
@@ -711,6 +716,7 @@ with the most general rank that changed and each side's provenance for the id.
   While any is violated, no TSV is written and the build fails, naming the violations,
   which the database keeps in `invariant_violations`. `--allow-violations` writes the
   files anyway and logs every violation; it is for measurement, never for a release.
+  From M11 the reference inputs hold every invariant.
 
 ### 4.6 Determinism and ambiguity
 
@@ -718,16 +724,16 @@ with the most general rank that changed and each side's provenance for the id.
   rule: the smallest lineage struct, then id. The exact pass orders by the GG2 string
   first, then the struct, so the choice can be read off the output (M4).
 - Wherever pltax chose arbitrarily, miintax records `n_alternatives > 1`. M9 keeps the
-  single deterministic choice for the records without a type genome: D1 moves to M10,
-  and D3 and D16 to M11.
+  single deterministic choice for the records without a type genome: D1 moved to M10,
+  and D3 and D16 are left for the later correctness work (M11).
 - Provenance per LTP record:
-  - `method`: `type_strain` (M9), `exact`, `ncbi_synonym`, `phylogenetic`, or NULL when
-    unassigned;
-  - `rank`: where it matched;
+  - `method`: `type_strain` (M9), `exact`, `ncbi_synonym`, `phylogenetic`,
+    `consensus` (M11), or NULL when unassigned;
+  - `rank`: where it matched; for the consensus parent, the consensus rank;
   - `n_alternatives`; for a type strain, the number of distinct lineages among its type
-    genomes;
+    genomes; for the consensus parent, 1, since no choice among lineages is made;
   - `matched_gtdb_id`: for a placement, the nearest genome; for a type strain, its
-    smallest type genome id.
+    smallest type genome id; NULL for the consensus parent.
 
 ### 4.7 Inputs and configuration
 
@@ -818,7 +824,7 @@ with the most general rank that changed and each side's provenance for the id.
 
 | Tier | Needs | Content | Budget |
 |------|-------|---------|--------|
-| unit | miint (installed on first use, or `MIINT_EXTENSION`); in-memory DuckDB | SQL and Python on small fixtures written inside each test, including miint's readers | under 25 s for the whole tier (15 s until M8, 20 s until M9) |
+| unit | miint (installed on first use, or `MIINT_EXTENSION`); in-memory DuckDB | SQL and Python on small fixtures written inside each test, including miint's readers | under 10 s for the whole tier, run in parallel (from M11; serially about 27 s). Before M11 it ran serially: 15 s until M8, 20 s until M9, 25 s until M11 |
 | component parity | `MIINTAX_PARITY_DIR` | each stage's tables against pltax's intermediate tables on real inputs | minutes |
 | end-to-end parity | `MIINTAX_PARITY_DIR` | the full build against `ref1` (§5.3) | minutes |
 
@@ -830,6 +836,16 @@ reason (`pytest.UsageError`, exit code 4); nothing is skipped. Loading miint cos
 A parity tier whose requirement is missing is skipped with a stated reason, the same
 pattern as miint's `require-env`. The parity tiers check the sha256 sums in
 `manifest.json` before running.
+
+**Tests run in parallel** (M11, the user, 2026-11-16), with pytest-xdist: `pyproject.toml`
+passes `-n auto --dist loadfile`, so there is one worker per CPU and a file's tests share
+one. A parity file's builds, about 4 GB each, then run one at a time, but different
+files' builds run at once: all tiers together peaked at 13.7 GB over 14 workers, without
+swapping, on the 36 GB development machine. pytest needs pytest-xdist, from the `dev`
+extra; without it, it stops with "unrecognized arguments: -n --dist". Nothing in the
+tests needed changing: each writes under its own `tmp_path`, the test GTDB servers bind
+free ports, and environment changes go through `monkeypatch`. Each worker hashes the
+parity files it reads. `pytest -n 0` runs the tests serially, for debugging.
 
 ### 5.2 Test intent
 
@@ -901,6 +917,29 @@ pins a pltax defect says so and names the milestone that changes it.
   | secondary | 2,591 | 4,897 | 309 / 2,615 | 2,282 |
 
   *A* = 350, *P* = 547 and *T* = 2,907; M10's plan explains each record that moved.
+- **From M11:** *P* also holds the records whose lineage the consensus parent changes,
+  since it is part of the polyphyletic pass and of `name_assignment`: *P* = 671. *A*,
+  *T* and *Q* don't change. M11's build, with all five sets excluded:
+
+  | File | miintax | ref1 | Excluded ids, miintax / ref1 | Kept lines, byte-equal |
+  |---|---|---|---|---|
+  | primary | 28,800 | 29,625 | 2,800 / 3,625 | 26,000 |
+  | secondary | 2,590 | 4,897 | 331 / 2,638 | 2,259 |
+
+  Every secondary line the anchor changes is for an id in *P*, so this comparison can't
+  see the anchor; its unit tests and I1 pin it.
+- **From M11's addendum (decided 2026-11-17):** a sixth set, *S*, the LTP ids whose
+  secondary line takes the one piece of a genus GTDB has only in pieces that their
+  final lineage allows (`secondary_fill WHERE piece`): pltax wrote LTP's genus, and
+  miintax writes GTDB's piece. Only their secondary lines change, so *S* is excluded
+  from the secondary file's comparison alone (the user, 2026-11-17, from the
+  addendum's review). On the reference inputs *S* holds AB936074. With *S* excluded
+  from the secondary file:
+
+  | File | miintax | ref1 | Excluded ids, miintax / ref1 | Kept lines, byte-equal |
+  |---|---|---|---|---|
+  | primary | 28,800 | 29,625 | 2,800 / 3,625 | 26,000 |
+  | secondary | 2,590 | 4,897 | 332 / 2,639 | 2,258 |
 - **Component parity** applies the same definition to intermediate tables. It uses a
   one-time dump of pltax's intermediate tables taken from a third pltax run (§6, M0).
 
@@ -912,8 +951,9 @@ Each fix milestone's exit report includes:
   explained by its provenance.
 
 The baseline is rebuilt from git, not stored (decided in M8): the previous milestone's
-commit is checked out in a worktree and built on the reference inputs. While I1 fails
-(until M11 fixes D9), both builds use `--allow-violations`.
+commit is checked out in a worktree and built on the reference inputs. A commit before
+M11 violates I1 on them (D9), so its build needs `--allow-violations`; from M11 a build
+passes without it.
 
 ## 6. Milestones
 
@@ -2940,9 +2980,11 @@ explained.*
 - **M11 Consensus parent and a consistent secondary file** (D2, D9; decided
   2026-11-13): a record of a genus GTDB splits, which its names and the tree leave
   above genus, takes GTDB's consensus parent; the secondary file takes GTDB's lineage
-  above the most specific LTP label GTDB uses, and keeps LTP's names below it. D3 and
-  D16 for the records without a type genome, which M9 moved here, are recorded for the
-  later correctness work. **Plan written;** see below.
+  above the most specific LTP label GTDB uses, and keeps LTP's names below it; a genus
+  GTDB has only in suffixed pieces takes the one piece the record's lineage allows (an
+  addendum, 2026-11-17). D3 and D16 for the records without a type genome, which M9
+  moved here, are recorded for the later correctness work. **Done (2026-11-17);** see
+  below.
 - **M12 Nearest-tip semantics** (D4, D5): **folded into M5b** (2026-11-10, Q18). The
   evidence is in §3.5.
 - **M13 Corrections and normalization** (D6, D7, D8, D14):
@@ -3692,8 +3734,11 @@ domain either way.
 
 ### M11: Consensus parent and a consistent secondary file
 
-*Status: plan approved 2026-11-13; the expected values below, measured in step 0,
-await approval. Plan: required.*
+*Status: done (2026-11-17); reviewed and approved, with an addendum from the review (a
+split genus's piece in the secondary file, decided 2026-11-17). Plan: required;
+approved 2026-11-13, and its expected values on 2026-11-16; the addendum and its values
+on 2026-11-17. The plan is below, followed by the result, the review and the
+addendum.*
 
 - **Goal:** a plain build of the reference inputs passes its invariants, keeping LTP's
   information. At M10 every reference build violates I1 for 24 labels, all through the
@@ -3959,9 +4004,150 @@ the user's review; the squash into `M11: Consensus parent and a consistent secon
 file`, keeping this plan's commit separate; `main` fast-forwarded; then ask about
 pushing.
 
+#### M11 result
+
+Implemented as the plan says: red `76d1d8a`, green `54a0e69`, then refactor.
+
+- **The reference build** exits 0 without `--allow-violations`, and its files are
+  byte-identical to the prototype's, so every number in the plan holds. It logs:
+  ```
+  polyphyletic pass: consensus parent: extended: 177
+  polyphyletic pass: consensus parent: placement kept: 1
+  polyphyletic pass: consensus parent: replaced: 19
+  taxonomy_secondary: lines anchored to a GTDB label at species: 65
+  taxonomy_secondary: lines anchored to a GTDB label at genus: 264
+  taxonomy_secondary: lines anchored to a GTDB label at family: 5
+  taxonomy_secondary: lines left out, GTDB placing their LTP label elsewhere: 1
+  invariants: all hold
+  ```
+- **`miintax check`** exits 0: I1–I4 hold.
+- **`miintax diff` against M10** (exit 1) is the plan's: 56 primary lines change, and in
+  the secondary file 65 change and AF125581's goes.
+- **Cost,** against M10's code on the same machine at the same time: the build takes
+  11.7–11.9 s (M10: 11.2–11.3 s), and its peak memory was 3.98–4.21 GB over four runs
+  (M10: 3.70–3.74 GB over two). Building `gtdb_labels` from GTDB's distinct lineages
+  didn't lower it, so that change was dropped.
+
+##### Deviations from the plan
+
+- **A third table, `secondary_fill`,** keeps each completed line with its anchor's rank
+  and whether it is left out, for inspection: `SELECT * FROM secondary_fill WHERE
+  left_out` finds AF125581. The log reads from it. The plan named only
+  `genus_consensus` and the label table.
+- **`gtdb_labels` is built in `output.py`,** with the secondary file; the plan left the
+  choice to green.
+- **Tests added in green,** for mutants that survived it:
+  - a name match that agrees with the consensus and goes as deep, or deeper, stands
+    (595 records on the reference inputs);
+  - a rank all of a genus's genomes leave empty isn't one they share, or the consensus
+    would have a gap;
+  - a primary line that differs from the anchor's GTDB lineage only in a suffix (fF
+    against fF_A) leaves the secondary line out.
+- **No separate test that the consensus parent leaves a record with a genus alone:**
+  `test_a_genus_synonym_match_stands_where_the_tree_disagrees` fails if it doesn't.
+- **Tests that passed at red,** pinning behavior that doesn't change: a line with no
+  anchor, the conflicting placement kept, and the new conflicting build, which violates
+  I1 under M10's code too.
+- **Refactor:** one helper, `lineage.conflicts(a, b)`, says whether two lineages both
+  have a rank and differ there, in label or suffix. The consensus parent and the
+  secondary file share it.
+- **Tests run in parallel** (§5.1; the user, 2026-11-16), with pytest-xdist, and the
+  unit tier's budget is now under 10 s in parallel. Serially it took 25.6–27.7 s at
+  green, over the 25 s budget.
+- **`test_exact`'s D3 tag** now reads "open for records without a type genome; recorded
+  for the later correctness work" (the user's wording, 2026-11-16).
+
+##### Mutation checks
+
+Each mutant ran against the unit tier, after the review's fixes.
+
+| Mutant | Tests failed |
+|---|---|
+| the consensus never applied | 10 |
+| a conflicting placement replaced | 1 |
+| a conflicting name match kept | 3 |
+| an agreeing lineage never extended | 9 |
+| extended at equal depth too | 2 |
+| conflicts ignore suffixes (`lineage.conflicts`) | 2 |
+| applied to records with a genus | 1 |
+| the shared rank ignores suffixes (`lineage.shared_rank`) | 2 |
+| the shared rank counts a rank all leave empty | 1 |
+| `shared_rank`'s check of its ranks removed (review) | 2 |
+| `n_alternatives` carried over | 2 |
+| the matched genome kept | 1 |
+| never anchored | 5 |
+| the least specific anchor | 1 |
+| GTDB's suffixes dropped above the anchor | 2 |
+| GTDB's lineage below the anchor too | 4 |
+| nothing left out | 2 |
+| the uniqueness check removed | 1 |
+| labels matched without their suffixes | 20 |
+| anchors not logged | 1 |
+| lines left out not logged | 2 |
+| the split condition dropped | 0, equivalent |
+| the final lineage's ranks allowed as the anchor | 0, equivalent |
+
+The two equivalent mutants can't change any output:
+- **The split condition:** a genus GTDB has without splitting it always matches by
+  name, at genus or below, so a record whose genus GTDB has but doesn't split never
+  lacks a genus.
+- **The final lineage's ranks as the anchor:** the final lineage is GTDB's lineage cut
+  at its rank, so anchoring at its last rank gives the line as before.
+
+##### Tests
+
+**364 pass on all tiers, in 38 s in parallel** (131–134 s serially at green). The unit
+tier has 343 passed and 21 skipped: 6.4 s in parallel, about 27 s serially.
+
+#### M11 review
+
+`/code-review medium` on `6330e6f..9c4cfd0` (plan, red, green and refactor;
+2026-11-16): 9 findings, each checked against the code and the reference build.
+
+**Fixed,** with review red and green commits:
+- **The consensus parent's cases are kept,** in `consensus_cases(id, rank, lin,
+  outcome)`, built once; the log and the update read it. A placement the consensus
+  left alone was visible only in the log. On the reference inputs: extended 177,
+  replaced 19, placement kept 1 (KY462210), and 595 that agree and are as deep.
+- **One copy of the shared-rank SQL:** `lineage.shared_rank(source, key, ranks)` gives
+  the most specific rank at which a group's lineages all have a label and one lineage.
+  The type-strain pass and `genus_consensus` both used to write it out. It refuses
+  ranks that don't run from domain down, since it finds the rank by its position.
+  `each_rank` takes the ranks to run over.
+- **The parallel tests' memory, stated exactly:** a file's parity builds run one at a
+  time, but different files' builds run at once, 13.7 GB in all, measured over 14
+  workers without swapping (§5.1). The docs also say pytest needs pytest-xdist, from
+  the `dev` extra; without it, pytest stops with "unrecognized arguments: -n --dist".
+
+Every pass table, and both files, are identical to green's.
+
+**Dismissed:**
+- **A GTDB label with two lineages fails the build,** rather than not anchoring it.
+  The plan decided this: the anchor relies on one lineage per label, and the rule is
+  to fail loudly. It holds for r232.
+- **An extended placement gets `n_alternatives` 1 and no matched genome.** The plan
+  decided this: the consensus, from every genome of the genus, settles the choice the
+  placement's clade left open. `phylo_assignment` keeps the placement's genome and
+  count, and *A* stays 350.
+- **Each worker hashes the parity files it reads:** all tiers take 38 s in parallel,
+  against 131 s serially.
+- **pytest needs pytest-xdist:** stated in the docs (above); without it pytest stops
+  at once, naming `pyproject.toml`.
+
+**Decided by the user (2026-11-17):** where GTDB has an LTP genus only in suffixed
+pieces, the secondary file should give the most likely suffixed name, where one can be
+found, rather than LTP's unsuffixed name. The review found 18 such secondary lines on
+the reference inputs, for 4 genera: *Actinomadura* 14 (`g__Actinomadura` under
+f__Streptosporangiaceae, where GTDB has *Actinomadura_C*, *_D* and *_E*),
+*Spirochaeta* 2, *Sphingorhabdus* 1, *Natronincola* 1. I1 holds for them, since the
+label has one parent, but tax2tree would see a genus no GTDB genome carries. The user
+then decided the rule, the fallback, and that it joins M11 before the squash: the
+addendum below.
+
 #### M11 addendum: a split genus's piece in the secondary file
 
-*Plan: decided by the user on 2026-11-17; its expected values await approval.*
+*Plan: decided by the user on 2026-11-17, with its expected values and the set *S*
+approved the same day. The plan is below, followed by the result and the review.*
 
 - **Decided (the user, 2026-11-17):**
   1. **It joins M11,** before the squash.
@@ -4070,6 +4256,113 @@ pushing.
     suffix dropped; each of the two log lines.
 - **Then:** `/code-review medium` on the addendum's commits, the user's review, and the
   squash of all of M11.
+
+##### M11 addendum result
+
+Implemented as the plan says: red `eac689c`, green `ee0d02b`, then refactor.
+
+- **The reference build** exits 0 without `--allow-violations`, and its files are
+  byte-identical to the prototype's, so every number in the plan holds. It logs:
+  ```
+  taxonomy_secondary: lines anchored to a GTDB label at species: 65
+  taxonomy_secondary: lines anchored to a GTDB label at genus: 265
+  taxonomy_secondary: lines anchored to a GTDB label at family: 5
+  taxonomy_secondary: lines whose genus takes the one GTDB piece their lineage allows: 1
+  taxonomy_secondary: lines keeping an LTP genus GTDB has only in pieces: 17
+  taxonomy_secondary: lines left out, GTDB placing their LTP label elsewhere: 1
+  invariants: all hold
+  ```
+- **`miintax check`** exits 0: I1–I4 hold.
+- **`miintax diff` against M11:** the primary file is identical. In the secondary file
+  one line changes, AB936074's, to `g__Sphingorhabdus_B; s__Sphingorhabdus_B pacifica`.
+- **Cost,** in three builds each, alternating with M11's code (`1fe034e`) on the same
+  machine: 11.94–11.97 s and 3.97–4.12 GB peak memory, against M11's 11.91–11.96 s and
+  3.85–4.05 GB. The ranges overlap, so the change costs nothing measurable.
+
+###### Deviations from the plan
+
+- **At red,** the two-pieces and no-piece cases failed one assertion earlier than
+  planned: on `secondary_fill`'s missing `piece` column, before the log lines.
+- **A fourth test case, added in refactor,** for a mutant that survived: GTDB also uses
+  gK as written, so the plain label anchors the line, as in M11, and nothing is counted.
+  Without it, considering pieces where GTDB uses the genus as written changed nothing
+  the tests saw.
+- **Refactor:** one helper, `_only_in_pieces(genus)`, says whether GTDB has a genus only
+  in suffixed pieces. The fill and the log shared it, until the review computed it
+  once, as the column `in_pieces`.
+- **The anchor** is chosen with `QUALIFY row_number()`, the most specific candidate
+  first, rather than M11's three `arg_max` calls. A rank has at most one candidate, a
+  label as written or a piece, so there are no ties.
+
+###### Mutation checks
+
+Each mutant ran against the unit tier, after the review's fixes.
+
+| Mutant | Tests failed |
+|---|---|
+| no piece taken | 1 |
+| a piece taken where two are allowed | 1 |
+| the final lineage ignored | 1 |
+| pieces considered where GTDB uses the genus as written | 1 |
+| the piece's suffix dropped | 1 |
+| the pieces taken not logged | 5 |
+| the plain names kept not logged | 5 |
+| `in_pieces` ignores a genus the final lineage has (review) | 1 |
+| the plain names kept counts the pieces taken too (review) | 1 |
+| M11's anchor mutants, on the rewritten selection: never anchored | 6 |
+| the least specific anchor | 1 |
+
+M11's other secondary-file mutants are still killed. One M11 recorded as equivalent,
+the final lineage's ranks allowed as the anchor, is now killed: the new test reads
+`secondary_fill`'s anchor, which that mutant sets to the family where it should be NULL.
+
+###### Tests
+
+**369 pass on all tiers, in 39 s in parallel** (368 at the refactor). The unit tier
+has 348 passed and 21 skipped, in 7.8 s in parallel.
+
+##### M11 addendum review
+
+`/code-review medium` on `259ae99..5028ecf` (the addendum's plan, red, green and
+refactor; 2026-11-17): 8 findings, each checked against the code and the reference
+build.
+
+**Fixed,** with review red and green commits:
+- ***S* is excluded from the secondary file's comparison only** (the user,
+  2026-11-17). The addendum changes only secondary lines, and AB936074's primary line
+  is byte-identical to ref1's, so excluding it there only lost coverage. The primary
+  values return to M11's: 2,800 / 3,625 excluded, 26,000 kept. `_compare` takes the
+  ids to exclude from one file only.
+- **One definition of a genus GTDB has only in pieces.** `secondary_fill` gains
+  `in_pieces`: whether the line's genus is filled from LTP and GTDB has it only in
+  suffixed pieces. It is computed once per record; the pieces are looked up straight
+  from the filled lines, without a second join; and the log counts the column. Before,
+  the log restated the fill's condition in its own query, and the lookup ran a
+  subquery the join made redundant.
+- **A test for a mutant that survived the fix:** where the tree places a record in a
+  piece (gK_A), its line neither takes a piece nor keeps a plain name. Without the
+  final lineage's genus in `in_pieces`, the reference build would log 17 pieces taken
+  instead of 1: 16 lines are placed so, AY995150 in *Spirochaeta_B* for example.
+- **A pitfall, noted in `_only_in_pieces`:** its argument must name its table, since
+  an unqualified `lin` inside the helper's subqueries is `gtdb_labels`' own. Green's
+  first try of the fix fell into it, and the tests caught it.
+
+Both files of the reference build are identical to green's.
+
+**Dismissed:**
+- **The species could identify the piece.** The exact pass already matches a species
+  GTDB has under a piece of its genus, since it compares base names (LTP's "gK sN"
+  matches GTDB's "gK_B sN"), so such a record is complete in the primary file and has
+  no secondary line. None of the 18 lines has such a species.
+- **A piece is taken on weak evidence** when GTDB has one piece and the final lineage
+  is short. That is the rule decided: the one piece the lineage allows. AB936074 is
+  such a case, and its LTP family, Sphingomonadaceae, is the piece's. No written
+  secondary line's final lineage stops above phylum.
+- **Only genus is covered.** The scope decided: no rank above genus has a filled label
+  GTDB has only in pieces on the reference inputs, and a suffixed species is never an
+  LTP record's, as the addendum's plan says.
+- **The log's cost:** the finding assumed about 150,000 rows. `secondary_fill` has
+  2,737, and the query took 0.014 s; the fix above makes it a plain count anyway.
 
 ### M14: Move reusable pieces into duckdb-miint
 

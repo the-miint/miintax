@@ -2,9 +2,10 @@
 reference taxdump and the reference tree.
 
 miintax differs from pltax here by decision: a record is placed in a piece of its split
-label only where its nearest GTDB genome carries that label. So these tests pin where
-and why the two differ, and measure both against an independent truth: GTDB's
-classification of each LTP record's type-strain genome.
+label only where its nearest GTDB genome carries that label, and a record of a split
+genus that its names and the tree leave above genus takes the genus's consensus parent.
+So these tests pin where and why the two differ, and measure both against an
+independent truth: GTDB's classification of each LTP record's type-strain genome.
 """
 
 import pytest
@@ -38,9 +39,13 @@ def phylo(con, parity_file, parity_input):
 
 def test_every_difference_from_pltax_is_explained(phylo, parity_file):
     """Outside the ambiguous exact matches, every record gets pltax's lineage, rank and
-    method, or differs from pltax for one of three reasons:
-    - pltax placed it, but its nearest genome carries another label (481);
-    - both placed it, at different ranks (71): usually the tree conflicts with the
+    method, or differs from pltax for one of these reasons:
+    - GTDB splits its genus, its names and the tree leave it above genus, and it takes
+      the genus's consensus parent: the ranks all GTDB genomes of the genus share
+      (201). It extends 145 exact matches, 10 synonym matches and 27 placements, and
+      replaces 19 exact matches that conflict with it;
+    - pltax placed it, but its nearest genome carries another label (431);
+    - both placed it, at different ranks (44): usually the tree conflicts with the
       species name and agrees with the genus;
     - both placed it at the same rank, in another piece (10): pltax's search ignored
       the edge to each child, and broke ties by child order;
@@ -55,6 +60,7 @@ def test_every_difference_from_pltax_is_explained(phylo, parity_file):
             WHEN o.lin IS NOT DISTINCT FROM t.lin
                  AND o.rank IS NOT DISTINCT FROM t.rank
                  AND o.method IS NOT DISTINCT FROM t.method THEN 'same'
+            WHEN o.method = 'consensus' THEN 'the consensus parent'
             WHEN t.method = 'phylogenetic'
                  AND o.method IS DISTINCT FROM 'phylogenetic'
                  AND EXISTS (SELECT 1 FROM phylo_candidates c
@@ -74,9 +80,10 @@ def test_every_difference_from_pltax_is_explained(phylo, parity_file):
         GROUP BY category"""
     ).fetchall()
     assert dict(rows) == {
-        "same": 19_392,
-        "the tree conflicts with the name": 481,
-        "placed at another rank": 71,
+        "same": 19_268,
+        "the consensus parent": 201,
+        "the tree conflicts with the name": 431,
+        "placed at another rank": 44,
         "placed in another piece": 10,
         "the tree replaces a genus synonym": 17,
     }
@@ -115,15 +122,17 @@ def test_the_pass_per_rank(phylo):
 
 def test_the_final_assignment_by_method(phylo):
     """Every LTP record has one row in name_assignment. The placements replace 1,716
-    exact matches and 120 synonym matches. The search finds a nearest genome for every
+    exact matches and 120 synonym matches, and the consensus parent then takes over
+    164 exact matches, 10 synonym matches and 27 placements. The search finds a nearest genome for every
     LTP record in the tree, and 51 of those searches end in a tie."""
     by_method = phylo.execute(
         "SELECT method, count(*) FROM name_assignment GROUP BY ALL"
     ).fetchall()
     assert dict(by_method) == {
-        "exact": 17_212,
-        "ncbi_synonym": 1_234,
-        "phylogenetic": 1_836,
+        "exact": 17_048,
+        "ncbi_synonym": 1_224,
+        "phylogenetic": 1_809,
+        "consensus": 201,
         None: 4,
     }
     records = phylo.execute(

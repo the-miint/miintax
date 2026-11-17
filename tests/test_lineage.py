@@ -18,6 +18,7 @@ from miintax.lineage import (
     parse_lineages,
     remove_tag,
     scrub_below,
+    shared_rank,
     suffix,
     taxon_value,
 )
@@ -433,3 +434,12 @@ def test_parse_lineages_accepts_a_query_as_its_source(con):
         con, "(SELECT 1 AS id, 'd__A' AS lineage)", "id", "lineage", "parsed"
     )
     assert column(con, "lin['domain']") == ["A"]
+
+
+@pytest.mark.parametrize("ranks", [RANKS[1:4], [RANKS[0], RANKS[2]]])
+def test_shared_rank_needs_ranks_from_domain_down(ranks):
+    """shared_rank finds the most specific shared rank by its position in the full
+    rank list, so it would name the wrong rank for ranks that don't start at domain or
+    skip one. It refuses them instead."""
+    with pytest.raises(ValueError, match="from domain down"):
+        shared_rank("t", "id", ranks)

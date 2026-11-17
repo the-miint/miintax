@@ -150,7 +150,8 @@ def test_synonyms_that_are_different_gtdb_taxa_count_both(con):
     genera. pltax picked one arbitrarily, which made 222 Pseudomonas records flip
     between runs; miintax picks the one whose GG2 string sorts first and records that
     there were 2."""
-    # pltax defect D3: changes in M11
+    # pltax defect D3: open for records without a type genome; recorded for the
+    # later correctness work
     result = run(
         con,
         [

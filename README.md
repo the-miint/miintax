@@ -12,7 +12,10 @@ differences. pltax is in this repository's history at commit `8340342`.
 **Status:** the port is done, with the tools for measuring changes (`check` and
 `diff`), and the fixes to pltax's known defects have begun. An LTP record whose type
 strain has a genome in GTDB now takes GTDB's lineage for that genome; the other records
-are placed by their names and the tree. `DESIGN.md` has the design, the milestones and
+are placed by their names and the tree, and a record of a genus GTDB splits, left above
+genus, takes the ranks all of that genus's GTDB genomes share. The secondary file
+completes records from LTP as one taxonomy with the primary file, so a build of today's
+inputs holds every invariant below. `DESIGN.md` has the design, the milestones and
 their status.
 
 ## Usage
@@ -37,10 +40,7 @@ Before writing, a build checks that its outputs hold four invariants:
 
 If one is violated, the build writes neither file, exits 1 and says which. The
 violations stay in `invariant_violations` in the database. `--allow-violations` writes
-the files anyway, for measuring a build rather than for a release. Today's inputs
-violate the first invariant: the secondary file puts some LTP labels under parents that
-GTDB doesn't use (defect D9 in `DESIGN.md`). Until that is fixed, building from them
-needs `--allow-violations`.
+the files anyway, for measuring a build rather than for a release.
 
 ```bash
 miintax check gg2 --tree placement.rt.nwk          # the invariant report for any output
@@ -58,8 +58,9 @@ when they couldn't tell.
 ```bash
 conda create -n miintax -c conda-forge python=3.12 pip
 conda activate miintax
-pip install -e '.[dev]'
-pytest                                               # unit tests
+pip install -e '.[dev]'                              # includes pytest-xdist, which pytest needs
+pytest                                               # unit tests, in parallel
+pytest -n 0                                          # the same, serially
 MIINTAX_PARITY_DIR=/path/to/miintax-parity pytest    # also the parity tests
 ruff check . && ruff format --check .
 ```

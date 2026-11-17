@@ -8,6 +8,9 @@ but only if that genome carries the record's label. pltax searched only the geno
 split labels and could put a record into a piece of its label even where the tree put
 it with another taxon; measured against type strains, the agreement rule is right far
 more often.
+
+Last, a record of a genus GTDB splits, which its names and the tree leave above genus,
+takes the genus's consensus parent: the ranks all GTDB genomes of the genus share.
 """
 
 import pytest
@@ -404,3 +407,224 @@ def test_the_polyphyletic_pass_keeps_its_tables(con, tmp_path):
     # Every LTP record in the tree has its nearest genome, candidate or not.
     searched = con.execute("SELECT id FROM nearest_genome ORDER BY id").fetchall()
     assert [row[0] for row in searched] == ["LA", "LB", "LC", "LD", "LE"]
+
+
+# --- the consensus parent --------------------------------------------------------------
+
+# GTDB splits gA into two pieces, both in oT; fT, so its consensus parent is
+# dA;pA;cA;oT;fT. G3 is in another genus and is the nearest genome of the records
+# below, so the tree places none of them in a piece of gA.
+CONSENSUS_GTDB = [
+    ("G1", "dA;pA;cA;oT;fT;gA_A;gA_A sX"),
+    ("G2", "dA;pA;cA;oT;fT;gA_B;gA_B sY"),
+    ("G3", "dA;pA;cA;oL;fL;gL;gL sL"),
+]
+CONSENSUS = ("family", "consensus", lin("dA;pA;cA;oT;fT"), 1, None)
+APART = "((L1:0.1,G3:0.1):0.1,(G1:0.1,G2:0.1):0.1)root;"
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        # LTP's family, fQ, isn't in GTDB, so the exact pass matches oT.
+        "dA;pA;cA;oT;fQ;gA;gA sZ",
+        # GTDB has no domain dZ, so nothing matches.
+        "dZ;pZ;cZ;oZ;fZ;gA;gA sZ",
+    ],
+    ids=["exact order match", "no match"],
+)
+def test_the_consensus_parent_extends_a_lineage_that_agrees(con, tmp_path, record):
+    """GTDB splits L1's genus, gA, and the tree doesn't place L1 in a piece of it, so
+    its names and the tree leave it above genus. Every GTDB genome of gA, in either
+    piece, is in oT; fT, so L1 belongs there whichever piece it is in: its lineage is
+    extended to that consensus parent. Without it, the secondary file would complete
+    L1 with LTP's own family."""
+    result = run(con, tmp_path, APART, CONSENSUS_GTDB, [("L1", record)])
+    assert result == {"L1": CONSENSUS}
+
+
+@pytest.mark.parametrize(
+    "gtdb",
+    [
+        CONSENSUS_GTDB,
+        [
+            ("G1", "dA;pA;cA;oT;fT;gA_A;gA_A sX"),
+            ("G2", "dA;pA;cA;oT;fS;gA_B;gA_B sY"),
+            CONSENSUS_GTDB[2],
+        ],
+    ],
+    ids=["as deep", "deeper"],
+)
+def test_a_match_that_agrees_with_the_consensus_and_goes_as_deep_stands(
+    con, tmp_path, gtdb
+):
+    """L1's family, fT, is one GTDB doesn't split, so the exact pass matches it. GTDB's
+    genomes of gA share fT, or only oT, above fT. Either way the consensus agrees with
+    the match and adds nothing to it, so the match stands, with its method and
+    provenance."""
+    result = run(con, tmp_path, APART, gtdb, [("L1", "dA;pA;cA;oT;fT;gA;gA sZ")])
+    assert result == {"L1": ("family", "exact", lin("dA;pA;cA;oT;fT"), 1, None)}
+
+
+@pytest.mark.parametrize(
+    "record, ncbi",
+    [
+        ("dA;pA;cA;oL;fL;gA;gA sZ", []),
+        (
+            "dA;pA;cA;oL;fQ;gA;gA sZ",
+            [(5, "fL", "scientific name", "family"), (5, "fQ", "synonym", "family")],
+        ),
+    ],
+    ids=["exact", "ncbi_synonym"],
+)
+def test_the_consensus_parent_replaces_a_name_match_that_conflicts(
+    con, tmp_path, record, ncbi
+):
+    """LTP files gA in fL, which GTDB has in oL, so the exact pass, or NCBI's synonym
+    of fQ, matches L1 to fL. But every GTDB genome of gA is in oT; fT. The name match
+    rests only on LTP's family label, and GTDB's genomes of the genus contradict it, so
+    L1 takes the consensus parent, as LTP's Tumebacillus records, filed in
+    f__Alicyclobacillaceae, take f__Tumebacillaceae, where GTDB has the genus."""
+    result = run(con, tmp_path, APART, CONSENSUS_GTDB, [("L1", record)], ncbi)
+    assert result == {"L1": CONSENSUS}
+
+
+@pytest.mark.parametrize(
+    "near, far, expected, outcome",
+    [
+        (
+            "cA_A",
+            "cA_B",
+            CONSENSUS[:2] + (lin("dA;pA;cA_A;oT;fT"), 1, None),
+            "extended",
+        ),
+        (
+            "cA_B",
+            "cA_A",
+            ("class", "phylogenetic", lin("dA;pA;cA_B"), 2, "G4"),
+            "placement kept",
+        ),
+    ],
+    ids=["agrees", "conflicts"],
+)
+def test_the_consensus_parent_extends_a_placement_and_never_overrides_one(
+    con, tmp_path, near, far, expected, outcome
+):
+    """GTDB splits L1's class, cA, and its genus, gA. L1's nearest genome, G4, carries
+    a piece of cA but not gA, so the tree places L1 in G4's class only, and its clade
+    holds two pieces of cA (n_alternatives 2). Every genome of gA is in cA_A; oT; fT.
+    Where G4's piece is cA_A, the placement agrees with that, and is extended to it;
+    no choice among lineages is left, so n_alternatives is 1. Where G4's piece is cA_B,
+    the tree is evidence about L1 itself, and the consensus only about its genus, so
+    the placement stands, and consensus_cases records that it was kept."""
+    gtdb = [
+        ("G1", "dA;pA;cA_A;oT;fT;gA_A;gA_A sX"),
+        ("G2", "dA;pA;cA_A;oT;fT;gA_B;gA_B sY"),
+        ("G4", f"dA;pA;{near};oW;fW;gW;gW sW"),
+        ("G5", f"dA;pA;{far};oV;fV;gV;gV sV"),
+    ]
+    result = run(
+        con,
+        tmp_path,
+        "((L1:0.1,G4:0.1,G5:0.2):0.1,(G1:0.1,G2:0.1):0.1)root;",
+        gtdb,
+        [("L1", "dA;pA;cA;oQ;fQ;gA;gA sZ")],
+    )
+    assert result == {"L1": expected}
+    assert con.execute("SELECT outcome FROM consensus_cases").fetchall() == [(outcome,)]
+
+
+def test_the_consensus_parent_keeps_each_case(con, tmp_path):
+    """consensus_cases holds each record the consensus parent applies to, with its
+    genus's consensus rank and lineage and what the consensus did: L1's agreeing order
+    match is extended, L2's conflicting family match replaced, and L3's family match,
+    as deep as the consensus, left as it is (NULL). So a record the consensus left
+    alone can be found as well as one it changed."""
+    run(
+        con,
+        tmp_path,
+        "((L1:0.1,L2:0.1,L3:0.1,G3:0.1):0.1,(G1:0.1,G2:0.1):0.1)root;",
+        CONSENSUS_GTDB,
+        [
+            ("L1", "dA;pA;cA;oT;fQ;gA;gA sZ"),
+            ("L2", "dA;pA;cA;oL;fL;gA;gA sZ"),
+            ("L3", "dA;pA;cA;oT;fT;gA;gA sZ"),
+        ],
+    )
+    columns = con.execute(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_name = 'consensus_cases' ORDER BY ordinal_position"
+    ).fetchall()
+    assert [row[0] for row in columns] == ["id", "rank", "lin", "outcome"]
+    rows = con.execute("SELECT * FROM consensus_cases ORDER BY id").fetchall()
+    consensus = lin("dA;pA;cA;oT;fT")
+    assert rows == [
+        ("L1", "family", consensus, "extended"),
+        ("L2", "family", consensus, "replaced"),
+        ("L3", "family", consensus, None),
+    ]
+
+
+@pytest.mark.parametrize(
+    "first, second, consensus, expected",
+    [
+        (
+            "dA;pA;cA;oT;fT;gA_A;gA_A sX",
+            "dA;pA;cA;oT;fT;gA_B;gA_B sY",
+            ("family", lin("dA;pA;cA;oT;fT")),
+            ("family", "consensus", lin("dA;pA;cA;oT;fT"), 1, None),
+        ),
+        (
+            "dA;pA;cA;oT;fT;gA_A;gA_A sX",
+            "dA;pA;cA;oT;fS;gA_B;gA_B sY",
+            ("order", lin("dA;pA;cA;oT")),
+            ("order", "consensus", lin("dA;pA;cA;oT"), 1, None),
+        ),
+        (
+            "dA;pA;cA;oT;fT_A;gA_A;gA_A sX",
+            "dA;pA;cA;oT;fT_B;gA_B;gA_B sY",
+            ("order", lin("dA;pA;cA;oT")),
+            ("order", "consensus", lin("dA;pA;cA;oT"), 1, None),
+        ),
+        (
+            "dA;pA;cA;oT;;gA_A;gA_A sX",
+            "dA;pA;cA;oT;;gA_B;gA_B sY",
+            ("order", lin("dA;pA;cA;oT")),
+            ("order", "consensus", lin("dA;pA;cA;oT"), 1, None),
+        ),
+        (
+            "dA;pA;cA;oT;fT;gA_A;gA_A sX",
+            "dB;pB;cB;oB;fB;gA_B;gA_B sY",
+            (None, None),
+            ("class", "exact", lin("dA;pA;cA"), 1, None),
+        ),
+    ],
+    ids=[
+        "same family",
+        "two families",
+        "two pieces of a family",
+        "no family",
+        "two domains",
+    ],
+)
+def test_the_consensus_is_what_every_genome_of_the_genus_shares(
+    con, tmp_path, first, second, consensus, expected
+):
+    """genus_consensus holds, for each GTDB genus base name, the most specific rank
+    above genus where all its genomes, in every piece, share one label, suffix
+    included, and their lineage cut there: fT_A and fT_B are different families, and
+    a rank they all leave empty isn't one they share, or the consensus would have a
+    gap. L1, matched exactly at class, takes that consensus. Where the genomes don't
+    share even a domain, there is no consensus, and L1 keeps its match."""
+    gtdb = [("G1", first), ("G2", second), ("G3", "dA;pA;cA;oL;fL;gL;gL sL")]
+    result = run(con, tmp_path, APART, gtdb, [("L1", "dA;pA;cA;oQ;fQ;gA;gA sZ")])
+    assert result == {"L1": expected}
+    columns = con.execute(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_name = 'genus_consensus' ORDER BY ordinal_position"
+    ).fetchall()
+    assert [row[0] for row in columns] == ["genus", "rank", "lin"]
+    row = con.execute(
+        "SELECT rank, lin FROM genus_consensus WHERE genus = 'gA'"
+    ).fetchone()
+    assert row == consensus

@@ -42,8 +42,8 @@ from miintax.lineage import (
     RANK_LIST,
     at_rank,
     bare_names,
-    each_rank,
     scrub_below,
+    shared_rank,
     taxon_value,
 )
 from miintax.sql import identifier, literal
@@ -88,35 +88,18 @@ def _combined():
     every rank above, all have one label; lin is their lineage cut below it. Both are
     NULL when they share no rank. matched_gtdb_id is the smallest type genome id."""
 
-    def select(rank):
-        return (
-            f"SELECT id, {literal(rank)} AS rank, "
-            f"count(DISTINCT {scrub_below('lin', rank)}) = 1 "
-            f"AND bool_and(lin[{literal(rank)}] IS NOT NULL) AS shared "
-            "FROM genomes GROUP BY id"
-        )
-
     return f"""
         WITH genomes AS (
             SELECT DISTINCT t.id, g.id AS gtdb_id, g.lin
             FROM type_strain_genomes t JOIN gtdb_lineage g ON g.id = t.gtdb_id
         ),
-        ranks AS ({each_rank(select)}),
-        depth AS (
-            SELECT id,
-                   coalesce(min(list_position({RANK_LIST}, rank)) FILTER (NOT shared),
-                            {len(RANKS) + 1}) - 1 AS depth
-            FROM ranks GROUP BY id
-        ),
+        shared AS ({shared_rank("genomes", "id")}),
         genome AS (
             SELECT id, count(*) AS n_genomes, count(DISTINCT lin) AS n_lineages,
                    min(gtdb_id) AS matched_gtdb_id, arg_min(lin, gtdb_id) AS lin
             FROM genomes GROUP BY id
         ),
-        ranked AS (
-            SELECT g.*, {RANK_LIST}[nullif(d.depth, 0)] AS rank
-            FROM genome g JOIN depth d USING (id)
-        )
+        ranked AS (SELECT g.*, s.rank FROM genome g JOIN shared s USING (id))
         SELECT id, rank, {at_rank("rank", lambda r: scrub_below("lin", r))} AS lin,
                n_genomes, n_lineages, matched_gtdb_id
         FROM ranked"""

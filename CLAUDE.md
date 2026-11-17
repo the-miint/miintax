@@ -40,19 +40,19 @@ difference from pltax is explained (DESIGN.md §3.5).
 
 ```bash
 PY=~/miniconda3/envs/miintax/bin/python          # Python 3.12, duckdb==2.0.0
-$PY -m pip install -e '.[dev]'                   # pytest, ruff
+$PY -m pip install -e '.[dev]'                   # pytest, pytest-xdist, ruff
 $PY -m pytest                                    # all but the parity tiers, which skip
+$PY -m pytest -n 0                               # the same, serially, for debugging
 MIINT_EXTENSION=~/ResearchWork/software/duckdb-miint/build/release/extension/miint/miint.duckdb_extension \
   $PY -m pytest                                  # with a local miint build
 ~/miniconda3/envs/miintax/bin/ruff check . && ~/miniconda3/envs/miintax/bin/ruff format --check .
 # a build on the reference inputs, writing PREFIX.primary.tsv, PREFIX.secondary.tsv and
-# PREFIX.duckdb; put PREFIX outside the repository. Until M11 fixes D9 its outputs
-# violate I1, so a build without --allow-violations exits 1 and writes no TSV.
+# PREFIX.duckdb; put PREFIX outside the repository. Its outputs hold every invariant.
 M=~/miniconda3/envs/miintax/bin/miintax
 $M build \
   --gtdb-metadata ../gtdb-r232 --ltp LTP_10_2024.csv \
   --taxdump ../taxdump.tar.gz --tree ../2026.04.01-placements/placement.rt.nwk \
-  --output PREFIX --allow-violations
+  --output PREFIX
 $M check PREFIX --tree ../2026.04.01-placements/placement.rt.nwk   # the invariant report
 $M diff OLD NEW --details changes.tsv          # what changed between two outputs
 ```
@@ -69,7 +69,13 @@ $M diff OLD NEW --details changes.tsv          # what changed between two output
   `PREFIX.duckdb`. Both exit 0 (holds, or identical), 1 (violated, or different) or 2
   (couldn't tell).
 - **Measuring a fix** (M9–M13): build the previous milestone's commit in a worktree,
-  and diff the two outputs (DESIGN.md §5.4). Nothing is stored.
+  and diff the two outputs (DESIGN.md §5.4). Nothing is stored. A commit before M11
+  violates I1 on the reference inputs, so its build needs `--allow-violations`.
+- **Tests run in parallel** (pytest-xdist, `-n auto --dist loadfile` in
+  `pyproject.toml`; without pytest-xdist, pytest stops with "unrecognized arguments").
+  One worker per CPU; a file's tests share a worker, so its parity builds (about 4 GB
+  each) run one at a time, while different files' builds run at once (about 14 GB in
+  all). The unit tier's budget is under 10 s in parallel (DESIGN.md §5.1).
 - **miint is required,** never skipped. Every connection comes from
   `miintax.db.connect`, which loads miint and checks that it has every function miintax
   calls. The miint loaded is the local build that `MIINT_EXTENSION` names, if set.

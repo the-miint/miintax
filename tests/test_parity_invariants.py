@@ -1,9 +1,9 @@
 """The invariant baseline on the reference inputs, which fixes to the build are measured
 against, and I5: two builds from the same inputs are identical.
 
-The reference build violates I1, because the secondary fill puts some LTP labels under
-parents GTDB doesn't give them, so its files are written with allow_violations. pltax's
-ref1 violates I1 for the same reason.
+The reference build holds every invariant, so its files are written as a release's would
+be. pltax's ref1 violates I1, because its secondary fill puts some LTP labels under
+parents GTDB doesn't give them.
 """
 
 import pytest
@@ -58,38 +58,24 @@ def within(con):
     ).fetchone()
 
 
-def test_the_reference_builds_baseline(con, tmp_path, parity_directory, parity_input):
-    """The build violates I1 for 24 labels (family 1, genus 23), every one involving
-    the secondary file: 11 have two parents within the secondary file alone, none
-    within the primary. One is f__Bacillaceae, under o__Bacillales in GTDB and under
-    o__Caryophanales in 23 records the secondary file completes from LTP. I2-I4
-    hold. Type strains complete most records in the primary file, so few reach the
-    secondary file. Checking the written files, as miintax check does, finds the same
-    violations."""
+def test_the_reference_build_holds_every_invariant(
+    con, tmp_path, parity_directory, parity_input
+):
+    """Every label has one parent over both files, each id appears once per file, every
+    id is a tree tip, and no rank is empty above a set one, so the files are written
+    without allow_violations. Checking the written files, as miintax check does, finds
+    no violation either. Before the consensus parent and the secondary file's anchor,
+    the secondary file put 24 labels under a second parent."""
     build_reference(con, parity_directory, parity_input)
-    assert summary(con) == [
-        ("I1", "each label has one parent", 24, [("family", 1), ("genus", 23)]),
-        *HOLDS,
-    ]
-    involving = con.execute(
-        "SELECT count(*) FROM invariant_violations WHERE contains(detail, 'secondary')"
-    ).fetchone()[0]
-    assert involving == 24
-    assert within(con) == (11, 0)
-    detail = con.execute(
-        "SELECT detail FROM invariant_violations WHERE label = 'f__Bacillaceae'"
-    ).fetchone()[0]
-    assert detail == (
-        "o__Bacillales (primary 69, secondary 1); o__Caryophanales (secondary 23)"
-    )
+    assert summary(con) == [("I1", "each label has one parent", 0, []), *HOLDS]
 
     prefix = str(tmp_path / "build")
-    write_outputs(con, prefix, allow_violations=True)
+    write_outputs(con, prefix)
     with connect() as files:
         read_outputs(files, prefix, "lines")
         load_tree(files, str(parity_input("tree")))
         check_invariants(files)
-        assert violations(files) == violations(con)
+        assert violations(files) == []
 
 
 def test_pltaxs_baseline(con, parity_file, parity_input):
@@ -113,7 +99,7 @@ def test_two_builds_are_identical(tmp_path, parity_directory, parity_input):
     for name in ("a", "b"):
         with connect() as con:
             build_reference(con, parity_directory, parity_input)
-            write_outputs(con, str(tmp_path / name), allow_violations=True)
+            write_outputs(con, str(tmp_path / name))
     for file in ("primary", "secondary"):
         a = (tmp_path / f"a.{file}.tsv").read_bytes()
         assert a == (tmp_path / f"b.{file}.tsv").read_bytes()

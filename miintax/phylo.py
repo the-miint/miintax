@@ -19,28 +19,41 @@ the tree doesn't place the record. The ranks above it stay resolved.
 Whether a candidate is placed depends only on its own nearest genome, so the ranks
 need no loop: a record's candidacies stop at the most specific rank where it is placed.
 
+Last, the consensus parent. A record of a genus GTDB splits, which its names and the
+tree leave above genus, belongs in one of the genus's pieces, whichever it is, so it
+takes the ranks all GTDB genomes of the genus share. Its lineage, if any, is extended
+to them where it agrees with them. A name match that conflicts with them is replaced,
+since it rests only on LTP's labels above the genus. A placement that conflicts
+stands: the tree is evidence about the record itself, and the consensus only about its
+genus.
+
 Reads gtdb_lineage(id, lin), ltp_lineage(id, lin), tree (read_newick's schema), and
 the exact pass's polyphyly, ltp_taxa and exact_assignment. Creates the views gtdb_tips,
 ltp_tips and phylo_label_tips, and the tables nearest_genome, gtdb_tip_taxa,
-phylo_candidates, phylo_assignment and name_assignment, which are kept for inspection.
-name_assignment is each LTP record's lineage from its names and the tree; the
-type-strain pass then decides the final lineage.
+phylo_candidates, phylo_assignment, genus_consensus, consensus_cases and
+name_assignment, which are kept for inspection. name_assignment is each LTP record's lineage from its names and the
+tree; the type-strain pass then decides the final lineage.
 """
 
 import logging
 import time
 
-from miintax.constants import SPECIES
+from miintax.constants import GENUS, RANKS, SPECIES
 from miintax.lineage import (
     RANK_LIST,
     at_rank,
+    conflicts,
     each_rank,
     scrub_below,
+    shared_rank,
     taxon_value,
 )
 from miintax.sql import literal
 
 log = logging.getLogger(__name__)
+
+# The ranks a genus's consensus parent can reach.
+_ABOVE_GENUS = RANKS[: RANKS.index(GENUS)]
 
 
 def _search(con):
@@ -188,6 +201,74 @@ def _build_name_assignment(con):
     )
 
 
+def _build_genus_consensus(con):
+    """genus_consensus(genus, rank, lin): for each GTDB genus base name, the most
+    specific rank above genus at which all GTDB genomes with that base name, in every
+    piece, have one label, suffix included, as they do at every rank above it; and
+    their lineage cut below that rank. Both are NULL when the genomes don't share a
+    domain."""
+    con.execute(
+        f"""CREATE TABLE genus_consensus AS
+        WITH genomes AS (
+            SELECT DISTINCT lin['genus'] AS genus, lin FROM gtdb_lineage
+            WHERE lin['genus'] IS NOT NULL
+        ),
+        shared AS ({shared_rank("genomes", "genus", _ABOVE_GENUS)}),
+        ranked AS (
+            SELECT s.genus, s.rank, g.lin
+            FROM shared s
+            JOIN (SELECT genus, min(lin) AS lin FROM genomes GROUP BY genus) g
+              USING (genus)
+        )
+        SELECT genus, rank, {at_rank("rank", lambda r: scrub_below("lin", r))} AS lin
+        FROM ranked"""
+    )
+
+
+def _build_consensus_cases(con):
+    """consensus_cases(id, rank, lin, outcome): each name_assignment row without a
+    genus whose LTP genus GTDB splits, its genus's consensus rank and lineage, and what
+    the consensus does to it: 'extended', 'replaced', 'placement kept', or NULL where
+    the row agrees with the consensus and goes as deep."""
+    conflict = conflicts("a.lin", "c.lin")
+    deeper = (
+        f"list_position({RANK_LIST}, c.rank) "
+        f"> coalesce(list_position({RANK_LIST}, a.rank), 0)"
+    )
+    con.execute(
+        f"""CREATE TABLE consensus_cases AS
+        SELECT a.id, c.rank, c.lin,
+               CASE WHEN ({conflict}) AND a.method = 'phylogenetic'
+                    THEN 'placement kept'
+                    WHEN ({conflict}) THEN 'replaced'
+                    WHEN {deeper} THEN 'extended' END AS outcome
+        FROM name_assignment a
+        JOIN ltp_lineage l ON l.id = a.id
+        JOIN polyphyly p
+          ON p.rank = {literal(GENUS)} AND p.taxon = l.lin['genus'] AND p.is_poly
+        JOIN genus_consensus c ON c.genus = l.lin['genus']
+        WHERE a.lin['genus'] IS NULL AND c.rank IS NOT NULL"""
+    )
+
+
+def _apply_consensus(con):
+    """Give each name_assignment row the consensus extends or replaces the consensus
+    lineage, with method 'consensus', the consensus rank and n_alternatives 1, since
+    no choice among lineages is made, and no matched genome. Log the outcomes."""
+    for outcome, n in con.execute(
+        "SELECT outcome, count(*) FROM consensus_cases WHERE outcome IS NOT NULL "
+        "GROUP BY outcome ORDER BY outcome"
+    ).fetchall():
+        log.info("polyphyletic pass: consensus parent: %s: %d", outcome, n)
+    con.execute(
+        """UPDATE name_assignment a
+        SET lin = x.lin, method = 'consensus', rank = x.rank, n_alternatives = 1,
+            matched_gtdb_id = NULL
+        FROM consensus_cases x
+        WHERE x.id = a.id AND x.outcome IN ('extended', 'replaced')"""
+    )
+
+
 def _log_pass(con, seconds):
     """Log the search, and per rank, most specific first: the candidates, those not in
     the tree, those placed, the conflicts (the nearest genome carries another taxon)
@@ -210,7 +291,7 @@ def _log_pass(con, seconds):
         LEFT JOIN phylo_assignment p ON p.id = c.id AND p.rank = c.rank
         GROUP BY c.rank ORDER BY list_position({RANK_LIST}, c.rank) DESC"""
     ).fetchall()
-    for rank, candidates, outside, placed, conflicts, mixed in rows:
+    for rank, candidates, outside, placed, disagreeing, mixed in rows:
         log.info(
             "polyphyletic pass: %s: %d candidates, %d not in the tree, %d placed, "
             "%d conflicts, %d in mixed clades",
@@ -218,7 +299,7 @@ def _log_pass(con, seconds):
             candidates,
             outside,
             placed,
-            conflicts,
+            disagreeing,
             mixed,
         )
     placed = con.execute("SELECT count(*) FROM phylo_assignment").fetchone()[0]
@@ -227,6 +308,7 @@ def _log_pass(con, seconds):
 
 def phylo_pass(con):
     """Place LTP records in the pieces of their split labels where the tree agrees,
+    give the records of split genera left above genus their genus's consensus parent,
     and create name_assignment, every record's lineage from its names and the tree,
     with the tables listed in the module docstring."""
     start = time.perf_counter()
@@ -235,4 +317,7 @@ def phylo_pass(con):
     _build_candidates(con)
     _build_assignment(con)
     _build_name_assignment(con)
+    _build_genus_consensus(con)
+    _build_consensus_cases(con)
+    _apply_consensus(con)
     _log_pass(con, time.perf_counter() - start)
