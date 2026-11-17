@@ -3959,6 +3959,118 @@ the user's review; the squash into `M11: Consensus parent and a consistent secon
 file`, keeping this plan's commit separate; `main` fast-forwarded; then ask about
 pushing.
 
+#### M11 addendum: a split genus's piece in the secondary file
+
+*Plan: decided by the user on 2026-11-17; its expected values await approval.*
+
+- **Decided (the user, 2026-11-17):**
+  1. **It joins M11,** before the squash.
+  2. **The rule.** A secondary line's genus is filled from LTP. Where GTDB doesn't use
+     that genus as written but has it in suffixed pieces, the line takes the one piece
+     its final lineage allows. A piece is allowed when its GTDB lineage doesn't
+     contradict the final lineage at any rank both have (`lineage.conflicts`, as for
+     the anchor). The piece becomes the line's anchor, at genus: GTDB's lineage down
+     to the piece, suffix included, then LTP's species, written with the piece's
+     genus (`g__gK_A; s__gK_A sN`).
+  3. **The fallback.** Where no piece is allowed, or more than one, the line keeps
+     LTP's plain name, as M11 writes it.
+- **Measured** with a read-only prototype on M11's reference build (job scratch,
+  `suffix/`):
+  - **GTDB r232 has 36 genera only in suffixed pieces,** with no plain `g__X`. 12 of
+    them have LTP records, 153 in all. 118 of those have a type-strain genome, so
+    GTDB's lineage for it says where the record belongs:
+    - 48 sit in a piece of their own genus (all 15 *Thalassotalea*, for example);
+    - 70 sit in another genus. 61 of these are *Actinomadura*: GTDB r232 files the
+      genus's type species as *Spirillospora madurae*, and nearly all the genus with
+      it.
+  - **The candidate rules,** scored on those 118 records:
+
+    | Rule | Of the 18 lines, changed | Of the 118, chosen | right |
+    |---|---|---|---|
+    | the only piece the final lineage allows (chosen) | 1 | 16 | 14 |
+    | the piece the nearest genome carries | 0 | 36 | 27 |
+    | the nearest genome's piece, else the only one allowed | 1 | 42 | 32 |
+    | the piece with the most genomes | 18 | 118 | 23 |
+
+    For the 118, the lineage allowed is their name-and-tree lineage
+    (`name_assignment`), since their final lineage is the answer.
+  - **The 18 lines:**
+    - **AB936074, *Sphingorhabdus pacifica*,** takes a piece:
+      `g__Sphingorhabdus; s__Sphingorhabdus pacifica` becomes
+      `g__Sphingorhabdus_B; s__Sphingorhabdus_B pacifica`. GTDB has only that piece.
+      NCBI's current name for the species is *Parasphingorhabdus pacifica*, a genus
+      GTDB also has. That is a synonym question, left for the later correctness work
+      with D3 and D16.
+    - **The 14 *Actinomadura* lines** keep the plain name. Their final lineage
+      allows all three pieces, which are in f__Streptosporangiaceae, and none of the
+      pieces has a genome in the tree. 13 have a *Spirillospora* genome as their
+      nearest genome; KY078844's is a *Caballeronia* genome.
+    - **Y16716, *Natronincola histidinovorans*,** keeps the plain name: its lineage
+      allows both pieces. It is the genus's type species (described as gen. nov., sp.
+      nov.; from the literature, not the build) and has no genome, so by GTDB's own
+      naming the plain name is right.
+    - **AB598279 and M88722, *Spirochaeta*,** keep the plain name: none of the
+      genus's four pieces is in their final family, f__Treponemataceae.
+  - **Not affected:**
+    - No rank above genus has a filled label that GTDB has only in pieces.
+    - **Species are out of scope.** 39 lines have a species that GTDB has only as
+      suffixed species. GTDB keeps the plain species name for the cluster holding the
+      type strain, and every LTP record is its species' type strain, so a suffixed
+      species is never the record's.
+    - A line whose plain GTDB genus contradicts its final lineage is still left out,
+      even if exactly one piece would be allowed. On the reference inputs that line is
+      AF125581, *Mycoplasma arginini*, and five pieces would be allowed.
+  - **The build:**
+    - `miintax diff` against M11: the primary file is identical, and in the secondary
+      file one line changes, AB936074's. I1–I4 hold.
+    - The log's anchors at genus go from 264 to 265, and two lines are new:
+      ```
+      taxonomy_secondary: lines whose genus takes the one GTDB piece their lineage allows: 1
+      taxonomy_secondary: lines keeping an LTP genus GTDB has only in pieces: 17
+      ```
+- **Tables:** `secondary_fill` gains a column, `piece`: whether the line's anchor is a
+  piece this rule chose.
+- **Expected values that change.** The whole suite, run against the prototype: 363
+  pass and 1 fails, `test_parity_build`'s
+  `test_the_build_matches_pltax_outside_the_excluded_ids`. AB936074's secondary line
+  now differs from ref1's, by decision, and no excluded set holds it. Proposed: a
+  sixth set, *S*, the ids whose secondary line takes a piece
+  (`secondary_fill WHERE piece`), excluded from both files like the others:
+  - the sets' sizes (*A*, *P*, *T*, *Q*): (350, 671, 2,907, 151,024) becomes
+    (350, 671, 2,907, 151,024, 1), with *S* last;
+  - primary: (28,800, 29,625, 2,800, 3,625, 26,000, 0, 0, 0, True) becomes
+    (28,800, 29,625, **2,801**, **3,626**, **25,999**, 0, 0, 0, True);
+  - secondary: (2,590, 4,897, 331, 2,638, 2,259, 0, 0, 0, True) becomes
+    (2,590, 4,897, **332**, **2,639**, **2,258**, 0, 0, 0, True).
+
+  The alternative keeps five sets and allows the one differing line: the secondary
+  tuple's (0, 0) becomes (1, 1). The module docstring's "Four sets" is corrected
+  either way: there have been five since M10.
+- **Red:** `tests/test_output.py` gains
+  `test_a_genus_gtdb_has_only_in_pieces_takes_the_one_its_lineage_allows`, on a new
+  fixture. GTDB splits gK into gK_A in fG and gK_B in fH, has no plain gK, and has a
+  third family, fF. L1, `dA;pA;cA;oG;<family>;gK;gK sN`, matches at its family, and its
+  nearest genome carries none of these labels. Three cases:
+  - **one piece allowed** (family fG): `…; f__fG; g__gK_A; s__gK_A sN`, with the
+    anchor at genus and `piece` true; logs 1 piece taken and 0 plain names kept;
+  - **two pieces allowed** (a third piece, gK_C, also in fG): `…; f__fG; g__gK;
+    s__gK sN`; logs 0 and 1;
+  - **no piece allowed** (family fF): `…; f__fF; g__gK; s__gK sN`, not left out;
+    logs 0 and 1.
+
+  At red, the first case fails on its line, and the other two only on the new log
+  lines: their lines don't change. Checked against the prototype and today's code.
+- **Green:** the rule, the column and the two log lines in `output.py`'s
+  `_build_secondary_fill` and `_log_outputs`, with their docstrings.
+- **Refactor:**
+  - DESIGN: §4.4's `secondary_fill`, §5.3's *S*, D9's registry entry, and the
+    addendum's result.
+  - Mutants: no piece taken; a piece taken where two are allowed; the final lineage
+    ignored; pieces considered where GTDB uses the genus as written; the piece's
+    suffix dropped; each of the two log lines.
+- **Then:** `/code-review medium` on the addendum's commits, the user's review, and the
+  squash of all of M11.
+
 ### M14: Move reusable pieces into duckdb-miint
 
 *Plan: required. Coordinated with the tax2tree work.*
