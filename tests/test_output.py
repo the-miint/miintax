@@ -659,6 +659,7 @@ STAGES = {
     "ltp_raw",
     "ltp_lineage",
     "ncbi_names",
+    "ltp_corrections",
     "tree",
     "polyphyly",
     "exact_assignment",
@@ -687,6 +688,36 @@ def test_build_runs_every_stage_from_the_input_files(con, tmp_path):
     write_outputs(con, str(tmp_path / "out"))
     assert (tmp_path / "out.primary.tsv").read_bytes() == BUILD_PRIMARY.encode()
     assert (tmp_path / "out.secondary.tsv").read_bytes() == BUILD_SECONDARY.encode()
+
+
+def test_build_checks_miintax_corrections_by_default(con, tmp_path):
+    """Without a corrections file, build() checks miintax's own against LTP. None of
+    their records is in the tiny build's LTP, so none applies."""
+    build(con, **write_build_inputs(tmp_path))
+    got = con.execute(
+        "SELECT outcome, count(*) FROM ltp_corrections GROUP BY outcome"
+    ).fetchall()
+    assert got == [("not in input", 28)]
+
+
+def test_build_applies_a_given_corrections_file(con, tmp_path):
+    """A corrections file given to build() is applied in place of miintax's own. Here
+    AB000002, Bacillus novus, is corrected to Bacillus subtilis, which GTDB confirms, so
+    it matches the genome's species and needs no secondary line."""
+    path = tmp_path / "corrections.ndjson"
+    path.write_text(
+        '{"accession": "AB000002", "kind": "spelling", "original": "Bacillus novus", '
+        '"corrected": "Bacillus subtilis", "ncbi_taxid": 1423, "evidence": "a test"}\n'
+    )
+    build(con, **write_build_inputs(tmp_path), ltp_corrections=str(path))
+    assert con.execute("SELECT count(*) FROM ltp_corrections").fetchone()[0] == 1
+    write_outputs(con, str(tmp_path / "out"))
+    primary = (tmp_path / "out.primary.tsv").read_text()
+    assert (
+        "AB000002\td__Bacteria; p__Bacillota; c__Bacilli; o__Bacillales; "
+        "f__Bacillaceae; g__Bacillus; s__Bacillus subtilis\n"
+    ) in primary
+    assert (tmp_path / "out.secondary.tsv").read_text() == ""
 
 
 def test_a_genome_with_only_a_domain_is_neither_written_nor_searched(con, tmp_path):

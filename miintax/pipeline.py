@@ -3,6 +3,7 @@
 import logging
 import time
 
+from miintax.corrections import LTP_CORRECTIONS, correct_ltp
 from miintax.exact import exact_pass
 from miintax.output import build_outputs
 from miintax.phylo import phylo_pass
@@ -29,6 +30,7 @@ def build(
     ltp_release=None,
     taxdump=None,
     cache_dir=None,
+    ltp_corrections=LTP_CORRECTIONS,
 ):
     """Build the taxonomy on con from the inputs, keeping every stage's table.
 
@@ -37,9 +39,12 @@ def build(
     (ltp_release): exactly one of each. A release is downloaded once into cache_dir,
     by default the miintax cache. taxdump is a .tar.gz or an extracted directory;
     without one, miint reads NCBI's current dump. tree is a Newick file.
+    ltp_corrections is a file of corrections to LTP's records, by default miintax's
+    own; an empty file corrects nothing.
 
-    The arguments are checked before any input is read. Then GTDB, LTP, the NCBI names
-    and the tree are loaded, the exact, polyphyletic and type-strain passes run, and
+    The arguments are checked before any input is read. Then GTDB, LTP and the NCBI
+    names are loaded, LTP's records corrected and the tree loaded, the exact,
+    polyphyletic and type-strain passes run, and
     the taxonomy tables and provenance are built and their invariants checked, into
     invariant_violations; write_outputs writes the files."""
     if bool(gtdb_metadata) == (gtdb_release is not None):
@@ -57,6 +62,7 @@ def build(
     else:
         load_ltp_release(con, ltp_release, cache_dir=cache_dir)
     load_ncbi(con, taxdump)
+    correct_ltp(con, ltp_corrections)
     load_tree(con, tree)
     exact_pass(con)
     phylo_pass(con)

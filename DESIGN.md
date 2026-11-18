@@ -141,15 +141,15 @@ Appendix A gives the exact semantics.
 | D3 | The NCBI synonym path picks arbitrarily among several synonyms that are distinct GTDB taxa. | ref1 vs ref2 differ on 228 records. 222 are *Pseudomonas* records placed in g__Chryseomonas or g__Serpens; 5 flip between Kinneretia and Pelomonas. Each run sends the whole group one way. All 311 ambiguous synonym matches start from a genus GTDB has split, not renamed, and both choices are wrong for most of them: the type strains of 258 of the 304 *Pseudomonas* records are in g__Aquipseudomonas (§3.4). | M9 for records with a type genome. The rest are left for the later correctness work (decided 2026-11-13, M11). In M5b, a genus synonym no longer keeps the tree from placing a record in a piece of its own split genus (§3.5) |
 | D4 | The nearest-tip search isn't restricted to the record's label. Targets are every GTDB tip carrying any polyphyletic label at that rank, and the match is dropped afterwards if the labels differ. | Measured in M5b's prototype (§3.5). Restricting the search to the record's label, the intended fix, adds 96 placements, most of them wrong. D4's dropped matches were partly catching D17. | Superseded in M5b: every GTDB genome is searched, and the name and the tree must agree |
 | D5 | Nearest-tip selection compares children by the distance below each child and ignores the edge to the child itself, so it isn't the nearest tip. | `cache_nearest_tip` sorts children by their own cached distance. With pltax's targets, miint's search differs from pltax on 61 records, from D5 and ties (§3.5). | M5b (miint's path lengths) |
-| D6 | The KF303137 manual correction runs after the species is appended to the lineage, so it deletes the species. | rc2 output: `s__` | M13 |
-| D7 | pltax's `data/*-corrections.ndjson` files (now `miintax/data/`) are never applied, so typos remain. | LTP 10_2024 still has "Yersinia rochesterensi", "Halomonas bachuensi", "Pseudomonas neuropathic". | M13 |
-| D8 | Non-breaking spaces in LTP names. 60 rows have them; in 2 rows they are UTF-8 bytes read as cp1252, producing `Â`. A non-breaking space inside a name fails the label regex, so the rank becomes NULL. | LTP 10_2024, e.g. OP696622 | M13 |
+| D6 | The KF303137 manual correction runs after the species is appended to the lineage, so it deletes the species. | rc2 output: `s__` | M13: the replacement is dropped; LTP 10_2024's lineage has the genus, and KF303137 keeps its species |
+| D7 | pltax's `data/*-corrections.ndjson` files (now `miintax/data/`) are never applied, so typos remain. | LTP 10_2024 still has "Yersinia rochesterensi", "Halomonas bachuensi", "Pseudomonas neuropathic". | M13: every record was audited; 14 spelling fixes, 12 renamings and pltax's 2 lineage fixes are applied, each stating the value it expects and checked against NCBI and GTDB at every build. The GTDB file is retired |
+| D8 | Non-breaking spaces in LTP names. 60 rows have them; in 2 rows they are UTF-8 bytes read as cp1252, producing `Â`. A non-breaking space inside a name fails the label regex, so the rank becomes NULL. | LTP 10_2024, e.g. OP696622 | M13: each becomes a space, and the species and each rank are trimmed |
 | D9 | The secondary file puts LTP labels under GTDB parents that disagree with GTDB naming, so tax2tree sees the same label under two parents. | Consequence of D2, and of LTP filing a label under another parent than GTDB, as Bacillaceae under Caryophanales. M10's reference build: 24 labels. | M11: the line takes GTDB's lineage down to the most specific LTP label GTDB uses, and keeps LTP's names below it; a line that would contradict its primary line is left out. A genus GTDB has only in suffixed pieces takes the one piece the final lineage allows, and otherwise keeps LTP's name (M11's addendum). I1 holds on the reference inputs. M8 detects any violation |
 | D10 | The order of rows with equal lineages is arbitrary (unstable sort). | | M6. Sorting by lineage then id is a permitted deviation that changes no content. |
 | D11 | GTDB records with only a domain assigned reach the primary file. | rc2: 824 records, from `qc_failed`; 824 in r232 too | M10 (Q12): `qc_failed` isn't read, and records with only a domain are left out of `gtdb_lineage`, so they are neither written nor nearest genomes |
 | D12 | Duplicate G-accessions are possible (RS_ and GB_ versions of one assembly, or a genome in both `qc_failed` and the metadata). None observed in rc2. | None in the r232 parity reference: its 1,052,365 GTDB ids are distinct. pltax wrote one primary line per row. | M8: `load_gtdb` and the exact pass refuse a GTDB id with several rows, naming the ids |
 | D13 | Code with no effect on output: SILVA, the GenBank organism lookup, each LTP record's NCBI taxid, the SDSD01000000 correction, the placement parquet, GTDB 16S-from-tree, `niceify_gtdb` (rewrites `accession_gtdb`, which nothing reads), stripping `s__` from `qc_failed`'s `ncbi_species`, the taxid casts. | Code reading; confirmed by the reference runs | Dropped in M3 |
-| D14 | The synonym path uses the rank string literally. Dumps from before 2025 use `superkingdom`, so domain-level synonyms never match there. | Code reading | M13 |
+| D14 | The synonym path uses the rank string literally. Dumps from before 2025 use `superkingdom`, so domain-level synonyms never match there. | Code reading | M13: `superkingdom` is read as `domain`. No output changes on the reference inputs |
 | D15 | The NCBI taxdump is loaded at import time from a cache relative to the current directory. | Created a stray `pltax/local-cache/` on 2026-11-04 | Removed by design (M1) |
 | D16 | When a record's species doesn't match, the exact pass falls back to its genus name, assuming the species is still in that genus. Where GTDB has moved the species to another genus and kept the old genus for the rest, the record gets the wrong genus. The result is the same every run, so comparing pltax runs can't reveal it. | GTDB r232 and LTP 10_2024: 241 of 1,470 unambiguous genus-level exact matches, and 23 of 35 unambiguous genus-level synonym matches, disagree with GTDB's classification of the same type strain. Example: Halomonas olivaria, whose type strain GTDB and NCBI both place in *Vreelandella* (§3.4). | M9 for records with a type genome. The rest are left for the later correctness work (decided 2026-11-13, M11) |
 | D17 | The polyphyletic pass puts a record into a piece of its own label even where the tree places it with another taxon. Usually GTDB has moved the species to a genus with a different name, so no piece of the record's label is right. | Against type strains (§3.5): 398 of 1,453 checkable pltax placements are wrong, 265 of them because the truth is outside the record's label. In 28% of placements, the record's nearest GTDB genome carries another label, and those are right 16% of the time. | M5b |
@@ -613,6 +613,7 @@ miintax/
   lineage.py      SQL generators: parse lineages into structs, format structs into GG2 strings
                   and miint columns, taxon values, cutting a lineage below a rank, polyphyly
   sources.py      read and normalize GTDB, LTP and NCBI names; release shortcuts and cache
+  corrections.py  LTP's per-record corrections, checked against the inputs (M13)
   exact.py        exact pass and NCBI-synonym pass
   tree.py         loading and checking the tree table
   phylo.py        polyphyletic pass, on miint's nearest-genome search; name_assignment
@@ -623,7 +624,8 @@ miintax/
   diff.py         comparing two outputs, joined with provenance (M8)
   pipeline.py     build(): runs the stages in order, from the inputs to the outputs
   cli.py          `miintax build`, `check` and `diff`, on argparse
-  data/           pltax's per-record species-name corrections, unused until M13 (D7)
+  data/           ltp-corrections.ndjson: the corrections build() applies by default,
+                  each with its evidence; package data (M13)
 tests/
   conftest.py     fixtures for each tier (§5.1)
   reference.py    the parity reference, checked against manifest.json and SHA256SUMS
@@ -658,11 +660,12 @@ STRUCT(domain, phylum, class, "order", family, genus, species,
 | Table | Columns | Built in |
 |-------|---------|----------|
 | `gtdb_raw` | accession, gtdb_taxonomy, subset (`bacteria`/`archaea`; `failed` for qc_failed rows until M10), ncbi_species_taxid (BIGINT), gtdb_type_designation_ncbi_taxa (M9): the metadata as read | M3 |
-| `ltp_raw` | accession, species, lineage | M3 |
-| `ncbi_names` | taxid, name, name_class, rank | M3 |
+| `ltp_raw` | accession, species, lineage: LTP's csv as read | M3 |
+| `ncbi_names` | taxid, name, name_class, rank; `superkingdom` read as `domain` (M13) | M3 |
 | `tree` | node_index, parent_index, name, branch_length, edge_id, is_tip (the `read_newick` schema) | M3 |
 | `gtdb_lineage` | id (`G#########`), accession, subset, ncbi_species_taxid, gtdb_type_designation_ncbi_taxa (M9), lineage, lin; without the records whose lineage, as GTDB wrote it, has no label below the domain (M10) | M3 |
-| `ltp_lineage` | id, lineage, lin | M3 |
+| `ltp_lineage` | id, lineage, lin: each LTP record's lineage with its species appended, its whitespace normalized and its correction applied (M13) | M3 |
+| `ltp_corrections` | accession, kind (`spelling`/`renaming`/`lineage`), original, corrected, found, ncbi, gtdb, outcome (`applied`/`already corrected`/`not in input`/`no evidence`/`stale`): each correction, the value LTP has, whether NCBI and GTDB confirm it (NULL for a lineage fix) and its outcome | M13 |
 | `polyphyly` | rank, taxon, is_poly | M4 |
 | `monophyletic` | rank, taxon, lin: each distinct GTDB lineage cut below the rank, for taxa that aren't polyphyletic | M4 |
 | `ltp_taxa` | id, rank, taxon: each LTP record's taxon at each rank it has | M4 |
@@ -745,6 +748,7 @@ with the most general rank that changed and each side's provenance for the id.
   | `--gtdb-release R` | instead of `--gtdb-metadata`: GTDB's release-R metadata, downloaded once |
   | `--ltp` | |
   | `--ltp-release LTP_MM_YYYY` | instead of `--ltp`: that LTP release's csv, downloaded once |
+  | `--ltp-corrections PATH` | corrections to LTP's records, one JSON object per line; default miintax's own, `miintax/data/ltp-corrections.ndjson`; an empty file corrects nothing; a missing file exits 2 (M13) |
   | `--taxdump` | a `.tar.gz` or an extracted directory; omitted, miint's current dump |
   | `--tree` | Newick only (Q6); required |
   | `--output PREFIX` | required; a file prefix, not a directory; its directory must exist; an existing `PREFIX.primary.tsv` or `PREFIX.secondary.tsv` is refused |
@@ -940,8 +944,22 @@ pins a pltax defect says so and names the milestone that changes it.
   |---|---|---|---|---|
   | primary | 28,800 | 29,625 | 2,800 / 3,625 | 26,000 |
   | secondary | 2,590 | 4,897 | 332 / 2,639 | 2,258 |
+- **From M13 (decided 2026-11-18):** a seventh set, *C*, the LTP ids whose parsed
+  lineage (`ltp_lineage.lin`) differs from pltax's (`components/ltp_lineage.parquet`):
+  the records the corrections and the whitespace normalization change, by decision.
+  *C* is excluded from both files, and *P* and *T* are taken outside *C*, so they stay
+  the polyphyletic pass's and the type strain's differences. On the reference inputs
+  *C* = 29, *P* = 666 and *T* = 2,906; *A*, *Q* and *S* don't change. M13's build:
+
+  | File | miintax | ref1 | Excluded ids, miintax / ref1 | Kept lines, byte-equal |
+  |---|---|---|---|---|
+  | primary | 28,800 | 29,625 | 2,815 / 3,640 | 25,985 |
+  | secondary | 2,574 | 4,897 | 329 / 2,652 | 2,245 |
 - **Component parity** applies the same definition to intermediate tables. It uses a
   one-time dump of pltax's intermediate tables taken from a third pltax run (§6, M0).
+  From M13, `ltp_lineage` equals pltax's except for the 5 records M13 changes when LTP
+  is loaded (AJ288899 and HQ223108, now corrected after loading; KF303137, OP696622 and
+  LC314802), with pltax's strings compared after normalizing their whitespace.
 
 ### 5.4 Measuring fixes (M9–M13)
 
@@ -3009,7 +3027,9 @@ explained.*
     `packages = ["miintax"]` alone leaves them out of a wheel, though an editable
     install finds them.
 
-  **Plan approved (2026-11-18);** see below.
+  **Done (2026-11-18):** 14 spelling fixes, 12 renamings both NCBI and GTDB confirm and
+  pltax's 2 lineage fixes are applied, each checked at every build; the GTDB file is
+  retired; LTP's whitespace is normalized; `superkingdom` reads as `domain`. See below.
 
 ### M9: Type strains first
 
@@ -4368,9 +4388,10 @@ Both files of the reference build are identical to green's.
 
 ### M13: Corrections and normalization
 
-*Status: plan approved 2026-11-18; its expected values await approval. Plan:
-required. The plan is below: the audit of every correction, the rules, and the result
-measured with a prototype.*
+*Status: done (2026-11-18); reviewed and approved. Plan: required; approved
+2026-11-18, and its expected values, set *C* and rule (b) the same day. The plan is
+below (the audit of every correction, the rules, and the result measured with a
+prototype), followed by the result and the review.*
 
 - **Goal:** fix the four defects in how LTP's input is cleaned. D6: pltax's KF303137
   replacement deletes the species. D7: pltax's per-record corrections were never
@@ -4572,7 +4593,8 @@ breaks any of this fails the build, naming the line.
 
 **Applying:** a spelling fix sets the species. A lineage fix sets the lineage. A
 renaming sets the species, and the lineage's genus (its sixth rank) to the corrected
-name's genus. *To decide:* the ranks above that genus. All 12 renamings but one stay in
+name's genus. *Decided (2026-11-18): rule (b)* for the ranks above that genus, which
+agrees with NCBI's record for AM747813. All 12 renamings but one stay in
 their family. AM747813, *Brevibacterium frigoritolerans*, moves from Actinomycetota to
 Bacillota, and LTP 10_2024 files its 18 other *Peribacillus* records under
 `Bacteria;Bacillota;Bacilli;Caryophanales;Bacillaceae`. Two rules:
@@ -4785,6 +4807,106 @@ the user's review; the squash into `M13: Corrections and normalization`, keeping
 plan's commit separate; `main` fast-forwarded; then ask about pushing. Green rewrites
 `miintax/data/ltp-corrections.ndjson` to the 28 records above and removes
 `miintax/data/gtdb-corrections.ndjson` (approved, decision 2).
+
+#### M13 result
+
+Implemented as the plan says: red `5cba10a`, green `5dca38e`, then refactor.
+
+- **The reference build** exits 0, and its files are byte-identical to the prototype's,
+  so every number in the plan holds: I1–I4 hold, and `miintax diff` against M11 is as
+  above. It logs:
+  ```
+  ltp_corrections: applied: 28
+  ltp_corrections: already corrected: 0
+  ltp_corrections: not in input: 0
+  ltp_corrections: no evidence: 0
+  ```
+- **Cost:** three builds each, alternating: M11 11.7–11.9 s and 3.95–4.03 GB at peak;
+  M13 11.9–12.3 s and 4.07–4.18 GB. The three M13 builds give identical files.
+- **Package data:** a wheel built from the repository holds
+  `miintax/data/ltp-corrections.ndjson`.
+
+##### Deviations from the plan
+
+- **A missing corrections file.** DuckDB's `read_text` gives no row for a file that
+  doesn't exist, rather than an error, so a mistyped path would have corrected nothing,
+  silently. `correct_ltp` requires the path to name exactly one file, and
+  `miintax build` checks it before anything is created (exit 2). A red test found this.
+- **KF303137's test** reads LTP 10_2024's lineage, which has the genus. The old test's
+  lineage, from an earlier LTP release, lacks it, so the species would take the genus's
+  place. The expected values are the approved ones.
+- **Temporary tables.** The file's lines and records are read into temporary tables,
+  dropped once `ltp_corrections` is built; the corrected records are parsed into one
+  that is dropped once `ltp_lineage` is updated.
+- **`lineage.trim`** is public, since `sources.py` uses it.
+
+##### Mutation checks
+
+Each mutant was applied to the source and the unit tier run; all 44 are killed.
+
+| Area | Mutants | Killed by |
+|---|---|---|
+| Outcomes | not in input never; already corrected never; already corrected, or stale, ignoring a renaming's genus; stale not raised | the outcome tests, the renaming's genus test, the stale tests and the CLI's stale test |
+| Evidence | a spelling needing both sources; a renaming needing one; NCBI ignoring the taxid, or taking any name class; GTDB comparing suffixes; a lineage fix unchecked; the cleaning keeping repeated or empty ranks; no warning | the applied and no-evidence tests, the taxid tests, `ltp_corrections`' rows and the lineage-fix tests |
+| Applying | nothing applied; every outcome applied; a renaming keeping its genus; LTP's placement ignored (rule a); a placement despite disagreement; a lineage fix setting the species | the applied tests, the two placement tests and the lineage-fix tests |
+| The file | two corrections of a record; a missing file; unknown or missing keys; empty text; an unknown kind; a lineage fix with a taxid; a species fix without one; one-word names; a spelling changing the genus; a correction of nothing; zero counts not logged | one malformed-file case each, the duplicate test, the missing-file test and the log test |
+| Normalization and NCBI | non-breaking spaces kept; a mis-decoded space keeping its `Â`; any `Â` replaced; nothing trimmed; lineage ranks not normalized; the species not normalized; `superkingdom` not read as `domain` | the whitespace cases, the trimming test, the subspecies test and `load_ncbi`'s test |
+| Build and command line | the build skipping corrections, or ignoring the given file; `--ltp-corrections` ignored, or not checked | the build and CLI corrections tests |
+
+##### Tests
+
+416 pass on all tiers, in 48 s; the unit tier, 394 passed and 22 skipped, takes 8.1 s
+in parallel.
+
+#### M13 review
+
+`/code-review medium` on `be82ae7..a7f376d` reported 10 findings. Four were fixed:
+review red `d29f15d` added a test for each, which failed, and review green fixed them.
+420 tests pass on all tiers, and the reference build's files don't change.
+
+**Fixed:**
+- **A taxid out of range.** `ncbi_taxid` accepted any JSON integer: a negative one
+  became "no evidence", and one past BIGINT's range failed with a bare conversion error
+  naming no line. A taxid must now be a positive integer that fits a BIGINT, or the
+  line is named as malformed.
+- **Blank lines.** A blank line holding a carriage return (a file with Windows line
+  endings), a tab or a non-breaking space was reported as "not JSON". Lines are now
+  trimmed of all Unicode whitespace, as LTP's names are.
+- **A refused file left a working table.** A file refused for two corrections of one
+  record left its temporary records table behind, so a second `correct_ltp` on the
+  same connection failed on the table instead. It is now dropped on every path.
+- **Milestone markers** in two parity tests' comments and docstrings ("the records M13
+  changes") now say what changes.
+
+**Dismissed:**
+- **A renaming whose corrected genus LTP doesn't place keeps its own ranks above it,
+  silently.** That is rule (b) as decided (2026-11-18): LTP's placement when its
+  records of the genus agree, the record's own otherwise. 6 of the 12 applied renamings
+  keep their own ranks, into 4 genera LTP has no record of (*Aliarcobacter*, the 3
+  *Borreliella*, *Parafannyhessea*, *Pseudobacter*), each staying in its family; the
+  other 6 take LTP's placement. `ltp_lineage` shows the result.
+- **A renaming LTP has half made** (the species renamed, its lineage's genus not)
+  fails the build as stale. That is decision 6: a record holding neither the original
+  nor the corrected value needs a person's look, and the message names the species and
+  the genus found and expected.
+- **Runs of whitespace aren't collapsed,** so a non-breaking space beside a space
+  would leave two. The decided rule is to replace and trim, and LTP 10_2024 has no
+  name with two spaces after normalization.
+- **The normalized records are computed four times.** `correct_ltp` takes 0.12 s in
+  all on the reference inputs.
+- **`_cleaned` repeats its split inside the second lambda.** A lineage has at most a
+  few ranks, and only lineage fixes (2) use it.
+- **A renaming within one genus could change the ranks above it.** It can't: the
+  record is itself one of LTP's records of that genus, so either they all agree, and
+  the placement is the record's own, or they don't, and the record keeps its own.
+
+**Recorded for later:** LTP 10_2024 has three more irregular lineages, none of them
+changed here. KY060010 (*Ulvibacterium marinum*) and OP600170 (*Candidatus
+Kirkpatrickella diaphorinae*) stop at the family, so the appended species takes the
+genus's place and fails to parse, as KF303137's did in an earlier release. MN080329
+(*Marnyiella aurantia*) is `Bacteria/Bacteroidota/Flavobacteriales/Weeksellaceae~/g__MFBS3-17`.
+One of the three is a tree tip. A lineage fix can only remove ranks, so fixing these
+needs another kind of correction.
 
 ### M14: Move reusable pieces into duckdb-miint
 

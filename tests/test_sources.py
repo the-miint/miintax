@@ -284,18 +284,61 @@ LTP_LINEAGE = "Bacteria;Bacillota;Bacilli;Bacillales;Bacillaceae;Bacillus"
 
 
 def ltp_lineages(con, tmp_path, *records):
-    """Load LTP records from a csv and return {id: corrected lineage string}."""
+    """Load LTP records from a csv and return {id: normalized lineage string}."""
     load_ltp(con, write_ltp(tmp_path / "ltp.csv", records))
     return dict(rows(con, "SELECT id, lineage FROM ltp_lineage"))
 
 
-def test_a_leading_space_before_bacteria_is_removed_once(con, tmp_path):
-    """18 LTP 10_2024 lineages start with ' Bacteria'. pltax's replace fixed the first
-    occurrence only, wherever it is."""
+def test_every_rank_of_an_ltp_lineage_is_trimmed(con, tmp_path):
+    """18 LTP 10_2024 lineages start with ' Bacteria', and MK554532's genus ends in a
+    space. Every rank is trimmed, so the lineage string holds the labels the parser
+    reads. pltax removed only the first ' Bacteria'."""
     got = ltp_lineages(
         con, tmp_path, ("A1", "Bacillus subtilis", " Bacteria;Bacillota; Bacteria")
     )
-    assert got["A1"] == "Bacteria;Bacillota; Bacteria;Bacillus subtilis"
+    assert got["A1"] == "Bacteria;Bacillota;Bacteria;Bacillus subtilis"
+
+
+@pytest.mark.parametrize(
+    "species, expected",
+    [
+        ("Oxalobacter paraformigenes\u00a0", "Oxalobacter paraformigenes"),
+        ("Croceivirga litoralis ", "Croceivirga litoralis"),
+        (
+            "Bifidobacterium longum\u00c2\u00a0subsp.\u00c2\u00a0Iuvenis",
+            "Bifidobacterium longum subsp. Iuvenis",
+        ),
+        ("Bacillus\u00a0subtilis", "Bacillus subtilis"),
+        ("Bacillus \u00c2bc", "Bacillus \u00c2bc"),
+    ],
+    ids=["trailing nbsp", "trailing space", "mis-decoded nbsp", "inner nbsp", "letter"],
+)
+def test_ltp_species_whitespace_is_normalized(con, tmp_path, species, expected):
+    """60 LTP 10_2024 species hold a non-breaking space: 58 at the end, and 2 inside a
+    subspecies name as UTF-8's bytes read as cp1252, 'Â' and a non-breaking space,
+    which nulled the species (OP696622). Each becomes a space, and the species is
+    trimmed. An 'Â' before anything else is a letter, and stays."""
+    got = ltp_lineages(con, tmp_path, ("A1", species, LTP_LINEAGE))
+    assert got["A1"] == f"{LTP_LINEAGE};{expected}"
+
+
+def test_a_mis_decoded_space_no_longer_nulls_a_subspecies(con, tmp_path):
+    """OP696622's subspecies name parses once its mis-decoded spaces are spaces."""
+    ltp_lineages(
+        con,
+        tmp_path,
+        (
+            "OP696622",
+            "Bifidobacterium longum\u00c2\u00a0subsp.\u00c2\u00a0Iuvenis",
+            "Bacteria;Actinomycetota;Actinomycetes;Bifidobacteriales;"
+            "Bifidobacteriaceae;Bifidobacterium",
+        ),
+    )
+    [lin] = [row[0] for row in rows(con, "SELECT lin FROM ltp_lineage")]
+    assert (lin["genus"], lin["species"]) == (
+        "Bifidobacterium",
+        "longum subsp. Iuvenis",
+    )
 
 
 def test_the_species_is_appended_to_the_lineage(con, tmp_path):
@@ -311,63 +354,27 @@ def test_the_species_is_appended_to_the_lineage(con, tmp_path):
     assert got == {"A1": LTP_LINEAGE + ";Bacillus subtilis", "A2": None, "A3": None}
 
 
-def test_aj288899_duplicated_phylum_is_collapsed(con, tmp_path):
-    """AJ288899's lineage repeats Bdellovibrionota, shifting every rank below it."""
-    got = ltp_lineages(
-        con,
-        tmp_path,
-        (
-            "AJ288899",
-            "Bdellovibrio exovorus",
-            "Bacteria;Bdellovibrionota;Bdellovibrionota;Bdellovibrionia;"
-            "Bdellovibrionales;Bdellovibrionaceae;Bdellovibrio",
-        ),
-    )
-    assert got["AJ288899"] == (
-        "Bacteria;Bdellovibrionota;Bdellovibrionia;Bdellovibrionales;"
-        "Bdellovibrionaceae;Bdellovibrio;Bdellovibrio exovorus"
-    )
-
-
-def test_hq223108_empty_rank_is_removed(con, tmp_path):
-    """HQ223108's lineage has an empty field after Actinomycetota, shifting every rank
-    below it."""
-    got = ltp_lineages(
-        con,
-        tmp_path,
-        (
-            "HQ223108",
-            "Solirubrobacter ginsenosidimutans",
-            "Bacteria;Actinomycetota;;Thermoleophilia;Solirubrobacterales;"
-            "Solirubrobacteraceae;Solirubrobacter",
-        ),
-    )
-    assert got["HQ223108"] == (
-        "Bacteria;Actinomycetota;Thermoleophilia;Solirubrobacterales;"
-        "Solirubrobacteraceae;Solirubrobacter;Solirubrobacter ginsenosidimutans"
-    )
-
-
-def test_kf303137_lineage_is_replaced_and_loses_its_species(con, tmp_path):
-    """KF303137's lineage lacked its genus. pltax set the whole lineage after appending
-    the species, so the record ends at genus."""
-    # pltax defect D6: changes in M13
+def test_kf303137_keeps_its_species(con, tmp_path):
+    """An earlier LTP release left KF303137's lineage without its genus, and pltax
+    replaced the whole lineage after appending the species, which deleted the species.
+    LTP 10_2024 has the genus, so nothing replaces it, and the species stays."""
     got = ltp_lineages(
         con,
         tmp_path,
         (
             "KF303137",
             "Aestuariibaculum suncheonense",
-            "Bacteria;Bacteroidota;Flavobacteriia;Flavobacteriales;Flavobacteriaceae",
+            "Bacteria;Bacteroidota;Flavobacteriia;Flavobacteriales;Flavobacteriaceae;"
+            "Aestuariibaculum",
         ),
     )
     assert got["KF303137"] == (
         "Bacteria;Bacteroidota;Flavobacteriia;Flavobacteriales;Flavobacteriaceae;"
-        "Aestuariibaculum"
+        "Aestuariibaculum;Aestuariibaculum suncheonense"
     )
     [lin] = [row[0] for row in rows(con, "SELECT lin FROM ltp_lineage")]
     assert lin["genus"] == "Aestuariibaculum"
-    assert lin["species"] is None
+    assert lin["species"] == "suncheonense"
 
 
 def test_cp1252_punctuation_is_read_as_pltax_read_it(con, tmp_path):
@@ -429,7 +436,8 @@ def test_an_html_page_given_as_ltp_raises(con, tmp_path):
 
 
 def test_ltp_tables_have_their_columns(con, tmp_path):
-    """ltp_raw holds the file as read; ltp_lineage the corrected string and its struct."""
+    """ltp_raw holds the file as read; ltp_lineage the normalized string and its
+    struct."""
     ltp_lineages(con, tmp_path, ("A1", "Bacillus subtilis", LTP_LINEAGE))
     assert columns(con, "SELECT * FROM ltp_raw") == ["accession", "species", "lineage"]
     assert columns(con, "SELECT * FROM ltp_lineage") == ["id", "lineage", "lin"]
@@ -488,7 +496,9 @@ def test_ncbi_names_query_with_a_taxdump():
 
 def test_load_ncbi_reads_every_name_with_its_rank(con, tmp_path):
     """The synonym pass looks up every name class (synonyms included) by rank, as
-    pltax's names-joined-to-nodes table did."""
+    pltax's names-joined-to-nodes table did. Taxdumps before 2025 call the domain rank
+    'superkingdom', and later ones 'domain'; both read as 'domain', so a domain can
+    match through a synonym with either."""
     node = ["", "0", "0", "11", "0", "0", "0", "0", "0", ""]
     write_dmp(
         tmp_path / "nodes.dmp",
@@ -513,7 +523,7 @@ def test_load_ncbi_reads_every_name_with_its_rank(con, tmp_path):
     assert sorted(got) == [
         (1, "all", "synonym", "no rank"),
         (1, "root", "scientific name", "no rank"),
-        (2, "Bacteria", "scientific name", "superkingdom"),
+        (2, "Bacteria", "scientific name", "domain"),
         (1224, "Proteobacteria", "synonym", "phylum"),
         (1224, "Pseudomonadota", "scientific name", "phylum"),
     ]

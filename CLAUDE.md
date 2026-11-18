@@ -96,9 +96,12 @@ $M diff OLD NEW --details changes.tsv          # what changed between two output
 
 ## Data
 
-- **Corrections:** `miintax/data/*.ndjson` hold pltax's per-record corrections to GTDB
-  and LTP species names. pltax never applied them (D7), and they stay unused until
-  M13.
+- **Corrections:** `miintax/data/ltp-corrections.ndjson` holds the corrections to LTP's
+  records that `build()` applies by default (`--ltp-corrections` names another file):
+  spelling fixes, renamings and lineage fixes. Each states the value it expects and
+  its evidence, and is checked against the NCBI names and GTDB at every build; one
+  that no longer matches LTP fails the build (DESIGN.md M13). A new correction needs
+  the same audit.
 - **Parity reference:**
   `/Users/dtmcdonald/ResearchWork/2023/2023.07.31-new-gg2-taxonomy/miintax-parity/`.
   It holds pltax's outputs, the unstable-id lists, `components/` (pltax's intermediate
@@ -146,6 +149,8 @@ $M diff OLD NEW --details changes.tsv          # what changed between two output
   `con.execute(...)` is fine. In miintax code, use `con.execute` throughout.
 - `regexp_extract` returns `''`, not NULL, when there is no match or a group doesn't
   take part in the match. pltax (polars) returns NULL in both cases.
+- `read_text` returns no row, not an error, for a file that doesn't exist (it takes a
+  glob). Count the rows when a missing file must fail.
 - DuckDB 2.0 rejects the arrow lambda (`x -> …`). Use `lambda x: …` or a list
   comprehension, `[f.id FOR f IN files]`.
 - LTP is cp1252. `read_csv(..., encoding = 'windows-1252')` decodes it exactly as

@@ -19,6 +19,7 @@ import sys
 
 import duckdb
 
+from miintax.corrections import LTP_CORRECTIONS
 from miintax.db import MiintUnavailable, connect
 from miintax.diff import SIDES, diff_outputs, read_side
 from miintax.diff import report as diff_report
@@ -73,6 +74,15 @@ def _parser():
         "--ltp-release",
         metavar="LTP_MM_YYYY",
         help="that LTP release's csv, downloaded once into the cache",
+    )
+    ltp.add_argument(
+        "--ltp-corrections",
+        default=LTP_CORRECTIONS,
+        metavar="PATH",
+        help=(
+            "corrections to LTP's records, one JSON object per line (default: "
+            "miintax's own); an empty file corrects nothing"
+        ),
     )
     build_parser.add_argument(
         "--taxdump",
@@ -166,6 +176,8 @@ def _check_build(build_parser, args):
         build_parser.error("give exactly one of --gtdb-metadata and --gtdb-release")
     if (args.ltp is None) == (args.ltp_release is None):
         build_parser.error("give exactly one of --ltp and --ltp-release")
+    if not os.path.isfile(args.ltp_corrections):
+        build_parser.error(f"--ltp-corrections: no file {args.ltp_corrections}")
     directory = os.path.dirname(args.output) or "."
     if not os.path.isdir(directory):
         build_parser.error(f"the output directory {directory} does not exist")
@@ -199,6 +211,7 @@ def _build(build_parser, args):
                 ltp=args.ltp,
                 ltp_release=args.ltp_release,
                 taxdump=args.taxdump,
+                ltp_corrections=args.ltp_corrections,
             )
             write_outputs(con, args.output, allow_violations=args.allow_violations)
     except _FAILURES as error:

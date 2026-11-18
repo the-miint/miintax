@@ -192,6 +192,55 @@ def test_an_os_error_during_the_build_exits_1(inputs, tmp_path, capsys, monkeypa
     assert "miintax: error: cannot write the cache" in capsys.readouterr().err
 
 
+def correction(original):
+    """A corrections file line: AB000002's species, expected as original, is Bacillus
+    subtilis, which the tiny build's GTDB confirms."""
+    return (
+        '{"accession": "AB000002", "kind": "spelling", '
+        f'"original": "{original}", "corrected": "Bacillus subtilis", '
+        '"ncbi_taxid": 1423, "evidence": "a test"}\n'
+    )
+
+
+def test_ltp_corrections_names_the_corrections_file(inputs, tmp_path):
+    """--ltp-corrections applies another corrections file in place of miintax's own:
+    here AB000002 becomes Bacillus subtilis, and matches at species."""
+    path = tmp_path / "corrections.ndjson"
+    path.write_text(correction("Bacillus novus"))
+    argv = arguments(inputs, tmp_path / "out", "--ltp-corrections", str(path))
+    assert main(argv) == 0
+    primary = (tmp_path / "out.primary.tsv").read_text()
+    assert (
+        "AB000002\td__Bacteria; p__Bacillota; c__Bacilli; o__Bacillales; "
+        "f__Bacillaceae; g__Bacillus; s__Bacillus subtilis\n"
+    ) in primary
+    assert (tmp_path / "out.secondary.tsv").read_text() == ""
+
+
+def test_a_missing_ltp_corrections_file_exits_2(inputs, tmp_path, capsys):
+    """A corrections file that doesn't exist is a usage error, reported before
+    anything is created."""
+    missing = tmp_path / "missing.ndjson"
+    argv = arguments(inputs, tmp_path / "out", "--ltp-corrections", str(missing))
+    with pytest.raises(SystemExit) as exit:
+        main(argv)
+    assert exit.value.code == 2
+    assert str(missing) in capsys.readouterr().err
+    assert not (tmp_path / "out.duckdb").exists()
+
+
+def test_a_stale_correction_exits_1_naming_the_record(inputs, tmp_path, capsys):
+    """A correction expecting a value LTP no longer has fails the build: it exits 1,
+    naming the record, the value found and the value expected, and writes no file."""
+    path = tmp_path / "corrections.ndjson"
+    path.write_text(correction("Bacillus vetus"))
+    argv = arguments(inputs, tmp_path / "out", "--ltp-corrections", str(path))
+    assert main(argv) == 1
+    err = capsys.readouterr().err
+    assert "AB000002 has 'Bacillus novus', expected 'Bacillus vetus'" in err
+    assert not (tmp_path / "out.primary.tsv").exists()
+
+
 def test_a_missing_miint_extension_exits_1(inputs, tmp_path, capsys):
     """--miint-extension loads that miint build; one that doesn't exist is named."""
     missing = tmp_path / "miint.duckdb_extension"
@@ -428,6 +477,7 @@ def test_build_help_lists_the_options(capsys):
         "--gtdb-release",
         "--ltp",
         "--ltp-release",
+        "--ltp-corrections",
         "--taxdump",
         "--tree",
         "--output",

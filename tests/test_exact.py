@@ -214,9 +214,8 @@ def test_a_synonym_at_a_more_specific_rank_beats_an_exact_match(con):
 )
 def test_synonyms_use_the_rank_string_literally(con, ncbi_rank, expected):
     """A synonym counts only when NCBI's rank name equals the rank being matched.
-    Taxdumps from before 2025 call the domain rank 'superkingdom', so with them no
-    record ever matches a domain through a synonym."""
-    # pltax defect D14: changes in M13
+    Taxdumps from before 2025 call the domain rank 'superkingdom'; load_ncbi reads it
+    as 'domain', so the pass sees only 'domain'."""
     result = run(
         con,
         [("G1", "Bacteria;pA;cA;oA;fA;gA;gA sA")],

@@ -286,8 +286,8 @@ def test_field_trims_unicode_whitespace(con):
 
 def test_inner_non_breaking_space_is_not_a_label(con):
     """A non-breaking space inside a name fails the label pattern, so the rank is
-    NULL. This is how pltax treats the LTP rows that have one."""
-    # pltax defect D8: changes in M13
+    NULL. The parser keeps this; load_ltp turns LTP's non-breaking spaces into spaces
+    before it parses LTP's lineages, so no LTP name meets it."""
     [parsed] = parse(con, "Bacteria;P;C;O;F;Bacillus;Bacillus\u00a0subtilis")
     assert parsed["genus"] == "Bacillus"
     assert parsed["species"] is None

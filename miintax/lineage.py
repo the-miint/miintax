@@ -43,7 +43,8 @@ def _struct(values):
     return "{" + ", ".join(f"{literal(k)}: {v}" for k, v in values.items()) + "}"
 
 
-def _trim(x):
+def trim(x):
+    """SQL for x trimmed of Unicode whitespace at both ends."""
     pattern = f"^{_WHITE_SPACE}+|{_WHITE_SPACE}+$"
     return f"regexp_replace({x}, {literal(pattern)}, '', 'g')"
 
@@ -51,7 +52,7 @@ def _trim(x):
 def _field_of(parts, rank):
     """A rank's field from a lineage already split on ';'. DuckDB lists are 1-based,
     and an index past the end gives NULL."""
-    return _trim(f"{parts}[{RANKS.index(rank) + 1}]")
+    return trim(f"{parts}[{RANKS.index(rank) + 1}]")
 
 
 def _extract(x, pattern, group):

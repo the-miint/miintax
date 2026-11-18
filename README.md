@@ -15,8 +15,9 @@ strain has a genome in GTDB now takes GTDB's lineage for that genome; the other 
 are placed by their names and the tree, and a record of a genus GTDB splits, left above
 genus, takes the ranks all of that genus's GTDB genomes share. The secondary file
 completes records from LTP as one taxonomy with the primary file, so a build of today's
-inputs holds every invariant below. `DESIGN.md` has the design, the milestones and
-their status.
+inputs holds every invariant below. LTP's typos and outdated names are corrected, each
+correction checked against NCBI and GTDB at every build. `DESIGN.md` has the design,
+the milestones and their status.
 
 ## Usage
 
@@ -31,6 +32,12 @@ stage in `gg2.duckdb`. miintax reads GTDB's metadata only: GTDB's `qc_failed` fi
 genomes that failed GTDB's quality checks, isn't used. `--gtdb-release 232` and
 `--ltp-release LTP_10_2024` download a release once into a cache instead. `miintax build
 --help` lists every option.
+
+LTP's records are corrected from `miintax/data/ltp-corrections.ndjson`: spelling fixes,
+and renamings that both NCBI and GTDB confirm. Each correction states the value it
+expects; one that no longer matches LTP fails the build, and one the inputs don't
+confirm is skipped with a warning. `--ltp-corrections PATH` uses another file, and an
+empty file corrects nothing.
 
 Before writing, a build checks that its outputs hold four invariants:
 - each label has exactly one parent, over both files;

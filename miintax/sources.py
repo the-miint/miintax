@@ -13,7 +13,7 @@ from pathlib import Path
 import duckdb
 
 from miintax.constants import RANKS, TAGS
-from miintax.lineage import field, parse_lineages, remove_tag
+from miintax.lineage import field, parse_lineages, remove_tag, trim
 from miintax.sql import duplicates, identifier, literal, sample
 
 log = logging.getLogger(__name__)
@@ -38,20 +38,9 @@ LTP_COLUMNS = (
     "_unused2",
 )
 
-# pltax's corrections to LTP lineages, applied in order after the species is appended.
-# Each replaces the first match only.
-LTP_LINEAGE_FIXES = (
-    ("Bdellovibrionota;Bdellovibrionota", "Bdellovibrionota"),  # AJ288899
-    ("Actinomycetota;;Thermoleophilia", "Actinomycetota;Thermoleophilia"),  # HQ223108
-)
-# pltax's whole-lineage replacements. KF303137's lineage lacked its genus; pltax
-# replaced it after appending the species, so the record ends at genus.
-LTP_LINEAGE_REPLACEMENTS = {
-    "KF303137": (
-        "Bacteria;Bacteroidota;Flavobacteriia;Flavobacteriales;Flavobacteriaceae;"
-        "Aestuariibaculum"
-    ),
-}
+# A non-breaking space, or UTF-8's bytes for one (C2 A0) read as cp1252: 'Â' and
+# U+00A0. LTP 10_2024 has both, in species names.
+_NON_BREAKING = r"\x{C2}\x{A0}|\x{A0}"
 
 
 def _create(con, table, query, what):
@@ -215,10 +204,44 @@ def _ltp_csv(source):
     )
 
 
+def normalized(x):
+    """SQL for LTP value x with every non-breaking space a space, trimmed of
+    whitespace."""
+    return trim(f"regexp_replace({x}, {literal(_NON_BREAKING)}, ' ', 'g')")
+
+
+def ltp_records():
+    """SQL for ltp_raw's records as (accession, species, lineage), normalized: the
+    species and each rank of the lineage."""
+    lineage = (
+        "array_to_string(list_transform(string_split(lineage, ';'), "
+        f"lambda part: {normalized('part')}), ';')"
+    )
+    return (
+        f"SELECT accession, {normalized('species')} AS species, {lineage} AS lineage "
+        "FROM ltp_raw"
+    )
+
+
+def build_ltp_lineage(con, records, target="ltp_lineage"):
+    """Create target(id, lineage, lin) from records, SQL for (accession, species,
+    lineage): each lineage with its species appended, NULL if either is NULL, and its
+    struct."""
+    parse_lineages(
+        con,
+        f"(SELECT accession AS id, lineage || ';' || species AS lineage "
+        f"FROM ({records}))",
+        "id",
+        "lineage",
+        target,
+        keep=("lineage",),
+    )
+
+
 def load_ltp(con, source):
     """Create ltp_raw(accession, species, lineage) from LTP's csv, or from a parquet in
-    pltax's LTP cache layout, and ltp_lineage(id, lineage, lin) from it, with pltax's
-    corrections."""
+    pltax's LTP cache layout, as read, and ltp_lineage(id, lineage, lin) from its
+    records, normalized."""
     if str(source).endswith(".parquet"):
         rows = f"read_parquet({literal(source)})"
     else:
@@ -244,20 +267,7 @@ def load_ltp(con, source):
             f"{outside}"
         )
 
-    # pltax removed the first ' Bacteria' (18 lineages start with it), appended the
-    # species (NULL if either part is NULL), then applied its corrections.
-    lineage = "regexp_replace(lineage, ' Bacteria', 'Bacteria') || ';' || species"
-    for error, fixed in LTP_LINEAGE_FIXES:
-        lineage = f"regexp_replace({lineage}, {literal(error)}, {literal(fixed)})"
-    replacements = " ".join(
-        f"WHEN {literal(accession)} THEN {literal(replacement)}"
-        for accession, replacement in LTP_LINEAGE_REPLACEMENTS.items()
-    )
-    source_sql = (
-        f"(SELECT accession AS id, CASE accession {replacements} ELSE {lineage} END "
-        "AS lineage FROM ltp_raw)"
-    )
-    parse_lineages(con, source_sql, "id", "lineage", "ltp_lineage", keep=("lineage",))
+    build_ltp_lineage(con, ltp_records())
     n = con.execute("SELECT count(*) FROM ltp_lineage").fetchone()[0]
     log.info("ltp_lineage: %d rows", n)
 
@@ -266,11 +276,13 @@ def load_ltp(con, source):
 
 
 def ncbi_names_query(taxdump=None):
-    """SQL for every NCBI name (all classes) with its node's rank. With no taxdump,
-    miint downloads the current dump and caches it."""
+    """SQL for every NCBI name (all classes) with its node's rank. Taxdumps before 2025
+    call the domain rank 'superkingdom', and later ones 'domain'; both read as
+    'domain'. With no taxdump, miint downloads the current dump and caches it."""
     source = "" if taxdump is None else literal(taxdump)
     return (
-        "SELECT n.taxid, n.name, n.name_class, t.rank "
+        "SELECT n.taxid, n.name, n.name_class, "
+        "CASE t.rank WHEN 'superkingdom' THEN 'domain' ELSE t.rank END AS rank "
         f"FROM read_ncbi_taxdump_names({source}) AS n "
         f"JOIN read_ncbi_taxdump({source}) AS t ON t.node_index = n.taxid"
     )

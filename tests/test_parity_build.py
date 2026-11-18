@@ -1,7 +1,7 @@
 """End-to-end parity: a build from the raw reference inputs (GTDB r232's files, LTP
 10_2024's csv, the taxdump and the tree) against pltax's output, ref1.
 
-Six sets of ids are left out of the comparison:
+Seven sets of ids are left out of the comparison:
 - U, pltax's unstable ids: their lines differ between pltax's two runs;
 - A, the ids miintax flags as ambiguous, with n_alternatives > 1 in the exact pass or
   in the name-and-tree assignment: pltax chose among their candidates arbitrarily;
@@ -16,14 +16,17 @@ Six sets of ids are left out of the comparison:
 - S, the LTP ids whose secondary line takes the one piece of a split genus that their
   lineage allows, where GTDB doesn't use LTP's genus as written: pltax wrote LTP's
   genus, and miintax writes GTDB's piece, by decision. Only their secondary lines
-  change, so S is left out of the secondary file's comparison alone.
+  change, so S is left out of the secondary file's comparison alone;
+- C, the LTP ids whose parsed lineage differs from pltax's: the records the
+  corrections and the whitespace normalization change, by decision. P and T are taken
+  outside C, so they stay the polyphyletic pass's and the type strain's differences.
 Every other line must be byte-identical to ref1's, in both files, and every unstable id
 must be one miintax flags as ambiguous: otherwise the source of pltax's instability
 hasn't been found.
 """
 
 import pytest
-from reference import left_out, pltax_final
+from reference import from_pltax, left_out, pltax_final
 
 from miintax.output import write_outputs
 from miintax.pipeline import build
@@ -42,6 +45,17 @@ BY_TYPE_STRAIN = """
 
 # The records whose secondary line takes a piece of their split genus.
 BY_PIECE = "SELECT id FROM secondary_fill WHERE piece"
+
+
+def by_correction(theirs):
+    """SQL for the LTP ids whose parsed lineage differs from pltax's, in the
+    ltp_lineage component at path theirs."""
+    return f"""
+        SELECT o.id FROM ltp_lineage o
+        JOIN (SELECT accession_greengenes2 AS id,
+                     {from_pltax("lineage_ltp_struct")} AS lin
+              FROM read_parquet({literal(theirs)})) t USING (id)
+        WHERE o.lin IS DISTINCT FROM t.lin"""
 
 
 @pytest.fixture
@@ -114,7 +128,7 @@ def _compare(con, ours, theirs, unstable, here=None):
 
 
 def test_the_build_matches_pltax_outside_the_excluded_ids(built, parity_file):
-    """Outside U, A, P, T and Q, and in the secondary file S, both files equal
+    """Outside U, A, P, T, Q and C, and in the secondary file S, both files equal
     ref1's line for line, and every unstable id is flagged ambiguous. Per file: our
     lines, ref1's, the excluded ids in ours and in ref1's, the kept lines, the kept
     lines only one side has (none), the unstable ids not flagged (none), and whether
@@ -122,33 +136,42 @@ def test_the_build_matches_pltax_outside_the_excluded_ids(built, parity_file):
     holds a '"' or a carriage return.
 
     Our primary file has 825 lines fewer than ref1's: the qc_failed genomes that are
-    tree tips, in Q. The secondary file has 2,307 lines fewer than ref1's, all for
+    tree tips, in Q. The secondary file has 2,323 lines fewer than ref1's, all for
     excluded ids: a record whose type strain gives it a species is complete in the
     primary file, and needs no secondary line."""
     con, prefix = built
     theirs = pltax_final(parity_file("components/ltp_after_polyphyletic.parquet"))
     con.execute(f"CREATE TABLE ambiguous AS {AMBIGUOUS}")
     con.execute(
+        "CREATE TABLE corrected AS "
+        + by_correction(parity_file("components/ltp_lineage.parquet"))
+    )
+    con.execute(
         f"""CREATE TABLE polyphyletic AS
         SELECT o.id
         FROM name_assignment o JOIN ({theirs}) t ON t.id = o.id
         WHERE o.id NOT IN (SELECT id FROM ambiguous)
+          AND o.id NOT IN (SELECT id FROM corrected)
           AND NOT (o.lin IS NOT DISTINCT FROM t.lin
                    AND o.rank IS NOT DISTINCT FROM t.rank
                    AND o.method IS NOT DISTINCT FROM t.method)"""
     )
-    con.execute(f"CREATE TABLE type_strains AS {BY_TYPE_STRAIN}")
+    con.execute(
+        f"CREATE TABLE type_strains AS SELECT id FROM ({BY_TYPE_STRAIN}) "
+        "WHERE id NOT IN (SELECT id FROM corrected)"
+    )
     con.execute(f"CREATE TABLE pieces AS {BY_PIECE}")
     con.execute(
         "CREATE TABLE by_decision AS SELECT id FROM polyphyletic "
-        "UNION SELECT id FROM type_strains UNION SELECT id FROM left_out"
+        "UNION SELECT id FROM type_strains UNION SELECT id FROM left_out "
+        "UNION SELECT id FROM corrected"
     )
     sizes = con.execute(
         "SELECT (SELECT count(*) FROM ambiguous), (SELECT count(*) FROM polyphyletic), "
         "(SELECT count(*) FROM type_strains), (SELECT count(*) FROM left_out), "
-        "(SELECT count(*) FROM pieces)"
+        "(SELECT count(*) FROM pieces), (SELECT count(*) FROM corrected)"
     ).fetchone()
-    assert sizes == (350, 671, 2_907, 151_024, 1)
+    assert sizes == (350, 666, 2_906, 151_024, 1, 29)
 
     results = {
         name: _compare(
@@ -161,8 +184,8 @@ def test_the_build_matches_pltax_outside_the_excluded_ids(built, parity_file):
         for name, here in (("primary", None), ("secondary", "pieces"))
     }
     assert results == {
-        "primary": (28_800, 29_625, 2_800, 3_625, 26_000, 0, 0, 0, True),
-        "secondary": (2_590, 4_897, 332, 2_639, 2_258, 0, 0, 0, True),
+        "primary": (28_800, 29_625, 2_815, 3_640, 25_985, 0, 0, 0, True),
+        "secondary": (2_574, 4_897, 329, 2_652, 2_245, 0, 0, 0, True),
     }
 
 
@@ -179,7 +202,7 @@ def test_provenance_covers_the_primary_file(built):
 
 
 def test_type_strains_decide_most_records(built):
-    """Of the 17,097 LTP records with a type-strain genome in GTDB, 16,962 take its
+    """Of the 17,120 LTP records with a type-strain genome in GTDB, 16,985 take its
     lineage. 120 keep their name-and-tree lineage, which agrees with their type genomes
     and goes deeper; 15 keep it because their name and the tree agree against their
     type genome at phylum, class or order. Every record has one final row, and 66 end
@@ -189,15 +212,15 @@ def test_type_strains_decide_most_records(built):
     outcomes = con.execute(
         "SELECT outcome, count(*) FROM type_strain_assignment GROUP BY ALL"
     ).fetchall()
-    assert dict(outcomes) == {"used": 16_962, "name_deeper": 120, "contradicted": 15}
+    assert dict(outcomes) == {"used": 16_985, "name_deeper": 120, "contradicted": 15}
     by_method = con.execute(
         "SELECT method, count(*) FROM ltp_assignment GROUP BY ALL"
     ).fetchall()
     assert dict(by_method) == {
-        "type_strain": 16_962,
-        "exact": 2_491,
-        "ncbi_synonym": 129,
-        "phylogenetic": 634,
+        "type_strain": 16_985,
+        "exact": 2_470,
+        "ncbi_synonym": 128,
+        "phylogenetic": 633,
         "consensus": 66,
         None: 4,
     }
@@ -210,6 +233,17 @@ def test_type_strains_decide_most_records(built):
         "class": 5,
         "order": 30,
         "family": 70,
-        "genus": 1_366,
-        "species": 8_296,
+        "genus": 1_367,
+        "species": 8_304,
     }
+
+
+def test_every_packaged_correction_applies_to_the_reference_inputs(built):
+    """miintax's own corrections were checked against LTP 10_2024, the reference
+    taxdump and GTDB r232: each of the 28 finds the value it expects, and its
+    evidence."""
+    con, _ = built
+    outcomes = con.execute(
+        "SELECT outcome, count(*) FROM ltp_corrections GROUP BY outcome"
+    ).fetchall()
+    assert outcomes == [("applied", 28)]

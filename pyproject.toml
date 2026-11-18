@@ -19,6 +19,10 @@ miintax = "miintax.cli:main"
 [tool.setuptools]
 packages = ["miintax"]
 
+# The corrections to LTP's records that build() applies by default.
+[tool.setuptools.package-data]
+miintax = ["data/*.ndjson"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 # -ra reports every skip with its reason, so a skipped tier is never silent. Tests run
