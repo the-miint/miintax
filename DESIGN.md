@@ -3009,6 +3009,8 @@ explained.*
     `packages = ["miintax"]` alone leaves them out of a wheel, though an editable
     install finds them.
 
+  **Plan approved (2026-11-18);** see below.
+
 ### M9: Type strains first
 
 *Status: done (2026-11-13); reviewed and approved. Plan: required. One milestone in
@@ -4363,6 +4365,426 @@ Both files of the reference build are identical to green's.
   LTP record's, as the addendum's plan says.
 - **The log's cost:** the finding assumed about 150,000 rows. `secondary_fill` has
   2,737, and the query took 0.014 s; the fix above makes it a plain count anyway.
+
+### M13: Corrections and normalization
+
+*Status: plan approved 2026-11-18; its expected values await approval. Plan:
+required. The plan is below: the audit of every correction, the rules, and the result
+measured with a prototype.*
+
+- **Goal:** fix the four defects in how LTP's input is cleaned. D6: pltax's KF303137
+  replacement deletes the species. D7: pltax's per-record corrections were never
+  applied, so LTP's typos remain. D8: non-breaking spaces in LTP's names; a mis-decoded
+  one inside a name nulls the species. D14: the reference taxdump calls the domain rank
+  `superkingdom`, so no record ever matches a domain through a synonym.
+- **Decided (2026-11-17 and 2026-11-18),** after the user asked on 2026-11-13 that
+  every correction be checked before any is applied:
+  1. **Records that only add an NCBI taxid are removed:** 56 GTDB and 49 LTP records
+     whose original and corrected names are equal. pltax's comment says the files were
+     to "retain ncbi tax id", and miintax reads no per-record NCBI taxid (D13).
+  2. **The GTDB corrections file is retired.** miintax takes GTDB's names as GTDB
+     publishes them, and has no GTDB correction code.
+  3. **Two kinds of LTP species correction are applied:**
+     - a ***spelling*** fix keeps the genus, and fixes an epithet LTP truncates or
+       misspells, or LTP's formatting. Evidence: the corrected name is NCBI's
+       scientific name for the record's taxid, **or** a species in the loaded GTDB;
+     - a ***renaming*** gives the species another name, usually another genus.
+       Evidence: NCBI's scientific name **and** a GTDB species.
+  4. **A record whose evidence fails is removed from the file,** with its reason
+     below.
+  5. **Evidence is checked again at every build,** against the taxdump and the GTDB
+     loaded: "we cannot overfit to specific versions of LTP and GTDB as those systems
+     make new releases". A correction whose evidence fails is skipped with a warning
+     naming it.
+  6. **A correction states the value it expects.** If the record already has the
+     corrected value, the correction is logged and skipped. If it has any other value,
+     **the build fails**, naming the records. If the accession isn't in the LTP input,
+     the correction doesn't apply, and is counted in the log.
+  7. **pltax's lineage fixes move into the data file:** AJ288899 (its phylum repeated)
+     and HQ223108 (an empty rank). **KF303137's replacement is dropped** (D6): LTP
+     10_2024's lineage has the genus.
+  8. **LTP's whitespace is normalized:** `Â` followed by a non-breaking space (UTF-8's
+     bytes for it, read as cp1252), and any other non-breaking space, becomes a space;
+     then the species and each rank of the lineage are trimmed. This fixes D8, and
+     replaces pltax's removal of the first ` Bacteria`.
+  9. **NCBI's `superkingdom` rank reads as `domain`** (D14).
+  10. **`miintax/data/*.ndjson` is declared as package data.**
+
+#### M13 plan
+
+##### The audit: every correction record
+
+Checked against LTP 10_2024 (with its whitespace normalized), the reference taxdump
+and GTDB r232. "NCBI" means the corrected name is the scientific name of the record's
+taxid; "GTDB" means r232 has a species with the corrected name's genus and epithet,
+ignoring GTDB's suffixes.
+
+**The GTDB file (58 records) is retired.**
+- 56 only add a taxid. 54 of the 58 ids are not GTDB r232 genomes; 36 are tree tips.
+- Its two renamings:
+  - G900660435, *Mycoplasma orale* to *Metamycoplasma orale*: r232 already has
+    *Metamycoplasma orale* for it;
+  - G000420225, *Mycoplasma moatsii* to *Mesomycoplasma moatsii*: not in r232.
+
+**The LTP file (108 records): 26 are kept and 82 removed.** 59 change a name: 21 keep
+the genus and 38 change it. The new file also holds pltax's 2 lineage fixes, which
+were in its code: 28 records in all.
+
+*Kept: 14 spelling fixes.* Each was in LTP 10_2024 with the original name.
+
+| Accession | LTP 10_2024 | Corrected | What LTP gets wrong | Evidence |
+|---|---|---|---|---|
+| KJ606916 | *Yersinia rochesterensi* | *Yersinia rochesterensis* | truncated epithet | NCBI, GTDB |
+| MW540506 | *Bifidobacterium choladohabitan* | *B. choladohabitans* | truncated epithet | NCBI |
+| MN955413 | *Chryseobacterium caseinilyticu* | *C. caseinilyticum* | truncated epithet | NCBI, GTDB |
+| MT180568 | *Halomonas bachuensi* | *H. bachuensis* | truncated epithet | GTDB (NCBI: *Billgrantia bachuensis*) |
+| DQ296030 | *Humidesulfovibrio arcti* | *H. arcticus* | truncated epithet | NCBI |
+| MK085088 | *Nocardioides lijunqinia* | *N. lijunqiniae* | truncated epithet | NCBI, GTDB |
+| MG768961 | *Pedobacter pollutisol* | *P. pollutisoli* | truncated epithet | NCBI |
+| LR797591 | *Pseudomonas neuropathic* | *P. neuropathica* | truncated epithet | NCBI |
+| KY310591 | *Altericroceibacterium endophyticus* | *A. endophyticum* | epithet's gender | NCBI, GTDB |
+| HQ433466 | *Litchfieldia salsus* | *L. salsa* | epithet's gender | NCBI, GTDB |
+| KX865139 | *Niallia endozanthoxylicus* | *N. endozanthoxylica* | epithet's gender | NCBI |
+| DQ504377 | *Salibacterium aidingensis* | *S. aidingense* | epithet's gender | NCBI, GTDB |
+| AB009936 | *Staphylococcus urealyticus* | *S. ureilyticus* | the corrected spelling | NCBI, GTDB |
+| ADMV01000001 | *Streptococcus oralis oralis subsp. oralis* | *S. oralis subsp. oralis* | the epithet repeated | NCBI |
+
+*Kept: 12 renamings,* each confirmed by both NCBI and GTDB, and each in LTP 10_2024
+with the original name and the original genus in its lineage.
+
+| Accession | LTP 10_2024 | Corrected |
+|---|---|---|
+| L14624 | *Arcobacter cryaerophilus* | *Aliarcobacter cryaerophilus* |
+| HE582779, D67023, D67022 | *Borrelia spielmanii*, *B. tanukii*, *B. turdi* | *Borreliella* |
+| AB682225, EU516352, GQ259742 | *Chryseobacterium palustre*, *C. solincola*, *C. yonginense* | *Kaistella palustris*, *K. solincola*, *K. yonginensis* |
+| FJ713810 | *Chryseobacterium buanense* | *Soonwooa buanensis* |
+| FN178463 | *Olsenella umbonata* | *Parafannyhessea umbonata* |
+| AM747813 | *Brevibacterium frigoritolerans* | *Peribacillus frigoritolerans* |
+| GQ339899 | *Pseudoflavitalea ginsenosidimutans* | *Pseudobacter ginsenosidimutans* |
+| CP000267 | *Albidiferax ferrireducens* | *Rhodoferax ferrireducens* |
+
+*Added: pltax's 2 lineage fixes,* from its code (`LTP_LINEAGE_FIXES` in
+`miintax/sources.py`), which LTP 10_2024 still needs:
+- AJ288899 (*Bacteriovorax stolpii*): `Bacteria;Bdellovibrionota;Bdellovibrionota;…`
+  repeats the phylum, shifting every rank below it;
+- HQ223108 (*Thermoleophilum minutum*): `Bacteria;Actinomycetota;;Thermoleophilia;…`
+  has an empty rank after the phylum.
+
+*Removed: 49 that only add a taxid* (decision 1): AAGX01000019, AB021404, AB244764,
+AB245347, AB278570, AB680686, AF125878, AF418179, AM849034, AUAL01000024, AY457067,
+AY457084, CP001087, CP002881, CP012573, DQ991964, EU560726, EU580141, FJ655918,
+GU434243, HE614873, HE860713, JN175340, JN399173, KF265350, KJ632518, KR698371,
+KT962840, KU201962, KX129901, KX987135, M23933, M23940, MF983698, MG200147, MG780325,
+MH043116, MK007076, MK300544, MN381950, MN620389, MN620391, MN911321, MT556637,
+MW811459, MZ041112, U09761, U30254, X75620. LTP 10_2024 has another name for 6 of
+them: 5 *Mycoplasmoides* species it files as *Mycoplasma*, and EU580141 *Treponema
+caldarium*, now *Gracilinema caldarium*.
+
+*Removed: 24 renamings without evidence* (decision 4):
+- **14 to *Alkalihalobacillus*:** AB043858 *akibai*, AJ606037 *alkalisediminis*,
+  CP019985 *clausii*, X76446 *gibsonii*, HM054473 *hunanensis*, LN610501
+  *kiskunsagensis*, AB086897 *krulwichiae*, GQ292773 *nanhaiisediminis*, KR611043
+  *oceani*, AY258614 *patagoniensis*, HQ620634 *shacheensis*, KY612314
+  *urbisdiaboli*, AB043851 *wakoensis*, HM054474 *xiaoxiensis*. For 13 of them LTP,
+  NCBI and GTDB r232 all use the original name, in *Halalkalibacter* or *Shouchella*,
+  and neither NCBI nor GTDB has the species in *Alkalihalobacillus*. X76446 is also
+  stale: LTP 10_2024 and NCBI have *Alkalicoccobacillus gibsonii*.
+- **8 confirmed by one source or none:**
+  - EF440185 *Rhizobium selenitireducens* to *Allorhizobium*: GTDB only (NCBI:
+    *Ciceribacter selenitireducens*);
+  - AB021189 *Lederbergia lentus* to *Bacillus lentus*: neither (NCBI: *Lederbergia
+    lenta*);
+  - U96917 *Geomonas bremense* to *Citrifermentans bremense*: NCBI only; GTDB has no
+    *Citrifermentans*;
+  - LC329340 *Spongiibacterium fuscum* to *Coraliitalea coralii*: NCBI only; GTDB has
+    the original;
+  - MH454613 *Bacillus salinus* to *HMF5848 sp003944835*: GTDB only. The corrected name
+    is a GTDB placeholder, and NCBI's name for the taxid is *Bacillus sp. (in:
+    firmicutes)*;
+  - LN810645 *Cereibacter alkalitolerans* to *Luteovulum alkalitolerans*: neither; NCBI
+    and GTDB use the original;
+  - AB012590 *Zimmermannella alba* to *Pseudoclavibacter alba*: NCBI only;
+  - FR733664 *Treponema stenostreptum* to *Spirochaeta stenostrepta*: neither (NCBI:
+    *Zuelzera stenostrepta*).
+- **2 that give another epithet in the same genus,** so they are renamings, not
+  spelling fixes: MH355952 *Komagataeibacter pomaceti* to *K. cocois*: neither (NCBI:
+  *Novacetimonas cocois*); KY019172 *Staphylococcus ursi* to *Staphylococcus
+  sp010365305*: GTDB only (a placeholder; NCBI's name for the taxid is *Staphylococcus
+  sp. MI 10-1553*).
+
+*Removed: 3 spelling fixes without evidence:* JAHSTU000000000 *Pseudomonas
+azerbaijanoccidentalis* to *azerbaijanoccidens*, CP077078 *P. azerbaijanorientalis* to
+*azerbaijanoriens*, and CP077075 *P. xanthosomatis* to *xanthosomae*. NCBI and GTDB
+both use LTP's spelling.
+
+*Removed: 2 stale spelling fixes,* which would fail the build: AF412976 expects
+*Mycoplasmopsis cricetul* and FJ226577 *Mycoplasmopsis gallopavoni*. LTP 10_2024 has
+*Mycoplasma cricetuli* and *Mycoplasma gallopavonis*: the epithets are fixed, and LTP
+files them under *Mycoplasma*.
+
+*Removed: 3 not in LTP 10_2024:* X94967, ABOU02000049 and AAVP02000040, the
+*Ruminococcus* species *gnavus*, *lactaris* and *torques*, to *Mediterraneibacter*.
+
+*Removed: 1 already corrected:* AB021399 *Pseudomonas cissicola* to *Xanthomonas
+cissicola*, which LTP 10_2024 has.
+
+##### The rules
+
+**The data file,** `miintax/data/ltp-corrections.ndjson`: one JSON object per line, with
+exactly these keys.
+- `accession`: LTP's accession.
+- `kind`: `spelling`, `renaming` or `lineage`. A spelling and a renaming correct the
+  species name; a lineage fix corrects the lineage.
+- `original`: the value expected in the input, after normalization: the species name,
+  or the lineage without the species.
+- `corrected`: the value set.
+- `ncbi_taxid`: the taxid whose scientific name confirms the corrected name; `null` for
+  a lineage fix.
+- `evidence`: why the record was added, and what confirmed it then. For example,
+  "LTP truncates the epithet; the corrected name is NCBI's scientific name for the
+  taxid, and a GTDB r232 species".
+
+A spelling fix keeps the genus, and an accession has at most one record. A file that
+breaks any of this fails the build, naming the line.
+
+**Normalization,** in `load_ltp`: decision 8. `ltp_raw` keeps the file as read, and
+`ltp_lineage` is built from the normalized values.
+
+**The outcome of each record,** in this order:
+1. **not in input:** LTP has no record with the accession;
+2. **already corrected:** the record has the corrected value. For a renaming, its
+   lineage's genus must also be the corrected name's genus;
+3. **stale:** the record has any other value than `original`. For a renaming, its
+   lineage's genus must also be the original name's genus. The build fails, naming
+   every stale record with the value found and the value expected;
+4. **no evidence:** the evidence doesn't hold in the loaded taxdump and GTDB. A
+   warning names the record and which source didn't confirm it, and the record is left
+   as it is;
+5. **applied.**
+
+**The evidence,** checked at every build:
+- *NCBI confirms* when `corrected` is the scientific name of taxid `ncbi_taxid`;
+- *GTDB confirms* when GTDB has a species whose genus and epithet, without GTDB's
+  suffixes, are the corrected name's first two words;
+- a spelling fix needs NCBI or GTDB; a renaming needs both;
+- a lineage fix needs no external data: `corrected` must be `original` without its
+  empty ranks, and without a rank that repeats the one before it.
+
+**Applying:** a spelling fix sets the species. A lineage fix sets the lineage. A
+renaming sets the species, and the lineage's genus (its sixth rank) to the corrected
+name's genus. *To decide:* the ranks above that genus. All 12 renamings but one stay in
+their family. AM747813, *Brevibacterium frigoritolerans*, moves from Actinomycetota to
+Bacillota, and LTP 10_2024 files its 18 other *Peribacillus* records under
+`Bacteria;Bacillota;Bacilli;Caryophanales;Bacillaceae`. Two rules:
+- **(a) the genus only,** as the approved plan says. AM747813's lineage becomes
+  `…;Actinomycetota;Actinomycetes;Micrococcales;Brevibacteriaceae;Peribacillus`, which
+  contradicts LTP's own *Peribacillus*;
+- **(b) LTP's placement of the corrected genus:** the ranks above the genus are those
+  of LTP's records of that genus, when they all agree, and the record's own otherwise.
+  AM747813's lineage becomes `…;Bacillota;Bacilli;Caryophanales;Bacillaceae;
+  Peribacillus`. For the other 11 it is the same as (a).
+
+On the reference inputs both rules give byte-identical files: AM747813 takes its type
+strain at species, which doesn't read LTP's ranks above. They differ only in
+`ltp_lineage`. The prototype uses (b).
+
+**Where it runs:** `correct_ltp(con, path)`, in a new `miintax/corrections.py`, after
+`load_ncbi`, since the evidence needs NCBI's names and GTDB. It creates
+`ltp_corrections(accession, kind, original, corrected, found, ncbi, gtdb, outcome)`:
+one row per record, with the value found in the input and whether each source confirms
+(NULL for a lineage fix). It then rebuilds `ltp_lineage` for the applied records. It
+logs the count of each outcome.
+- `build(…, ltp_corrections=…)` defaults to the packaged file, found through
+  `importlib.resources`. `miintax build --ltp-corrections PATH` gives another; an empty
+  file applies none.
+- `load_ltp` no longer applies `LTP_LINEAGE_FIXES` or `LTP_LINEAGE_REPLACEMENTS`;
+  both go.
+- `ncbi_names_query`: `CASE t.rank WHEN 'superkingdom' THEN 'domain' ELSE t.rank END`.
+  Taxdumps from 2025 on call that rank `domain`.
+- `pyproject.toml`: `[tool.setuptools.package-data] miintax = ["data/*.ndjson"]`.
+
+**Refinements to the approved plan,** found in step 0:
+- The data file has no `field` key: the kind says which field a correction sets.
+- `ltp_raw` keeps the file as read, as its test says, rather than the normalized
+  values; normalization happens where `ltp_lineage` is built.
+- A record giving another epithet in the same genus is a renaming, needing both
+  sources. A spelling fix must keep the genus, which the build checks.
+- An accession has at most one record.
+- A renaming's ranks above the genus: (a) or (b) above.
+
+##### The expected result, measured with a prototype
+
+The prototype applies these rules by replacing miintax's functions (in the scratch
+directory) and builds the reference inputs with the draft data file of 28 records.
+
+- **All 28 corrections are applied;** no record is stale, without evidence, already
+  corrected or missing. **I1–I4 all hold.**
+- **`miintax diff` against M11:**
+  ```
+  primary: 28,800 lines -> 28,800 lines; 0 added, 0 removed, 17 changed
+    changed by rank: phylum 1, genus 11, species 5
+    changed LTP lines by method: exact -> type_strain 15, ncbi_synonym -> type_strain 1, phylogenetic -> type_strain 1
+  secondary: 2,590 lines -> 2,574 lines; 1 added, 17 removed, 2 changed
+    changed by rank: species 2
+    changed LTP lines by method: exact -> exact 2
+  ```
+- **The 17 changed primary lines** are corrected records that now take their type
+  strain at species. Their corrected name is NCBI's scientific name, which links them
+  to their type genomes.
+  - 7 spelling fixes, which stopped at genus: AB009936 *Staphylococcus ureilyticus*,
+    DQ504377 *Salibacterium aidingense*, HQ433466 *Litchfieldia salsa*, KJ606916
+    *Yersinia rochesterensis*, KY310591 *Altericroceibacterium endophyticum*; and two
+    that GTDB files in another genus: LR797591 goes from g__Chryseomonas (a genus
+    synonym match) to *Aquipseudomonas neuropathica*, and MW540506 from
+    g__Bifidobacterium to *Bombiscardovia choladohabitans*.
+  - 10 renamings: the three *Borreliella* records, from g__Borrelia; AB682225 and
+    EU516352 (*Kaistella*), FJ713810 (*Soonwooa*), FN178463 (*Parafannyhessea*),
+    GQ339899 (*Pseudobacter*) and L14624 (*Aliarcobacter*), from a family match with no
+    genus; and AM747813, from p__Actinomycetota; …; g__Brevibacterium to
+    p__Bacillota; c__Bacilli; o__Bacillales; f__DSM-1321; g__Peribacillus;
+    s__Peribacillus frigoritolerans.
+- **The secondary file:** the 17 lines of those records go, since their primary lines
+  are complete. DQ296030 and KX865139, whose genus is anchored, keep LTP's species
+  with its spelling fixed (*Humidesulfovibrio arcticus*, *Niallia endozanthoxylica*).
+  KF303137's line is added (D6): LTP's species, *Aestuariibaculum scopimerae*, below
+  the genus its primary line stops at.
+- **Applied, with no line changing:** GQ259742 already took *Kaistella yonginensis*
+  from its type strain, linked through NCBI's synonym *Chryseobacterium yonginense*;
+  ADMV01000001 already took its type strain's *Streptococcus oralis*; pltax had applied
+  AJ288899's and HQ223108's fixes; CP000267, MG768961, MK085088, MN955413 and MT180568
+  are not tree tips.
+- **Normalization and D6** change the parsed lineage of 3 records:
+  - KF303137, a tree tip, keeps its species (its secondary line, above);
+  - OP696622 (LTP's *Bifidobacterium longum subsp. Iuvenis*) and LC314802
+    (*Alicyclobacillus hesperidum subsp. aegles*) keep theirs, which the mis-decoded
+    space had nulled. Neither is a tree tip.
+
+  65 more lineage strings only lose whitespace, and parse as before: 58 whose species
+  ends in a non-breaking space, 6 whose species ends in a space, and MK554532, whose
+  genus is `Caulifigura `. GQ259742's species also ends in a space; it is corrected.
+- **D14** changes nothing on the reference inputs: the taxdump's 42 `superkingdom`
+  names become `domain`, but LTP's domains are exactly GTDB's (Bacteria 19,605,
+  Archaea 677, none 4), so no domain-rank synonym is ever needed.
+- **The type-strain pass** links 17,120 records (was 17,097): 21 corrected records and
+  the 2 subspecies. Used 16,985 (was 16,962); name_deeper 120 and contradicted 15 stay.
+  Tree conflicts: genus 1,367 and species 8,304 (were 1,366 and 8,296). No other
+  record's outcome or conflict changes.
+- **The name-and-tree lineage** changes for 22 records: the corrected and
+  normalized ones. One of them, CP000267 (*Rhodoferax*, split in GTDB), now gets its
+  genus's consensus parent at family (extended: 178, was 177).
+- **Cost:** three builds each, alternating: M11 11.5–11.8 s and 3.99–4.03 GB at peak;
+  the prototype 12.0–12.1 s and 3.97–4.02 GB. The prototype parses LTP's lineages three
+  times; the implementation parses them once, plus the corrected records.
+
+##### Parity: the set *C*
+
+A seventh set, *C*, holds the LTP ids whose parsed lineage (`ltp_lineage.lin`)
+differs from pltax's (`components/ltp_lineage.parquet`): the records M13 corrects or
+normalizes on purpose. *C* is excluded from both files' comparisons, and *P* and *T*
+are computed outside *C*, so *P* stays the polyphyletic pass's differences and *T* the
+type strain's.
+- ***C*** = 29: the 26 species corrections, KF303137, OP696622 and LC314802.
+  AJ288899 and HQ223108 are not in it: pltax made the same fixes.
+- ***P*** = 666: 5 of M11's 671 move to *C* (AB682225, EU516352, FJ713810, FN178463,
+  L14624), and none joins.
+- ***T*** = 2,906: ADMV01000001 moves to *C*, and none joins.
+- *A* (350), *Q* (151,024) and *S* (1) don't change; one id of *C* is also in *A*.
+  *U* ⊆ *A* still holds.
+
+| File | miintax | ref1 | Excluded ids, miintax / ref1 | Kept lines, byte-equal |
+|---|---|---|---|---|
+| primary | 28,800 | 29,625 | 2,815 / 3,640 | 25,985 |
+| secondary | 2,574 | 4,897 | 329 / 2,652 | 2,245 |
+
+##### Found, recorded for later
+
+- **JAMKYL010000000** (*Oxalobacter paeniformigenes*): LTP's lineage is
+  `Bacteria; Pseudomonadota; Betaproteobacteria; Burkholderiales;|Oxalobacteraceae;
+  Oxalobacter.`. After trimming, `|Oxalobacteraceae` and `Oxalobacter.` still aren't
+  labels, so its family and genus are NULL. It is not a tree tip, and no rule here
+  fixes it.
+- **AB021189:** LTP's *Lederbergia lentus* is NCBI's *Lederbergia lenta*, a spelling
+  fix pltax's file doesn't have.
+- **New corrections** beyond pltax's files are for later, with the same evidence rules.
+
+##### Tests
+
+- **New** (`tests/test_corrections.py` unless named):
+  - each outcome: a spelling fix applied through NCBI alone and through GTDB alone; a
+    renaming applied, moving the genus (and, under (b), taking LTP's placement); the
+    two lineage fixes, moved from `test_sources`; already corrected, for a spelling
+    and for a renaming, which needs the genus too; not in input; stale, raising and
+    naming every stale record, including a renaming whose lineage has another genus;
+    no evidence, for a spelling with neither source, a renaming with one, and a lineage
+    fix that isn't structural, each warning and leaving the record;
+  - GTDB's suffixes don't count against the evidence; the original matches after
+    normalization (GQ259742's trailing space);
+  - `ltp_corrections`' rows, and the log;
+  - a malformed file raises, naming the line: an unknown kind, a missing or unknown
+    key, a spelling fix that changes the genus, an accession twice; an empty file
+    applies nothing;
+  - the packaged file: every record is well formed and has evidence, and it ships as
+    package data;
+  - `test_sources`: normalization (an inner `Â` and non-breaking space become a space,
+    a trailing one is trimmed, every rank is trimmed), with `ltp_raw` as read;
+  - `test_output` or `test_pipeline`: `build` applies the packaged file by default,
+    and another file when given; `test_cli`: `--ltp-corrections`.
+- **Expected values that change** (permission asked with this plan):
+  - **`test_sources`:**
+    - `test_a_leading_space_before_bacteria_is_removed_once` becomes "every rank is
+      trimmed": ` Bacteria;Bacillota; Bacteria` gives
+      `Bacteria;Bacillota;Bacteria;Bacillus subtilis` (was `…; Bacteria;…`);
+    - `test_aj288899_duplicated_phylum_is_collapsed` and
+      `test_hq223108_empty_rank_is_removed` move to `test_corrections`, with the same
+      expected strings; `load_ltp` alone now keeps LTP's lineage;
+    - KF303137 keeps its species: `…;Aestuariibaculum;Aestuariibaculum suncheonense`
+      and species `suncheonense` (was ending at `Aestuariibaculum`, species NULL); its
+      D6 tag goes;
+    - `test_load_ncbi_reads_every_name_with_its_rank`: taxid 2's rank is `domain` (was
+      `superkingdom`).
+  - **`test_exact`'s** `test_synonyms_use_the_rank_string_literally` keeps its values:
+    the exact pass still compares rank names literally. Its D14 tag goes, and its
+    docstring says `load_ncbi` reads `superkingdom` as `domain`.
+  - **`test_lineage`'s** `test_inner_non_breaking_space_is_not_a_label` keeps its
+    values, as the parser's behavior. Its D8 tag goes, and its docstring says LTP is
+    normalized before it is parsed.
+  - **`test_output`:** `STAGES` gains `ltp_corrections`.
+  - **`test_parity_sources`'s** `test_ltp_lineage_matches_pltax` (csv and parquet):
+    the structs equal pltax's except for 5 records M13 changes on purpose (AJ288899
+    and HQ223108, which the corrections now fix; KF303137, OP696622, LC314802), and
+    each string equals pltax's with its whitespace normalized; 66 differ from pltax's
+    in whitespace only. (Was: all 20,286 equal.)
+  - **`test_parity_build`:**
+    - the set *C*; sizes (350, 666, 2,906, 151,024, 1, 29) for *A*, *P*, *T*, *Q*,
+      *S*, *C* (was (350, 671, 2,907, 151,024, 1));
+    - primary `(28,800, 29,625, 2,815, 3,640, 25,985, 0, 0, 0, True)` (was 2,800,
+      3,625, 26,000 in the middle);
+    - secondary `(2,574, 4,897, 329, 2,652, 2,245, 0, 0, 0, True)` (was 2,590, 332,
+      2,639, 2,258); the docstring's 2,307 lines fewer than ref1's becomes 2,323;
+    - type strains: used 16,985 (was 16,962); by method type_strain 16,985, exact
+      2,470, ncbi_synonym 128, phylogenetic 633 (were 16,962, 2,491, 129, 634);
+      consensus 66 and none 4 stay; tree conflicts genus 1,367 and species 8,304 (were
+      1,366, 8,296); the docstring's 17,097 linked records become 17,120.
+  - **Unchanged:** `test_parity_invariants`, `test_parity_phylo`, `test_parity_exact`,
+    `test_parity_lineage`, `test_cli`, `test_diff`, `test_releases` and the tiny build.
+    With the prototype installed, exactly the 9 tests above fail and the other 360
+    pass.
+- **Refactor:**
+  - DESIGN.md: the result; the registry's D6, D7, D8 and D14 fixed; §4.4's
+    `ltp_corrections`; §5.3's *C*; the layout of `miintax/data/`.
+  - CLAUDE.md and README: the corrections are applied; `--ltp-corrections`.
+  - Mutation checks: each outcome, each evidence rule, the renaming's genus, each
+    normalization step, the `superkingdom` mapping and the log.
+- **Exit:** the invariant report, and `miintax diff` against M11, with every changed
+  line explained, as above.
+
+##### Process
+
+Red, green and refactor, one commit each, stopping after each; `/code-review medium`;
+the user's review; the squash into `M13: Corrections and normalization`, keeping this
+plan's commit separate; `main` fast-forwarded; then ask about pushing. Green rewrites
+`miintax/data/ltp-corrections.ndjson` to the 28 records above and removes
+`miintax/data/gtdb-corrections.ndjson` (approved, decision 2).
 
 ### M14: Move reusable pieces into duckdb-miint
 
