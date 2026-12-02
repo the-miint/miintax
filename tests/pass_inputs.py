@@ -2,9 +2,9 @@
 and tree of pltax's own tests, builders for the passes' input tables, and runners for
 the passes."""
 
-from miintax.constants import RANKS, SPECIES, TAGS
+from miintax.constants import LINEAGE_FIELDS, RANKS, TAGS
 from miintax.exact import exact_pass
-from miintax.lineage import POLY, parse_lineages
+from miintax.lineage import parse_lineages
 from miintax.phylo import phylo_pass
 from miintax.tree import load_tree
 from miintax.typestrain import type_strain_pass
@@ -41,16 +41,11 @@ PLTAX_TREE = (
 
 def lin(lineage):
     """The lineage struct of a lineage string, written out here rather than parsed by
-    the code under test. Labels run from domain down, tagged or not; '_X' is a suffix;
-    the species is 'genus epithet'. Ranks past the end are NULL."""
-    struct = {name: None for rank in RANKS for name in (rank, POLY[rank])}
+    the code under test. Labels run from domain down, tagged or not, each kept whole;
+    the species is 'genus epithet'. Ranks past the end, and the strain, are NULL."""
+    struct = dict.fromkeys(LINEAGE_FIELDS)
     for rank, label in zip(RANKS, lineage.split(";"), strict=False):
-        label = label.removeprefix(TAGS[rank])
-        if rank == SPECIES:
-            label = label.split(" ", 1)[1]
-        base, _, poly = label.partition("_")
-        struct[rank] = base
-        struct[POLY[rank]] = poly or None
+        struct[rank] = label.removeprefix(TAGS[rank])
     return struct
 
 

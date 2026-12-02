@@ -13,7 +13,16 @@ from pathlib import Path
 import duckdb
 
 from miintax.constants import RANKS, TAGS
-from miintax.lineage import field, parse_lineages, remove_tag, trim
+from miintax.invariants import counted
+from miintax.lineage import (
+    field,
+    parse_gtdb_lineages,
+    parse_lineages,
+    remove_tag,
+    trim,
+    unreadable,
+    unsplit_names,
+)
 from miintax.sql import duplicates, identifier, literal, sample
 
 log = logging.getLogger(__name__)
@@ -152,11 +161,17 @@ def _load_gtdb(con, inputs, what):
             f"GTDB metadata rows outside d__Archaea and d__Bacteria: {outside}"
         )
 
+    n, accessions, first = unreadable(con, "gtdb_raw", "accession", "gtdb_taxonomy")
+    if n:
+        raise ValueError(
+            f"{what}: {counted(n, 'lineage')} that miint's parse_lineage can't read; "
+            f"accessions: {accessions}; the first: {first}"
+        )
     source = (
         f"(SELECT {g_accession('accession')} AS id, accession, subset, "
         f"{', '.join(_TYPE_COLUMNS)}, gtdb_taxonomy AS lineage FROM gtdb_raw)"
     )
-    parse_lineages(
+    parse_gtdb_lineages(
         con,
         source,
         "id",
@@ -164,6 +179,14 @@ def _load_gtdb(con, inputs, what):
         "gtdb_lineage",
         keep=("accession", "subset", *_TYPE_COLUMNS, "lineage"),
     )
+    # GTDB's own names follow the rules gtdb_label applies, so one it can't split
+    # means GTDB's files were misread, not a name to leave out.
+    n, names = unsplit_names(con, "gtdb_lineage", "accession", "lineage")
+    if n:
+        raise ValueError(
+            f"{what}: {counted(n, 'name')} that miint's gtdb_label can't split into a "
+            f"base and a suffix: {names}"
+        )
 
     for subset, n in con.execute(
         "SELECT subset, count(*) FROM gtdb_raw GROUP BY subset ORDER BY subset"
@@ -173,8 +196,7 @@ def _load_gtdb(con, inputs, what):
     duplicated = duplicates(con, "gtdb_lineage")
     if duplicated:
         raise ValueError(f"gtdb_lineage: duplicate ids: {duplicated}")
-    # Judged on the lineage as GTDB wrote it, so a label that fails to parse doesn't
-    # count as missing.
+    # Judged on the lineage as GTDB wrote it.
     only_a_domain = " AND ".join(
         f"coalesce({remove_tag(field('lineage', r), r)}, '') = ''" for r in RANKS[1:]
     )
@@ -276,13 +298,15 @@ def load_ltp(con, source):
 
 
 def ncbi_names_query(taxdump=None):
-    """SQL for every NCBI name (all classes) with its node's rank. Taxdumps before 2025
-    call the domain rank 'superkingdom', and later ones 'domain'; both read as
-    'domain'. With no taxdump, miint downloads the current dump and caches it."""
+    """SQL for every NCBI name (all classes) with its node's rank. A rank is read as
+    the lineage column miint's lineage_rank gives it, so 'superkingdom', which
+    taxdumps before 2025 have, and 'domain' both read as 'domain'; a rank outside the
+    lineage columns ('no rank', 'clade', ...) stays as NCBI writes it. With no taxdump,
+    miint downloads the current dump and caches it."""
     source = "" if taxdump is None else literal(taxdump)
     return (
         "SELECT n.taxid, n.name, n.name_class, "
-        "CASE t.rank WHEN 'superkingdom' THEN 'domain' ELSE t.rank END AS rank "
+        "coalesce(lineage_rank(t.rank), t.rank) AS rank "
         f"FROM read_ncbi_taxdump_names({source}) AS n "
         f"JOIN read_ncbi_taxdump({source}) AS t ON t.node_index = n.taxid"
     )

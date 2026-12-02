@@ -2,8 +2,9 @@
 
 unit    Every test not marked otherwise. Connections come from miintax.db.connect, so
         miint is loaded: the local build MIINT_EXTENSION names, or else miint
-        installed from MIINT_REPOSITORY (by default ftp.microbio.me). miint is
-        required. Without it the run stops before any test, with the reason.
+        installed from MIINT_REPOSITORY (by default miint's tagged release builds at
+        ftp.microbio.me) into miintax's own extension directory. miint is required.
+        Without it the run stops before any test, with the reason.
 parity  Marked @pytest.mark.parity. Needs MIINTAX_PARITY_DIR: the pltax reference
         directory (miintax-parity/), whose files are checked against its
         manifest.json before use, and the input directories beside it, checked
@@ -25,19 +26,31 @@ _NO_PARITY_DIR = (
 )
 
 
+# The extensions DuckDB installs itself the first time a query needs them: encodings
+# for LTP's cp1252, httpfs for the release shortcuts.
+_AUTOLOADED = ("encodings", "httpfs")
+
+
 def require_miint():
-    """Raise pytest.UsageError, with the reason, unless connect() loads miint."""
+    """Raise pytest.UsageError, with the reason, unless connect() loads miint. Then
+    install the extensions DuckDB would otherwise install on first use: on an empty
+    extension directory, the parallel workers would each install them at once, and
+    all but one fail on the directory's lock."""
     try:
-        connect().close()
+        con = connect()
     except Exception as error:
         message = f"miint is required, and failed to load:\n{error}"
         raise pytest.UsageError(message) from error
+    with con:
+        for extension in _AUTOLOADED:
+            con.execute(f"INSTALL {extension}")
 
 
 def pytest_sessionstart(session):
     """Stop the run before collection unless miint loads. A skip would let a run
     without miint pass. (pytest --help doesn't start a session, so it needs no
-    miint.)"""
+    miint.) With pytest-xdist this runs in the controller before any worker starts,
+    so the workers find every extension installed."""
     require_miint()
 
 

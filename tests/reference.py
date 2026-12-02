@@ -99,11 +99,44 @@ class ParityReference:
         return path
 
 
-def from_pltax(struct):
-    """pltax's lineage struct (fields <rank> and <rank>_polylabel) as a miintax
-    lineage struct (fields <rank> and <rank>_poly)."""
+def pltax_struct(struct):
+    """pltax's lineage struct (fields <rank> and <rank>_polylabel) in the form
+    to_pltax gives (fields <rank> and <rank>_poly), to compare with it."""
     fields = [f"'{rank}': {struct}['{rank}']" for rank in RANKS]
     fields += [f"'{rank}_poly': {struct}['{rank}_polylabel']" for rank in RANKS]
+    return "{" + ", ".join(fields) + "}"
+
+
+def to_pltax(lin):
+    """SQL for lineage struct lin in pltax's form: each rank's base name, the
+    epithet at species, and in <rank>_poly each rank's GTDB suffix. A NULL lineage
+    stays NULL. It drops the genus written in a species, which pltax didn't keep."""
+
+    def split(rank):
+        if rank == "species":
+            return f"gtdb_species_label(({lin})['species'])", "epithet"
+        return f"gtdb_label(({lin})['{rank}'])", "base"
+
+    fields = [f"'{r}': {split(r)[0]}['{split(r)[1]}']" for r in RANKS]
+    fields += [
+        f"'{r}_poly': {split(r)[0]}['{'epithet_suffix' if r == 'species' else 'suffix'}']"
+        for r in RANKS
+    ]
+    return f"CASE WHEN ({lin}) IS NOT NULL THEN {{{', '.join(fields)}}} END"
+
+
+def from_pltax(struct):
+    """pltax's lineage struct as a lineage struct: each name whole, with its suffix,
+    and at species the binomial, whose genus is the lineage's."""
+
+    def whole(rank):
+        return (
+            f"{struct}['{rank}'] || coalesce('_' || {struct}['{rank}_polylabel'], '')"
+        )
+
+    fields = [f"'{r}': {whole(r)}" for r in RANKS if r != "species"]
+    fields.append(f"'species': {whole('genus')} || ' ' || {whole('species')}")
+    fields.append("'strain': NULL::VARCHAR")
     return "{" + ", ".join(fields) + "}"
 
 

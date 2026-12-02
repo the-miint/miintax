@@ -8,6 +8,7 @@ same records in miint's lineage columns, and provenance says how each record got
 lineage.
 """
 
+import importlib.metadata
 import logging
 
 import pytest
@@ -660,6 +661,7 @@ STAGES = {
     "ltp_lineage",
     "ncbi_names",
     "ltp_corrections",
+    "build_info",
     "tree",
     "polyphyly",
     "exact_assignment",
@@ -688,6 +690,37 @@ def test_build_runs_every_stage_from_the_input_files(con, tmp_path):
     write_outputs(con, str(tmp_path / "out"))
     assert (tmp_path / "out.primary.tsv").read_bytes() == BUILD_PRIMARY.encode()
     assert (tmp_path / "out.secondary.tsv").read_bytes() == BUILD_SECONDARY.encode()
+
+
+def test_every_lineage_of_a_build_is_miints_shared_schema(con, tmp_path):
+    """Every stage's lin has the type miint's parse_lineage returns, so lineages pass
+    between miintax and miint, and on to tax2tree, unchanged."""
+    build(con, **write_build_inputs(tmp_path))
+    shared = con.execute("SELECT typeof(parse_lineage('d__A'))").fetchone()[0]
+    types = dict(
+        con.execute(
+            "SELECT table_name, data_type FROM duckdb_columns() "
+            "WHERE column_name = 'lin'"
+        ).fetchall()
+    )
+    assert {"gtdb_lineage", "ltp_lineage", "ltp_assignment"} <= set(types)
+    assert {table: t for table, t in types.items() if t != shared} == {}
+
+
+def test_a_build_records_the_versions_it_ran_with(con, tmp_path):
+    """build_info names the miintax, DuckDB and miint a build ran with, so an output
+    can be traced to them: a miint with other label rules could give other
+    lineages."""
+    build(con, **write_build_inputs(tmp_path))
+    duckdb_version, miint = con.execute(
+        "SELECT library_version, extension_version "
+        "FROM pragma_version(), duckdb_extensions() WHERE extension_name = 'miint'"
+    ).fetchone()
+    assert dict(con.execute("SELECT item, version FROM build_info").fetchall()) == {
+        "miintax": importlib.metadata.version("miintax"),
+        "duckdb": duckdb_version,
+        "miint": miint,
+    }
 
 
 def test_build_checks_miintax_corrections_by_default(con, tmp_path):

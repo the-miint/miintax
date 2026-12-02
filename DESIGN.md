@@ -561,19 +561,44 @@ where it agrees with every rank the type strain has and goes deeper.
   - the invariant checks.
 - Until a function is promoted, it is written in miintax with the semantics the miint
   version would have, so promotion (M14) is a swap verified by unchanged output.
-- **miint functions used:** `read_gtdb_metadata` (`read_gtdb_qc_failed` until M10),
-  `read_ncbi_taxdump`, `read_ncbi_taxdump_names`, `read_newick`, `tree_ancestors` and
-  `tree_nearest_tip` (`miintax.db.MIINT_FUNCTIONS`, checked on every connection), plus
+- **Promoted (M14 Part 1):**
+  - GTDB's lineages are parsed with `parse_lineage`; LTP's have no rank tags, so
+    miintax keeps its positional parser for them;
+  - base names and suffixes come from `gtdb_label` and `gtdb_species_label`;
+  - NCBI's ranks are read through `lineage_rank`;
+  - the nearest labeled tip is `tree_nearest_tip` (M5b);
+  - polyphyly is miint's documented recipe, written in miintax on `gtdb_label`.
+- **Promoted (M14 Part 2):** I1, I2 and I4, and the new I6, are miint's
+  `taxonomy_violations`, the checks tax2tree's input store makes. `miintax check`
+  reads an output's lines with `parse_lineage`.
+- **Staying in miintax:** the GG2 format (seven ranks, `'; '`, empty tags, the
+  species written with the lineage's genus), which is GG2's own; and I3, that every id
+  is a tree tip.
+- **miint functions used:** `gtdb_label`, `gtdb_species_label`, `lineage_rank`,
+  `parse_lineage`, `read_gtdb_metadata` (`read_gtdb_qc_failed` until M10),
+  `read_ncbi_taxdump`, `read_ncbi_taxdump_names`, `read_newick`,
+  `taxonomy_violations`, `tree_ancestors` and `tree_nearest_tip` (`miintax.db.MIINT_FUNCTIONS`, checked on every connection), plus
   httpfs for remote inputs.
 
 ### 4.2 Runtime and dependencies
 
 - Python 3.12 or later (Q4, decided). The `duckdb` package is pinned to the DuckDB version miint is
-  built against, currently 2.0.0 (source commit `d54cbbe3df`). Pinning miint itself is Q14.
+  built against, currently 2.0.0 (source commit `d54cbbe3df`). miint must be a release
+  no older than `MIINT_MINIMUM` (Q14, M14): v1.2.0, the first with
+  `taxonomy_violations` (M14 Part 2; v1.1.0 in Part 1).
 - **Loading miint**, in `miintax.db.connect(database, extension=None)`. miint is
   required: every connection, in code and in tests, comes from `connect()` (M5a).
-  - **Unsigned extensions are allowed** on every connection, because miint's published
-    builds are unsigned. Remove this once miint is signed.
+  - **Unsigned extensions are allowed** on every connection, because microbio.me's
+    builds of miint are unsigned. Remove this once miint is installed from DuckDB's
+    community repository, which is signed.
+  - **miintax's own extension directory** (M14), for every connection, so for miint
+    and the extensions DuckDB installs itself (httpfs, encodings):
+    `MIINT_EXTENSION_DIRECTORY`, by default
+    `${XDG_CACHE_HOME:-~/.cache}/miintax/duckdb-extensions`. In DuckDB's shared
+    `~/.duckdb`, a miint another project installed from another repository (micov
+    installs microbio.me's branch-head builds) makes `INSTALL` fail, so each project's
+    run would force a reinstall. It doesn't follow `MIINTAX_CACHE_DIR`, which tests
+    move.
   - **A local build:** with a path (`extension=` or `MIINT_EXTENSION`), `LOAD` it. This
     is the way to work on miint itself. An empty `MIINT_EXTENSION` counts as unset.
     - Local builds are stamped with DuckDB's commit hash rather than its version tag,
@@ -582,21 +607,36 @@ where it agrees with every rank the type strain has and goes deeper.
       `pragma_version().source_id`. It retries with `allow_extensions_metadata_mismatch`
       only if they are equal. Otherwise it raises `ExtensionVersionMismatch`, naming
       both versions.
-  - **Otherwise, from the repository**, as micov does:
+  - **Otherwise, from the repository:**
     - `INSTALL miint FROM` the repository, then `LOAD miint`. The repository is
-      `MIINT_REPOSITORY`, by default `https://ftp.microbio.me/pub/miint`. miint isn't in
-      DuckDB's community repository.
+      `MIINT_REPOSITORY`, by default `https://ftp.microbio.me/pub/miint/tagged`, miint's
+      release builds (M14). The builds beside it, under `/pub/miint`, follow every merge
+      and report a commit hash. DuckDB's community repository served a stale miint,
+      without the functions miintax calls, on 2026-11-18, so it isn't used yet.
     - Any install error is retried once as `FORCE INSTALL`. That covers a cached build
-      from another repository, or a damaged one.
-    - The first install downloads about 71 MB into `~/.duckdb/extensions` (3.8 s).
-      After that, `INSTALL` does nothing, and a connection takes about 41 ms.
-    - `UPDATE EXTENSIONS (miint)` fetches a newer published build.
+      from another repository, or a damaged one. So is a failed `LOAD`, on a fresh
+      connection, since `INSTALL` does nothing while a damaged file is there (M14);
+      if the retry fails too, both errors are reported.
+    - The first install downloads miint into the extension directory: 71 MB for
+      osx_arm64 at M5a; 117 MB for linux_amd64 at v1.2.1. After that, `INSTALL` does
+      nothing, and a connection takes about 41 ms.
+    - **An older miint is replaced:** `INSTALL` never upgrades, and a repository serves
+      only its latest release, so an installed miint that isn't a release as recent as
+      `MIINT_MINIMUM` is replaced once with `FORCE INSTALL` (M14).
+    - `UPDATE EXTENSIONS (miint)`, on a connection from `connect()`, fetches a newer
+      release.
     - A failed `FORCE INSTALL` leaves the cached build in place (checked 2026-11-05).
-  - **A capability check:** every function miintax calls (`MIINT_FUNCTIONS`:
-    `read_ncbi_taxdump`, `read_ncbi_taxdump_names`, `read_newick`) must resolve, or the
-    error names the missing ones.
+  - **The minimum release** (M14): the miint loaded must report a release tag no older
+    than `MIINT_MINIMUM`, compared as `vX.Y.Z`, a `-rc.N` before its release, or
+    `MiintUnavailable` names both versions. A local build may report a commit hash
+    instead.
+  - **A capability check:** every function in `MIINT_FUNCTIONS` (§4.1) must resolve, or
+    the error names the missing ones.
+  - **Recorded:** `build()` writes the miintax, DuckDB and miint versions it ran with to
+    `build_info` (M14).
   - **Errors** (`MiintUnavailable`) name the source, DuckDB's version and platform, and
-    both variables. A missing local file raises `FileNotFoundError`. Nothing falls back.
+    the three variables: `MIINT_EXTENSION`, `MIINT_REPOSITORY` and
+    `MIINT_EXTENSION_DIRECTORY`. A missing local file raises `FileNotFoundError`. Nothing falls back.
   - **History:** M1 deferred installing from the community repository, and raised
     `ValueError` without a path. M5a replaced that with the repository above.
 - No other runtime dependencies. Development: pytest and ruff (Q3). Conda env:
@@ -607,10 +647,13 @@ where it agrees with every rank the type strain has and goes deeper.
 ```
 miintax/
   __init__.py     public API: connect, build
-  constants.py    RANKS, GENUS, SPECIES, TAGS, label regexes; defined in one place only
+  constants.py    RANKS, GENUS, SPECIES, TAGS, STRAIN, LINEAGE_FIELDS; defined in one place
+                  only
   sql.py          helpers for generating SQL: literals, identifiers, error samples
-  db.py           connect() and the extension version check
-  lineage.py      SQL generators: parse lineages into structs, format structs into GG2 strings
+  db.py           connect(): installing or loading miint, its version checks and miintax's
+                  extension directory
+  lineage.py      SQL generators: parse lineages into structs of miint's shared schema,
+                  base names and suffixes through miint, format structs into GG2 strings
                   and miint columns, taxon values, cutting a lineage below a rank, polyphyly
   sources.py      read and normalize GTDB, LTP and NCBI names; release shortcuts and cache
   corrections.py  LTP's per-record corrections, checked against the inputs (M13)
@@ -622,7 +665,8 @@ miintax/
   output.py       taxonomy tables (primary and secondary), provenance, TSV writer
   invariants.py   the invariant checks over an output's lines (M8)
   diff.py         comparing two outputs, joined with provenance (M8)
-  pipeline.py     build(): runs the stages in order, from the inputs to the outputs
+  pipeline.py     build(): records build_info, then runs the stages in order, from the
+                  inputs to the outputs
   cli.py          `miintax build`, `check` and `diff`, on argparse
   data/           ltp-corrections.ndjson: the corrections build() applies by default,
                   each with its evidence; package data (M13)
@@ -644,26 +688,36 @@ DuckDB shell. miint's tree functions take table names, so the polyphyletic pass 
 creates views for them: `gtdb_tips` and `ltp_tips` (the GTDB and LTP ids that are tree
 tips) and `phylo_label_tips` (the tips carrying a placed record's label).
 
-**Internal lineage struct.** This copies pltax's struct so the port can be checked against
-it. It is kept until M14, which moves lineage parsing and formatting into miint (Q9).
+**Lineage struct** (`lin`): miint's shared lineage schema, the type `parse_lineage`
+returns (`lineage.LINEAGE_TYPE`; Q9, M14).
 
 ```
-STRUCT(domain, phylum, class, "order", family, genus, species,
-       domain_poly, phylum_poly, class_poly, order_poly, family_poly, genus_poly, species_poly)  -- all VARCHAR
+STRUCT(domain, phylum, class, "order", family, genus, species, strain)  -- all VARCHAR
 ```
 
-- A rank field holds the base label (`Bacillota`). `species` holds the epithet only
-  (`faecis`).
-- A `*_poly` field holds the suffix without its underscore (`A`, `Y_123`). It is NULL if
-  the label has no suffix.
+- Each rank holds its name whole, as GTDB writes it: `Bacillota_A`, and at species the
+  binomial, `Pseudomonas_E fluorescens_B`. `strain` is always NULL.
+- A name miint's `gtdb_label` (at species `gtdb_species_label`) can't read is NULL, as
+  pltax's parser left it: 249 of LTP 10_2024's names, 176 of them families, mostly
+  `X_incertae_sedis`.
+- Where a comparison needs a base name or a suffix (polyphyly, `taxon_value`, the genus
+  keys of the consensus and of the secondary file's pieces), those functions split the
+  name.
+- A species is written, matched and keyed with its lineage's genus, not the genus
+  written in it: in 56 LTP records the two differ (AF159453: genus *Rhizobium*,
+  species *Pseudorhizobium banfieldiae*).
+- **Until M14** the struct was pltax's: base names, a `<rank>_poly` field for each
+  suffix, and the epithet alone at species. Tests that compare with pltax's tables read
+  a lineage in that form (`tests/reference.to_pltax`).
 
 | Table | Columns | Built in |
 |-------|---------|----------|
 | `gtdb_raw` | accession, gtdb_taxonomy, subset (`bacteria`/`archaea`; `failed` for qc_failed rows until M10), ncbi_species_taxid (BIGINT), gtdb_type_designation_ncbi_taxa (M9): the metadata as read | M3 |
 | `ltp_raw` | accession, species, lineage: LTP's csv as read | M3 |
-| `ncbi_names` | taxid, name, name_class, rank; `superkingdom` read as `domain` (M13) | M3 |
+| `build_info` | item (`miintax`/`duckdb`/`miint`), version: what the build ran with | M14 |
+| `ncbi_names` | taxid, name, name_class, rank; `superkingdom` read as `domain` (M13), through miint's `lineage_rank` (M14) | M3 |
 | `tree` | node_index, parent_index, name, branch_length, edge_id, is_tip (the `read_newick` schema) | M3 |
-| `gtdb_lineage` | id (`G#########`), accession, subset, ncbi_species_taxid, gtdb_type_designation_ncbi_taxa (M9), lineage, lin; without the records whose lineage, as GTDB wrote it, has no label below the domain (M10) | M3 |
+| `gtdb_lineage` | id (`G#########`), accession, subset, ncbi_species_taxid, gtdb_type_designation_ncbi_taxa (M9), lineage, lin; without the records whose lineage, as GTDB wrote it, has no label below the domain (M10). A lineage `parse_lineage` can't read, or a name `gtdb_label` can't split, fails the build, counting them and naming each by accession (M14) | M3 |
 | `ltp_lineage` | id, lineage, lin: each LTP record's lineage with its species appended, its whitespace normalized and its correction applied (M13) | M3 |
 | `ltp_corrections` | accession, kind (`spelling`/`renaming`/`lineage`), original, corrected, found, ncbi, gtdb, outcome (`applied`/`already corrected`/`not in input`/`no evidence`/`stale`): each correction, the value LTP has, whether NCBI and GTDB confirm it (NULL for a lineage fix) and its outcome | M13 |
 | `polyphyly` | rank, taxon, is_poly | M4 |
@@ -686,10 +740,12 @@ STRUCT(domain, phylum, class, "order", family, genus, species,
 | `taxonomy_primary`, `taxonomy_secondary` | id, domain, phylum, class, "order", family, genus, species, strain, lineage: the records written to the two TSVs | M6 |
 | `provenance` | id, source (`ltp`/`gtdb`), method, rank, n_alternatives, matched_gtdb_id: one row per distinct id in `taxonomy_primary`; NULLs for GTDB records | M6 |
 | `lines` | file (`primary`/`secondary`), id, lineage: the lines of the two TSVs, a view of the taxonomy tables | M8 |
-| `invariant_violations` | invariant, file, id, label, detail, all VARCHAR: one row per violation of I1–I4 (M8); empty when every invariant holds | M8 |
+| `line_taxa` | file, id, lineage, domain … strain: each line's rank columns, which I1, I2, I4 and I6 check; a view of the taxonomy tables | M14 |
+| `invariant_violations` | invariant, file, id, label, detail, all VARCHAR: one row per violation of I1–I4 (M8) and I6 (M14); empty when every invariant holds | M8 |
 
 `miintax check` and `miintax diff` work in an in-memory database of their own. `check`
-reads the TSVs into `lines`, loads `tree` and creates `invariant_violations`. `diff`
+reads the TSVs into `lines`, reads their rank columns into the table `line_taxa`
+with `parse_lineage` (M14), loads `tree` and creates `invariant_violations`. `diff`
 reads `old_lines`, `new_lines`, `old_provenance` and `new_provenance` (empty for an
 output without a database), and creates `output_diff(file, id, change, source, rank,
 old_lineage, new_lineage, old_method, old_rank, new_method, new_rank,
@@ -715,7 +771,10 @@ with the most general rank that changed and each side's provenance for the id.
 - **Provenance** for every record (§4.6), in the database only (Q8, decided in M6).
 - **The database** is kept, by default at `<prefix>.duckdb`. It holds every stage, the
   taxonomy tables and provenance. No parquet is written (Q8).
-- **Invariants** (M8, Q10): the build checks I1–I4 on its own lines before writing.
+- **Invariants** (M8, Q10): the build checks I1–I4 and I6 before writing: I3 on its
+  lines, the others on its taxonomy tables' rank columns, with miint's
+  `taxonomy_violations` (M14). I6 (M14): every name is one tax2tree accepts, none
+  empty, with whitespace at either end, starting with a rank prefix or holding `;`.
   While any is violated, no TSV is written and the build fails, naming the violations,
   which the database keeps in `invariant_violations`. `--allow-violations` writes the
   files anyway and logs every violation; it is for measurement, never for a release.
@@ -725,7 +784,9 @@ with the most general rank that changed and each side's provenance for the id.
 
 - Every choice is a deterministic function of the inputs. Ties are broken by a stated
   rule: the smallest lineage struct, then id. The exact pass orders by the GG2 string
-  first, then the struct, so the choice can be read off the output (M4).
+  first, then the struct, so the choice can be read off the output (M4). Since M14 a
+  struct compares by whole names, domain first; no choice on the reference inputs
+  changed.
 - Wherever pltax chose arbitrarily, miintax records `n_alternatives > 1`. M9 keeps the
   single deterministic choice for the records without a type genome: D1 moved to M10,
   and D3 and D16 are left for the later correctness work (M11).
@@ -776,9 +837,10 @@ with the most general rank that changed and each side's provenance for the id.
     not refused; miintax's own cache did refuse it until M5b.
   - **LTP:** read through httpfs once and cached as parquet under `ltp/`. Its download
     URL is looked up in its release API (M3 plan).
-- **`miintax check PREFIX --tree NEWICK [--details PATH]`** (M8) checks I1–I4 on
-  `PREFIX.primary.tsv`, `PREFIX.secondary.tsv` and the tree, so any output can be
-  checked, pltax's included. It prints a report; `--details` writes every violation as
+- **`miintax check PREFIX --tree NEWICK [--details PATH]`** (M8) checks I1–I4 and I6
+  on `PREFIX.primary.tsv`, `PREFIX.secondary.tsv` and the tree, so any output can be
+  checked, pltax's included. It reads the lines with `parse_lineage` (M14): a line it
+  can't read is malformed, and the check exits 2. It prints a report; `--details` writes every violation as
   a TSV with a header, to a file that must not exist.
 - **`miintax diff OLD NEW [--old-database PATH] [--new-database PATH] [--details PATH]`**
   (M8) compares two outputs, given as prefixes, line by line, joined with each side's
@@ -835,7 +897,10 @@ with the most general rank that changed and each side's provenance for the id.
 miint is not a tier: it is required (M5a). Every test connection comes from
 `miintax.db.connect`. If miint doesn't load, the run stops before any test, with the
 reason (`pytest.UsageError`, exit code 4); nothing is skipped. Loading miint costs about
-41 ms per test.
+41 ms per test. The same check, in pytest-xdist's controller before any worker starts,
+installs the extensions DuckDB would install on first use (encodings, httpfs): on an
+empty extension directory the workers would each install them at once, and all but one
+fail on the directory's lock (M14; one of two such runs failed so).
 
 A parity tier whose requirement is missing is skipped with a stated reason, the same
 pattern as miint's `require-env`. The parity tiers check the sha256 sums in
@@ -4910,13 +4975,598 @@ needs another kind of correction.
 
 ### M14: Move reusable pieces into duckdb-miint
 
-*Plan: required. Coordinated with the tax2tree work.*
+*Status: done (2026-12-02); reviewed and approved. Plan: required, in two parts;
+Part 1's approved 2026-11-19, Part 2's 2026-12-01, with the four expected values that
+gain I6. Coordinated with the tax2tree work. Each part's plan is below, followed by its
+result; then the review, whose fixes changed one more expected value with the user's
+permission.*
+
+**Exit met:** on when, every tier passes, and the reference build's files are
+byte-identical to M13's (Part 2 result). Review green changes no output on the
+reference inputs.
+
+**Messages with miint:**
+- `REQUEST-taxonomy-check` (localdocs `eabaa43`), answered on 2026-11-20 with
+  `taxonomy_violations` in v1.2.0;
+- `REQUEST-unicode-whitespace-in-names` (localdocs `e70d9e4`, 2026-12-01), open.
 
 - **Scope:** lineage parse and format, base/suffix splitting, polyphyly, the nearest
   labeled tip, and the invariant checks become miint functions (C++ or SQL macros), done
   in the miint repository under its own review loop. miintax then switches to them.
   Whether the internal base-plus-suffix struct stays is decided here (Q9).
 - **Exit:** miintax's output is identical to M13's.
+
+#### M14 plan
+
+##### What miint has (2026-11-18)
+
+miint's release v1.1.0 (`f2a1243b`, 2026-11-16) has most of the candidates, from the
+feature request answered on 2026-11-10:
+
+| Candidate | In miint | M14 |
+|---|---|---|
+| lineage parse | `parse_lineage` (#415) | GTDB is parsed with it; LTP's lineages have no rank prefixes, so miintax keeps its own positional parser for them |
+| base/suffix split | `gtdb_label`, `gtdb_species_label` (#428) | used wherever a base name or suffix is needed |
+| `superkingdom` read as `domain` | `lineage_rank` (#428) | `coalesce(lineage_rank(rank), rank)` replaces M13's CASE |
+| polyphyly detection | a documented recipe, not a function | written as that recipe, on `gtdb_label` |
+| nearest labeled tip | `tree_nearest_tip`, `tree_ancestors` | used since M5b |
+| lineage format | none | stays in miintax: the GG2 string (seven ranks, `'; '`, empty tags, the species written with the lineage's genus) is GG2's own |
+| I1, I2, I4 | none; they are tax2tree's input validation, whose SQL surface miint began designing on 2026-11-18 | requested from miint; Part 2 |
+| I3 (every id is a tree tip) | tax2tree reports unmatched ids as a diagnostic, not an error | stays in miintax |
+
+##### Decisions (the user, 2026-11-18)
+
+1. **Q9: miint's shared lineage schema.** `lin` becomes `STRUCT(domain, phylum,
+   class, "order", family, genus, species, strain)`, all VARCHAR, the type
+   `parse_lineage` returns, holding each name whole: `Bacillota_A`, and at species the
+   binomial `Pseudomonas_E fluorescens_B`. `strain` is always NULL. pltax's struct,
+   with its `<rank>_poly` fields and its epithet-only species, goes.
+2. **GTDB is parsed with `parse_lineage`.** A malformed GTDB lineage fails the build,
+   naming it, where pltax's parser left its ranks empty.
+3. **NCBI ranks:** `coalesce(lineage_rank(rank), rank)`. The lineage ranks come from
+   miint; a rank outside them (`no rank`, `clade`) stays as NCBI writes it.
+4. **The invariants move to miint.** A localdocs REQUEST asks the miint project for a
+   taxonomy check (gaps, a label under two parents, duplicate ids), designed into
+   tax2tree's SQL surface. I1, I2 and I4 move to it in Part 2; M14 waits for it.
+5. **Two parts, one milestone.** Part 1: the shared schema, `lineage_rank`, the miint
+   pin, the REQUEST. Part 2, when miint ships the check: I1, I2 and I4 on it. Each part
+   has its red, green and refactor; review and the squash come after Part 2, so `main`
+   stays at M13 meanwhile.
+6. **Q14: a minimum miint release.** `connect()` refuses a miint older than v1.1.0, and
+   a build records the miint it used. The user chose DuckDB's community repository,
+   which is signed; then found (below) that it serves a stale build, the user chose
+   (2026-11-18): **microbio.me's tagged release builds for now**
+   (`https://ftp.microbio.me/pub/miint/tagged`, unsigned), and the community
+   repository once it serves v1.1.0 or later.
+7. **miintax keeps miint in its own extension directory**, so another project
+   installing miint from another repository doesn't force a reinstall (below).
+8. **localdocs:** miintax gets a localdocs folder, for messages with other projects.
+
+##### Measured (read-only, on M13's reference build)
+
+- **The split.** `gtdb_label` and `gtdb_species_label` agree with miintax's base and
+  suffix at every rank, NULLs included, for all 901,341 GTDB and 20,286 LTP records.
+- **Parsing.** `parse_lineage` reads every GTDB lineage (and all 1,052,365 of pltax's
+  reference, qc_failed included), and no LTP lineage: LTP's have no rank prefixes. At
+  load, 20,278 LTP lineages have 7 fields, 2 have 6, 1 has 2, 2 have 8 (AJ288899 and
+  HQ223108, before their corrections; `parse_lineage` would read an 8th field as the
+  strain) and 3 are NULL.
+- **Names that aren't GTDB labels.** 249 LTP names fail miint's label rules: 1 domain,
+  1 phylum, 7 classes, 59 orders, 176 families (mostly `X_incertae_sedis`) and 5
+  genera (`Aquipluma.`, `Candidatus Kirkpatrickella diaphorinae`, …). pltax's parser
+  left those ranks empty; so does M14, by keeping a name only if miint's split reads it.
+  Every GTDB name fits.
+- **The genus of a species.** In 56 LTP records the genus written in the species
+  differs from the lineage's genus (AF159453: genus `Rhizobium`, species
+  *Pseudorhizobium banfieldiae*). M13 writes, matches and keys the species with the
+  lineage's genus; taking the species' own would change 59 keys.
+- **miint's releases.**
+  - **The community repository serves a stale miint.** For DuckDB 2.0.0 on osx_arm64
+    it serves commit `5fbea2ab` (2026-10-20), which reports a commit hash and lacks 7
+    of the functions miintax calls (`parse_lineage`, `gtdb_label`,
+    `gtdb_species_label`, `lineage_rank`, `read_gtdb_metadata`, `tree_ancestors`,
+    `tree_nearest_tip`), although community-extensions' descriptor names v1.1.0
+    (checked 2026-11-18).
+  - microbio.me's tagged build (`/pub/miint/tagged/v2.0.0/`) reports v1.1.0 and has
+    every function. Its branch-head build (`/pub/miint/v2.0.0/`, what miintax installs
+    today) is rebuilt at every merge and reports a commit hash.
+  - **Repositories conflict.** `INSTALL miint FROM` one repository fails, in either
+    direction, when DuckDB's extension directory holds miint from another ("The
+    extension is already installed but the origin is different"). micov installs
+    miint from microbio.me's branch head into the shared `~/.duckdb`, so with a shared
+    directory each project's run would force a reinstall (about 71 MB).
+
+##### The prototype
+
+A copy of miintax changed as below (scratch), building the reference inputs:
+- both files byte-identical to M13's (28,800 primary and 2,574 secondary lines);
+- all 32 of the build's tables and views identical to M13's, each lineage compared in
+  pltax's form;
+- I1–I4 hold, and `miintax diff` reports both files identical;
+- the whole suite, with the test helpers changed as below, passes with no expected
+  value changed (`test_lineage.py` aside, which red rewrites);
+- on miint v1.1.0 (microbio.me's tagged build) as on the published build `445de8fa0e`,
+  M13's code and the prototype both write M13's files byte for byte;
+- cost, three alternating builds each on v1.1.0 (on when, 2026-11-19): M13 11.9–12.6 s
+  and 2.7–4.0 GB peak memory, the prototype 11.5–12.0 s and 3.6–3.9 GB. Parsing GTDB
+  with `parse_lineage` takes 0.07 s, against 0.32 s.
+
+##### Part 1: `miintax/lineage.py`
+
+- **`LINEAGE_TYPE`** is the shared schema's type. Every struct miintax builds has all
+  eight fields, `strain` NULL; a test pins the type to `parse_lineage`'s, since DuckDB
+  pads a struct missing a field without complaint.
+- **Parsing.** `parse_lineages` (LTP and the tests' fixtures) splits on `;`, trims
+  Unicode whitespace, removes each rank's own tag and ignores fields after the
+  species, as before. New `parse_gtdb_lineages` uses `parse_lineage`. Both keep a name
+  only if miint's split reads it (`gtdb_label`, or `gtdb_species_label` at species),
+  and build the struct field by field, so a NULL lineage gives a struct of NULLs.
+- **Name helpers on miint:** `base(name, rank)` (at species the epithet),
+  `suffix(name, rank)` (at species the epithet's) and `unsuffixed(name, rank)`.
+- **Kept, on whole names:**
+  - `format_gg2`: each rank is its tag and the whole name; the species is the
+    lineage's genus, the first word of the epithet and the epithet's suffix (with no
+    genus, `s__ epithet`, as before);
+  - `bare_names`, the formatter's pieces, unchanged;
+  - `taxon_value`: the base name; at species the genus's base name and the epithet's
+    first word;
+  - `build_polyphyly`: the base name; at species the genus's base name and the whole
+    epithet, polyphyletic by the epithet's suffix alone;
+  - `conflicts` compares whole names; `scrub_below` also clears `strain`.
+- **Removed:** `POLY`, `FIELDS`, `base_label`, the struct-level `suffix`, the regex
+  helpers, and `constants.LABEL_PATTERN` and `SPECIES_PATTERN`.
+
+##### Part 1: other modules
+
+| File | Change |
+|---|---|
+| `constants.py` | `STRAIN` and `LINEAGE_FIELDS`; the label patterns go |
+| `sources.py` | GTDB through `parse_gtdb_lineages`, a parse error a `ValueError` naming GTDB; `ncbi_names` ranks through `lineage_rank` |
+| `phylo.py` | the consensus's genus keys (`genus_consensus`, `consensus_cases`) by base name, `taxon_value(lin, 'genus')` |
+| `output.py` | `_filled` fills a rank with LTP's name without its suffix (`unsuffixed`), as before; `_anchored` without `POLY`; GTDB's pieces of a genus found by base name |
+| `db.py` | `MIINT_FUNCTIONS` adds `gtdb_label`, `gtdb_species_label`, `lineage_rank`, `parse_lineage`; the install below |
+| `pipeline.py` | `build_info` |
+| `exact.py`, `typestrain.py`, `corrections.py`, `invariants.py`, `diff.py`, `cli.py` | none |
+
+**Installing miint** (`miintax/db.py`):
+- the default repository is `https://ftp.microbio.me/pub/miint/tagged`, miint's
+  release builds; `MIINT_REPOSITORY` still overrides it, `MIINT_EXTENSION` still loads
+  a local build;
+- `extension_directory` is miintax's own,
+  `${XDG_CACHE_HOME:-~/.cache}/miintax/duckdb-extensions`, or
+  `MIINT_EXTENSION_DIRECTORY`; it doesn't follow `MIINTAX_CACHE_DIR`, so tests that
+  move the release cache don't download miint again;
+- `MIINT_MINIMUM = "v1.1.0"`. After `INSTALL`, an installed miint older than the
+  minimum is replaced once with `FORCE INSTALL` (a repository serves only its latest
+  release, and `INSTALL` never upgrades). A repository's miint that is still older, or
+  that reports a commit hash, raises `MiintUnavailable` naming both versions. A local
+  build may report a hash. The comparison is a pure function: `vX.Y.Z`, a `-rc.N`
+  before its release;
+- `allow_unsigned_extensions` stays set: the tagged builds are unsigned. It goes with
+  the move to the community repository.
+
+**Recording:** `build()` creates `build_info(item, version)`: the miintax, DuckDB and
+miint versions the build ran with.
+
+##### Part 1: tests
+
+**No expected value changes.** Helpers change form:
+- `tests/reference.py`: `to_pltax(lin)` gives a lineage in pltax's form (base names,
+  `<rank>_poly` suffixes, the epithet at species), for every comparison with pltax's
+  structs; `pltax_struct` renames pltax's own fields to that form; `from_pltax` turns
+  pltax's structs into whole names where they feed the passes. Compared in pltax's
+  form, *C* stays 29 and `test_parity_sources`' CHANGED stays 5 (compared as whole
+  names, *C* would be 88, since LTP's species keep the genus they are written with).
+- `tests/pass_inputs.lin` writes whole names; `test_corrections.species_of` takes the
+  epithet from `gtdb_species_label`.
+- `test_sources` (3 tests) reads lineages through `to_pltax`, keeping their values
+  (`Actinomycetia` with suffix `A`, …); 2 tests in `test_releases` and 1 in
+  `test_sources` use `connect()`, since parsing LTP now needs miint.
+- `test_lineage.py`: the parser's 23 label cases are kept, now exercising miint's
+  rules, so a change to them shows; the struct tests compare through `to_pltax`. One
+  input changes: the species-without-genus case becomes a binomial with no genus in the
+  lineage; its expected `s__ bar` stays.
+
+New tests (red): `LINEAGE_TYPE` is `parse_lineage`'s type, and every `lin` of a build
+has it; names miint's split rejects are NULL; an 8th field is ignored; a NULL lineage
+is a struct of NULLs; a species naming another genus is written and keyed with the
+lineage's genus; `conflicts` compares suffixes; a malformed GTDB lineage raises,
+naming it; `ncbi_names` keeps `no rank`; `MIINT_FUNCTIONS`; the default repository
+and extension directory; the version comparison; `FORCE INSTALL` of an older miint;
+`build_info`.
+
+##### Part 1: process
+
+Red, green, refactor, each its commit and stop. Green's build of the reference inputs
+must be byte-identical to M13's and to the prototype's. Refactor: §4.1–4.4, CLAUDE.md,
+README, and mutants (the name check, the lineage's genus at species, the base-name
+genus keys, `unsuffixed`, the rank coalesce, the version check, `build_info`).
+
+##### Part 2
+
+After miint's REPLY names a release with the check: a plan (I1, I2 and I4 on it, with
+`invariant_violations`, `miintax check`'s report and its exit codes unchanged; any
+difference from I1–I4 listed for the user), then red, green and refactor, and
+`MIINT_MINIMUM` raised to that release. I3 stays in miintax. Then the review of the
+whole milestone and the squash into `M14: Move reusable pieces into duckdb-miint`.
+
+##### miint's reply (2026-11-20)
+
+miint's REPLY (`REPLY-taxonomy-check.md`, from duckdb-miint, in reply to the request
+below; received by the user on 2026-11-23):
+- **The function:** `taxonomy_violations(taxonomy)`, a table function over a table or
+  view with `feature_id` (VARCHAR, BIGINT or UUID) and the eight rank columns, in any
+  order; other columns are ignored. It returns
+  `kind, feature_id, rank, name, parent, detail`, one row per problem, and never raises
+  for one. Its reference is miint's `docs/insdc_ncbi.md:695` at `v1.2.0`, "Check a
+  taxonomy"; its cases are `test/sql/taxonomy_violations.test`.
+
+  | `kind` | One row per | Filled |
+  |---|---|---|
+  | `multiple_parents` | input row putting a name under one of its several parents | `rank`, `name`, `parent` (NULL for a NULL rank) |
+  | `gap` | row with a NULL rank above a set one | `rank`: the first NULL rank |
+  | `duplicate_id` | row whose `feature_id` is on more than one row | none |
+  | `invalid_value` | value empty, with whitespace at either end, starting with a rank prefix, or holding `;` | `rank`, `name`, `detail` |
+  | `invalid_id` | row whose `feature_id` is NULL or `''` | `detail` |
+
+- **The same checks as tax2tree's input store** (`TaxonomyStore`'s
+  `FindRowViolations` and `FindMultipleParents`), run here over the names as given, so
+  a taxonomy with no violations is one tax2tree accepts.
+- **The mapping it proposes:** I1 is `multiple_parents` over the union of the two
+  files; I2 and I4 are `duplicate_id` and `gap` over each file.
+- **Acceptance:** every criterion of the request is met, with the request's cases ported.
+  On M8's build of the reference inputs (`646d5f8`, built on when on 2026-11-20) it finds
+  the same 41 I1 labels as `invariant_violations`, with equal counts for all 85 (label,
+  parent) pairs and nothing else, in 0.018–0.024 s over the 34,569 lines.
+- **Where:** duckdb-miint PR #495, merged as `8f82f2e7`, tagged `v1.2.0`. On 2026-11-23,
+  microbio.me's tagged builds served v1.2.0 with `taxonomy_violations` (checked on when,
+  osx_arm64); the community repository still served `5fbea2ab`. community-extensions
+  #3688 points `ref` at `8f82f2e7` and awaits DuckDB's review.
+
+**Where it differs from I1–I4,** for Part 2's plan to settle with the user:
+1. **I1 spans both files; tax2tree's check doesn't.** tax2tree checks parents within
+   each input, and checks the secondary taxonomy as pins against the lineages it emits,
+   so a label whose parent differs between the two files fails there as a pin after
+   decoration, not as an input error. Keeping I1 over the union is stricter than
+   tax2tree; the user decides whether it stays.
+2. **A gap is one row per line,** where I4 counts an id once per file
+   (`test_i4_counts_an_id_once_per_file`): group by file and id to keep I4's count.
+3. **An empty string isn't a NULL rank:** `''` is an `invalid_value` and a parent of its
+   own. miintax's lines read through `parse_lineage` give NULL for an empty tag
+   (`f__`), as I1 expects.
+4. **Values compare byte for byte,** whatever the column's collation.
+5. **Two new kinds,** `invalid_value` and `invalid_id`, report values and ids tax2tree
+   would refuse. Whether they become invariants of miintax's output, or are filtered
+   out, is the user's call.
+
+##### The request to miint
+
+`localdocs/projects/duckdb-miint/REQUEST-taxonomy-check.md`, from miintax: a SQL check
+of a taxonomy in the shared schema returning every violation as rows: a label (rank
+and whole name) under more than one parent, the parent being the label at the rank
+directly above; a gap, a NULL rank above a set one; a duplicate id. It must return
+rather than raise, report every violation, give the ids behind each, apply no
+bad-name truncation, allow the parent check over rows whose ids repeat (I1 spans both
+files), and ship in a release. The evidence is `tests/test_invariants.py` and M8's
+build of the reference inputs, which violates I1 at 41 labels.
+
+#### M14 Part 1 result
+
+Red `951418a`, green `ac314c4`, then refactor.
+
+- **Green's reference build,** on when, is byte-identical to M13's, with every table
+  equal.
+- **The refactor changes no SQL a build runs.** It was checked by comparing the
+  generated text with green's. Its reference build and the parity tier ran on when
+  with Part 2's (Part 2 result).
+- **miint:** on 2026-11-30 the tagged builds served v1.2.1, which teedee installed for
+  linux_amd64 (117 MB).
+
+##### Deviations
+
+- **Run on teedee.** The refactor's unit tier and mutants ran on teedee, in a new
+  `miintax` env (Python 3.12.16, duckdb 2.0.0).
+- **A cold extension directory.** On teedee, the first parallel run, on a new extension
+  directory, failed. The workers each installed encodings and httpfs at once, and all
+  but one failed on the directory's lock. One of two later runs, on a new directory
+  holding only miint, failed the same way. miintax's own extension directory made this
+  reachable: the shared `~/.duckdb` already had both. The conftest's miint check, which
+  runs in pytest-xdist's controller before any worker starts, now installs them. Four
+  runs on new directories passed.
+- **`lineage_struct`.** `lineage._struct` is public. `output.py`'s two hand-written
+  struct literals now use it, so only one place knows that `strain` is NULL. The
+  generated text is unchanged.
+
+##### Mutation checks
+
+Each mutant was applied to the source and the unit tier run. 29 of 31 are killed; the
+other 2 change nothing LTP 10_2024 can show.
+
+| Area | Mutants | Killed by |
+|---|---|---|
+| The name check | every name kept; a species checked with `gtdb_label` | the unreadable-name tests and every build test |
+| The lineage's genus at species | the species written, matched, or keyed for polyphyly with the genus written in it | `test_format_gg2` and the secondary file's fill; `test_taxon_value`; **added:** `test_polyphyly_keys_a_species_with_its_lineages_genus` |
+| The base-name genus keys | the consensus keyed, and a genus's pieces looked up or joined, by whole name | the consensus tests and the pieces tests |
+| `unsuffixed` | the name unchanged; the suffix kept above species; the epithet's suffix kept; the filled ranks not unsuffixed | `test_the_secondary_fills_base_names_without_suffixes` |
+| The rank coalesce | NCBI's rank as written; `lineage_rank` alone | `test_load_ncbi_reads_every_name_with_its_rank` |
+| The version check | never reinstalled; a hash not reinstalled; a candidate after its release; numbers compared as text; a tag matched at its start only; a local build's hash refused; a repository's hash accepted; an older release accepted; a plain `INSTALL` for the replacement; `connect()` skipping the check; `MIINT_EXTENSION_DIRECTORY` ignored | the version tests in `test_db.py`; **added:** `test_an_older_installed_miint_is_replaced_from_the_same_repository` |
+| `build_info` | not created; miint, DuckDB or miintax not recorded | `test_a_build_records_the_versions_it_ran_with` and the build test |
+
+The existing FORCE INSTALL test passed with a plain `INSTALL`, since it checks only
+miintax's own message; the added test checks the statements sent.
+
+**Not killed (2):**
+- `consensus_cases` joins LTP's genus by its whole name instead of its base name;
+- `unsuffixed` at species drops the suffix of the genus written in the species.
+
+Both differ only for an LTP name that carries a GTDB suffix. None of LTP 10_2024's
+20,286 records has one at any rank (checked on teedee). The second never reaches the
+files either: a GG2 line writes the species with its lineage's genus, so it shows only
+in `secondary_fill.lin`. No test pins them, since a test would fix a behavior no input
+exercises.
+
+##### Tests
+
+On teedee, 437 pass and the 22 parity tests skip, in 8.3 s in parallel.
+
+#### M14 Part 2 plan
+
+I1, I2 and I4 move onto miint's `taxonomy_violations` (v1.2.0), its `invalid_value`
+becomes a new invariant, I6, and `miintax check` reads lines with `parse_lineage`.
+
+##### Decisions (the user, 2026-12-01)
+
+1. **I1 stays over both files.** This is stricter than tax2tree's input check, which
+   looks at each file alone.
+2. **`invalid_value` becomes I6, "every name is one tax2tree accepts."** A build with
+   one writes no TSV, as for I1–I4; `miintax check` reports it. I5 is taken: two builds
+   are identical.
+3. **I2, I4 and I6 count each id once per file,** as I2 and I4 do today.
+4. **A build checks its taxonomy tables,** the eight rank columns it would give miint's
+   tax2tree (`tree_decorate`), so it reads no line. **`miintax check` reads lines with
+   `parse_lineage`.** A line it can't read fails the check as a malformed line does,
+   exit 2, naming every such id.
+5. **A REQUEST to miint** asks for Unicode whitespace at a name's ends to count as ASCII
+   whitespace does (`REQUEST-unicode-whitespace-in-names.md`, low priority). Part 2
+   doesn't wait for it.
+
+##### Measured (teedee, 2026-12-01, miint v1.2.1)
+
+- **Releases.** microbio.me's tagged builds serve v1.2.1, which has
+  `taxonomy_violations`; v1.2.0 is the first release with it.
+- **Input.** `taxonomy_violations` reads a temporary view, takes a BIGINT `feature_id`,
+  and ignores other columns (file, id, lineage). So one call over both files, keyed by
+  row number, gives I1, I4 and I6 with each row's file and id.
+- **`parse_lineage`:**
+  - it refuses `s__ bar` ("whitespace after its rank prefix") and `s__g__x` ("a
+    second rank prefix");
+  - it ignores ASCII whitespace around a field, so `p__B ; c__C` gives phylum `B`;
+  - it keeps a trailing non-breaking space;
+  - `TRY(parse_lineage(x))` is NULL for a line it refuses.
+- **Whitespace is ASCII only.** `taxonomy_violations` reports `B ` as an
+  `invalid_value`, but not `B` followed by U+00A0 or U+2003. Each of those is a parent
+  of its own (the REQUEST).
+- **On real outputs** I4 holds on ref1 (M8 result) and on M11's and M13's reference
+  builds. So none of their lines has `s__ epithet`, which miintax writes only for a
+  species with no genus.
+
+##### Changes
+
+| File | Change |
+|---|---|
+| `invariants.py` | `check_invariants(con, taxa)`: `taxa` names a relation `(file, id, lineage, domain … strain)`. `check_lines` on `lines` and I3 are unchanged. One `taxonomy_violations` call, keyed by row number over `taxa`, gives I1 (`multiple_parents`), I4 (`gap`) and I6 (`invalid_value`). One call per file, keyed by id, gives I2 (`duplicate_id`). A kind it doesn't map (`invalid_id`, or one miint adds later) raises `ValueError` naming it. `DESCRIPTIONS` and the units gain I6. New `parse_lines(con, lines, target)` creates `target` from `lines` with `parse_lineage`; if `TRY` finds lines it can't read, it raises `ValueError` naming their ids, with `parse_lineage`'s error for the first |
+| `output.py` | `build_outputs` creates the view `line_taxa` from the two taxonomy tables, then calls `check_invariants(con, "line_taxa")`. The `lines` view stays |
+| `cli.py` | `check`: `read_outputs`, `parse_lines`, `load_tree`, then `check_invariants` |
+| `db.py` | `MIINT_MINIMUM = "v1.2.0"`; `MIINT_FUNCTIONS` adds `taxonomy_violations` |
+| Docs | DESIGN §4.1 (I1, I2 and I4 promoted), §4.2 (the minimum), §4.4 (`line_taxa`; `invariant_violations` with I6), §4.5 (I6), §4.9 and R4; CLAUDE.md; README (the invariants list, v1.2.0) |
+
+Each invariant's rows in `invariant_violations` stay what they are today:
+- **I1:** label is the tag and name, for example `g__gA`. detail is each parent with its
+  tag, an empty rank's bare tag (`f__`) included, followed by the count of lines per
+  file, for example `f__ (secondary 1); f__fA (primary 2)`.
+- **I2:** detail is `n lines`.
+- **I4:** label is the tag of the first empty rank in the id's smallest lineage with a
+  gap, and detail is that lineage.
+- **I6** (new), one row per (file, id): label is the most general invalid value with
+  its tag, and detail is miint's.
+
+##### Differences from today
+
+- **What I1, I2 and I4 report** stays the same on any build, row for row. The tests
+  below pin it. On when, the parity tier checks ref1's baseline (it violates I1) and
+  that the reference build holds every invariant.
+- **`miintax check` refuses lines that `parse_lineage` refuses,** which today's checks
+  read:
+  - `s__ epithet`, a species with no genus, which is already a gap (I4);
+  - a label with whitespace after its tag;
+  - a label with a second tag.
+
+  These are malformed lines (exit 2), where today they are violations, or are read
+  without comment.
+- **`miintax check` reads `g__G ; …` as `G`,** one label with `g__G`, where today's I1
+  counts two. miintax never writes such a line.
+- **I6 fires only in a build.** In `check`, `parse_lineage` refuses or trims every name
+  that would be one first. A non-ASCII space at a name's end passes both (the REQUEST).
+
+##### Tests
+
+**Expected values that change** (the user, 2026-12-01). Each gains I6, the one
+change to a list of every invariant:
+- `test_summary_counts_each_invariant` gains `("I6", "every name is one tax2tree
+  accepts", 0, [])`;
+- `test_the_report_states_each_invariant_with_examples` gains the line `I6 every name
+  is one tax2tree accepts: holds`;
+- `test_check_exits_0_when_every_invariant_holds` (`test_cli.py`) gains the same line;
+- `HOLDS` in `test_parity_invariants.py` gains the I6 row.
+
+No I1–I4 value changes. The I1–I4 tests run unchanged, through `check`'s path.
+
+**Refined at red** (to note at the stop):
+- `check_invariants(con, taxa=None)`: without `taxa` it reads `lines` with
+  `parse_lines`, which is `check`'s path. So `cli.py` and the tests' `check()` helper
+  are unchanged.
+- The build's check step is `output.check_outputs(con)`, called by `build_outputs`, so
+  a test can give it taxonomy tables made by hand.
+
+New tests (red):
+1. **I6:** a taxonomy given as columns, with names ending in a space, starting with a
+   rank prefix, or holding `;`. It gives one I6 row per (file, id), with the most general
+   such name as the label and miint's detail.
+2. **I6 in the report and the exit status:** `summary`, `report` (`I6 every name is one
+   tax2tree accepts: holds`) and `enforce_invariants`. A build that violates I6 writes
+   no file; `--allow-violations` logs it.
+3. **The build checks its taxonomy tables:** a primary row with species ` bar` and no
+   genus gives I4 and I6, not a parse error.
+4. **`check` refuses unreadable lines:** `s__ bar`, `g__ gA` and `s__g__x` raise
+   "malformed", naming every id and quoting `parse_lineage`. `miintax check` exits 2.
+5. **`check` reads a line as `parse_lineage` does:** `g__gA ; s__gA sA` and
+   `g__gA; s__gA sA` give one label.
+6. **A kind it doesn't map raises:** a `taxa` relation with an empty id gives
+   `invalid_id`, and `check_invariants` raises, naming it.
+7. **The minimum is v1.2.0,** the first release with `taxonomy_violations`.
+   (`test_miint_functions_lists_…` already requires `MIINT_FUNCTIONS` to list every
+   function the code calls.)
+
+##### Process
+
+Red, green and refactor, each with its commit and stop, on teedee's unit tier.
+Refactor: the docs above and mutants:
+- each kind's mapping;
+- the per-file count of I1's detail;
+- I4's label from the smallest lineage;
+- I6's most general value;
+- the unmapped-kind raise;
+- `parse_lines`' `TRY`;
+- the build's `line_taxa`;
+- the minimum.
+
+Then on when:
+- the parity tier, with ref1 and the reference build checked by `test_parity_invariants`;
+- a reference build: files byte-identical to M13's, `invariant_violations` empty, and
+  `miintax check` exits 0.
+
+Then the review of the whole milestone, `/code-review` on `main..miintax`; the user's
+review; the squash into `M14: Move reusable pieces into duckdb-miint`; and `main`
+fast-forwarded.
+
+#### M14 Part 2 result
+
+Red `338eba1`, green `7a6f471`, then refactor. All on teedee, with miint v1.2.1.
+
+- **I1–I4 are unchanged.** A seeded scratch script on teedee (seed 20261201) generated
+  300 random outputs:
+  - 1–39 lines each, ids `X0`–`X24` in either file;
+  - names from small alphabets;
+  - ranks left empty at random, or cut off below the phylum, class, family or genus.
+
+  For each, it compared the I1–I4 rows of `invariant_violations` from `361646c`'s
+  `check_invariants` with green's. They were identical: 2,138 I1, 986 I2 and 2,361 I4
+  rows in all. I3's code is unchanged, and every id was a tip.
+- **Cost.** The unit tier takes 8.9–9.1 s, against 8.8–9.0 s for `361646c`; runs
+  alternated, at a load average of about 25. Green's first runs took 20–39 s at a
+  load average of 92–179, from other jobs; under that load `361646c` took as long.
+- **On when (2026-12-02),** at `0964195`, with miint v1.2.1 (osx_arm64), the tagged
+  build:
+  - all tiers pass: 467 tests, parity included, in 48.8 s;
+  - the reference build exits 0, with every invariant holding, I6 included, in
+    11.2 s. `build_info` records miintax 0.1.0.dev0, DuckDB v2.0.0 and miint v1.2.1;
+  - M13's build (`3ac2b4b`, from a worktree) took 11.6 s. Its files are
+    byte-identical to M14's: 28,800 primary and 2,574 secondary lines. `miintax diff`
+    reports both identical and exits 0;
+  - `miintax check` on M14's files exits 0, with I1–I4 and I6 holding.
+
+  This also checks Part 1's refactor.
+- **A pitfall, now in CLAUDE.md.** The first M13 build ran M14's code: it was started
+  from the main clone with `PYTHONPATH` set to the worktree. `python -m` and `-c` put
+  the current directory ahead of `PYTHONPATH`, and its `build_info` table, which M13
+  doesn't write, gave it away. It was built again from inside the worktree.
+
+##### Deviations
+
+- **`check_invariants(con, taxa=None)` and `output.check_outputs(con)`**, as noted at
+  red; `cli.py` is unchanged.
+- **An unreadable line's error** gives the count and up to five ids, as
+  `check_lines`' does, rather than every id.
+- **Four expected values gained I6,** as the user allowed (the plan's Tests).
+
+##### Mutation checks
+
+Each mutant was applied to the source and the unit tier run. All 18 are killed.
+
+| Area | Mutants | Killed by |
+|---|---|---|
+| Each kind's mapping | `gap` and `invalid_value` swapped; I2 over both files; each file's call keeping the kinds found over both; rows keyed by id | the I4 and I1 tests, `test_clean_lines_have_no_violations` and the build tests |
+| The unmapped-kind raise | each file's other kinds dropped; the raise skipped | `test_a_violation_kind_the_check_doesnt_know_raises` |
+| I1's detail | one line counted per file; a parent tagged with its own rank; an empty parent not a bare tag | `test_i1_a_label_under_two_parents`, `test_i1_counts_an_empty_rank_as_a_parent` and the CLI's check test |
+| I4 | the label from, or the lineage shown, the largest lineage | `test_i4_counts_an_id_once_per_file` |
+| I6 | the most specific value; the name as the detail | `test_i6_a_name_tax2tree_would_refuse` |
+| `parse_lines` | `TRY` finding nothing; one id named | `test_check_refuses_a_line_parse_lineage_cant_read` |
+| The build | its lines read back | `test_a_build_checks_its_taxonomy_tables` and the build tests |
+| The minimum | v1.1.0; `taxonomy_violations` not required | the minimum test and `test_miint_functions_lists_the_miint_functions_miintax_calls` |
+
+##### Tests
+
+On teedee, 445 pass and the 22 parity tests skip.
+
+#### M14 review
+
+`/code-review medium` on `main..miintax` (`68162d6`, 2026-12-02) reported 8 findings,
+unverified. Each was checked against the code, and the user decided the dispositions
+(2026-12-02). Review red adds a failing test for each fix; review green fixes them.
+
+**Fixed:**
+1. **A miint that won't load was no longer reinstalled.** M13 retried `INSTALL` and
+   `LOAD` together with `FORCE INSTALL`, and raised `MiintUnavailable`. Part 1 moved
+   `LOAD` out of that retry. So a damaged file, from an interrupted download, failed
+   every connection with DuckDB's bare error, since `INSTALL` does nothing while a file
+   is there.
+2. **A GTDB name miint can't split became NULL silently.** GTDB defines the label rules
+   `gtdb_label` applies, so such a name now fails the build, naming the accession and
+   the name. GTDB r232 has none (Part 1's measurement). LTP's names that miint can't
+   split stay NULL, as pltax left them.
+5. **Every DuckDB error while reading GTDB was reported as "a GTDB lineage can't be
+   read".** An interrupt or running out of memory was relabelled as a data problem.
+   Unreadable lineages are now found first with `TRY`, counted and named by accession,
+   and any other error is raised as it is.
+7. **`conflicts()` compared a species with the genus written in it.** That contradicts
+   the rule that a species goes by its lineage's genus. As in M13, it now compares the
+   epithet, suffix included. No current caller compares an LTP-written species, so no
+   output changes.
+
+**Dismissed:**
+3. **`miintax check` refuses `s__ epithet`, which a build writes with
+   `--allow-violations`, and `parse_lineage` trims whitespace the build reports as I6.**
+   This is the behavior the user chose on 2026-12-01 (Part 2's plan, "Differences from
+   today").
+4. **`build_info`'s miintax version is the installed distribution's.** It is
+   `0.1.0.dev0` at every commit, so it couldn't identify one anyway. Running without
+   `pip install` isn't supported, and would fail loudly. Recorded for release
+   packaging, a non-goal.
+6. **A repository serving builds that aren't releases makes every connection reinstall
+   miint, then fail.** This only happens with a misconfigured repository. Each attempt
+   fails loudly, naming it, and pytest stops in its controller before any worker
+   starts. Changing it would change two expected values.
+8. **The exact pass's tie-break now orders whole-name structs.** It can't decide
+   anything. The candidates are GTDB lineages, and distinct GTDB lineages cut at a
+   rank have distinct GG2 strings, since GTDB's epithets are one word and its species
+   name the lineage's genus. Part 1's prototype found every table equal to M13's.
+
+**Review green (2026-12-02):**
+- Fix 1: `_install` closes the connection whose `LOAD` failed and runs `FORCE INSTALL`
+  and `LOAD` on a fresh one; if that fails too, `MiintUnavailable` gives both errors.
+- Fixes 2 and 5: `lineage.unreadable` finds every lineage `parse_lineage` can't read
+  with `TRY`, then reruns the first for its reason; `miintax check`'s `parse_lines`
+  uses it too. `lineage.unsplit_names` finds, after parsing, the names `gtdb_label` or
+  `gtdb_species_label` can't split. `_load_gtdb` raises on either, counting and naming
+  them, and no longer catches DuckDB's errors.
+- Fix 7: `conflicts()` compares a species' epithet and its suffix with `IS DISTINCT
+  FROM`.
+- Fix 2 contradicted `test_a_record_whose_labels_dont_parse_is_kept`, which kept a
+  GTDB record whose phylum and class miint can't split. With the user's permission
+  (2026-12-02), it became `test_a_record_whose_labels_dont_parse_fails`: the build
+  stops, counting both names and naming each.
+- The unit tier: 451 pass, 22 parity tests skip, in 8.8 s (the base commit, back to
+  back: 8.6 s).
 
 ## 7. Making Claude effective
 
@@ -4939,7 +5589,7 @@ needs another kind of correction.
 | R1 | The DuckDB and miint versions must match. | Version-checked loading (§4.2); pinned `duckdb`. |
 | R2 | Regex and Unicode behave differently in polars (Rust) and DuckDB (RE2). | Component parity on the full real inputs from M2 onward. |
 | R3 | pltax's arbitrary choices limit what parity can check. | The unstable set, `n_alternatives`, and the rule *U* ⊆ *A*. |
-| R4 | miint's functions change while tax2tree is being built. | miintax uses seven miint functions (§4.1), and `connect()` fails, naming them, if any is missing. Pinning miint is Q14. |
+| R4 | miint's functions change while tax2tree is being built. | miintax uses eleven miint functions (§4.1), and `connect()` fails, naming them, if any is missing. It requires a miint release no older than `MIINT_MINIMUM` (Q14, M14). |
 | R5 | The faithful port keeps the defects through M6. | Accepted; the defect registry tracks them. |
 | R6 | Performance of the tree pass (662,539 nodes, 7 ranks). | miint's `tree_nearest_tip` searches once for every LTP tip, in 0.08 s; the whole pass took 0.7 s in M5b's prototype. |
 | R7 | Reference inputs live outside git. | The manifest has sha256 sums, and the parity tiers verify them first. |
@@ -4956,12 +5606,12 @@ needs another kind of correction.
 | Q6 | M3 | **Decided:** Newick only. |
 | Q7 | M6 | **Decided (2026-11-10):** GG2's `d__X; p__Y`, the string the TSVs carry (`format_gg2`). |
 | Q8 | M6 | **Decided (2026-11-10):** no parquet. `miintax build` writes the two TSVs and keeps the database, by default `<prefix>.duckdb`; `--database :memory:` keeps nothing. |
-| Q9 | M6/M14 | **Decided (2026-11-10):** keep the internal base-plus-suffix struct through M7. **Extended in M7's review (2026-11-12):** keep it until M14, which moves lineage parsing and formatting into miint and decides the representation. |
+| Q9 | M6/M14 | **Decided (2026-11-10):** keep the internal base-plus-suffix struct through M7. **Extended in M7's review (2026-11-12):** keep it until M14, which moves lineage parsing and formatting into miint and decides the representation. **Decided (2026-11-18):** miint's shared lineage schema, names whole; base and suffix from `gtdb_label` and `gtdb_species_label` (M14). |
 | Q10 | M8 | **Decided (2026-11-12):** fail on any violation. No TSV is written and the build exits 1; the database keeps `invariant_violations`. `--allow-violations` writes the files anyway, for measurement only (§4.5). |
 | Q11 | M9 | **Decided (2026-11-13): type strains first,** as proposed below. After M9's prototype (§3.6), the user chose: type strains of species, scientific names first; their shared ranks; the name-and-tree lineage where it agrees and is deeper; rule 2; the tree otherwise only checked. D3 and D16 for records without a type genome move to M11 (M9's Part 1 result). Policy for ambiguous matches: reject and fall through, choose by the tree, or take what the alternatives have in common? **Proposal (2026-11-05, from §3.4):** where the record's type strain has a genome in GTDB (84% of LTP 10_2024), take GTDB's lineage for it, keeping only the ranks its type-strain genomes agree on; otherwise an exact species match; otherwise the tree; genus-level names and synonyms last, if at all. Where candidates disagree, keep only the ranks they share. This changes the main evidence, not only how ties are broken, so M9 may need to be split. It needs `gtdb_type_designation_ncbi_taxa` and `ncbi_species_taxid` from the GTDB metadata, which `gtdb_raw` doesn't keep. |
 | Q12 | M10 | **Decided (2026-11-13):** `qc_failed` is dropped: miintax no longer reads it. A GTDB record with only a domain, from any input, is neither written to the primary file nor used as a nearest genome (M10's plan). Policy for `qc_failed`, and whether to keep GTDB records that have only a domain? |
 | Q13 | M12 | **Decided in M5b:** the smallest enclosing clade, which is pltax's principle. The choice hardly changes accuracy (§3.5); the clade follows shared ancestry, not branch lengths. |
-| Q14 | M14 | Pin a miint version (community release or local build)? |
+| Q14 | M14 | **Decided (2026-11-18):** a minimum release, v1.1.0, checked by `connect()` and recorded by each build; installed from microbio.me's tagged release builds until the community repository serves it (M14). Pin a miint version (community release or local build)? |
 | Q15 | process | **Decided:** merge after M7, then after each reviewed milestone. |
 | Q16 | process | **Decided:** commit each phase, then squash into one milestone commit after review. |
 | Q17 | M3 | **Decided:** a one-off check. The raw r232 TSVs go in `../gtdb-r232/` and are compared with the caches once; the result is recorded in M3. |

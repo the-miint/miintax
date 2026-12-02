@@ -35,17 +35,19 @@ import logging
 
 import duckdb
 
-from miintax.constants import GENUS, RANKS, TAGS
+from miintax.constants import GENUS, LINEAGE_FIELDS, RANKS, TAGS
 from miintax.invariants import check_invariants, check_lines, enforce_invariants
 from miintax.lineage import (
-    POLY,
     RANK_LIST,
     at_rank,
     bare_names,
     conflicts,
     each_rank,
     format_gg2,
+    lineage_struct,
     scrub_below,
+    taxon_value,
+    unsuffixed,
 )
 from miintax.sql import identifier, literal, sample
 
@@ -69,16 +71,16 @@ def _taxonomy(lin):
 
 
 def _filled(final, own):
-    """Struct final with each NULL rank taken from struct own. The suffixes stay
-    final's, so a filled rank has none."""
-    fields = [
-        f"{literal(rank)}: coalesce(({final})[{literal(rank)}], ({own})[{literal(rank)}])"
-        for rank in RANKS
-    ]
-    fields += [
-        f"{literal(POLY[rank])}: ({final})[{literal(POLY[rank])}]" for rank in RANKS
-    ]
-    return "{" + ", ".join(fields) + "}"
+    """Struct final with each NULL rank taken from struct own without its GTDB
+    suffix: a suffix names a piece of GTDB's taxon, which LTP's name doesn't place
+    the record in."""
+    return lineage_struct(
+        {
+            rank: f"coalesce(({final})[{literal(rank)}], "
+            f"{unsuffixed(f'({own})[{literal(rank)}]', rank)})"
+            for rank in RANKS
+        }
+    )
 
 
 def _any_rank_null(lin):
@@ -121,12 +123,12 @@ def _anchored(anchor):
     """Struct n.lin, GTDB's lineage for the anchor, down to rank anchor, suffixes
     included; then struct f.lin, the filled line, below it."""
     above = RANKS[: RANKS.index(anchor) + 1]
-    fields = [
-        f"{literal(name)}: {'n' if rank in above else 'f'}.lin[{literal(name)}]"
-        for rank in RANKS
-        for name in (rank, POLY[rank])
-    ]
-    return "{" + ", ".join(fields) + "}"
+    return lineage_struct(
+        {
+            rank: f"{'n' if rank in above else 'f'}.lin[{literal(rank)}]"
+            for rank in RANKS
+        }
+    )
 
 
 def _only_in_pieces(genus):
@@ -138,7 +140,7 @@ def _only_in_pieces(genus):
         f"NOT EXISTS (SELECT 1 FROM gtdb_labels w "
         f"WHERE w.rank = {rank} AND w.label = {genus}) "
         f"AND EXISTS (SELECT 1 FROM gtdb_labels w "
-        f"WHERE w.rank = {rank} AND w.lin[{rank}] = {genus})"
+        f"WHERE w.rank = {rank} AND {taxon_value('w.lin', GENUS)} = {genus})"
     )
 
 
@@ -181,7 +183,9 @@ def _build_secondary_fill(con):
         pieces AS (
             SELECT f.id, {genus} AS rank, any_value(g.lin) AS lin, true AS piece
             FROM filled f
-            JOIN gtdb_labels g ON g.rank = {genus} AND g.lin[{genus}] = f.lin[{genus}]
+            JOIN gtdb_labels g
+              ON g.rank = {genus}
+             AND {taxon_value("g.lin", GENUS)} = {taxon_value("f.lin", GENUS)}
             WHERE f.in_pieces
               AND NOT coalesce({conflicts("f.final", "g.lin")}, false)
             GROUP BY f.id
@@ -206,9 +210,8 @@ def _build_secondary_fill(con):
 
 def build_outputs(con):
     """Create taxonomy_primary, taxonomy_secondary and provenance from ltp_assignment,
-    gtdb_lineage, ltp_lineage and tree, with gtdb_labels and secondary_fill; the view
-    lines(file, id, lineage) of the two tables; and invariant_violations, checking the
-    invariants on lines."""
+    gtdb_lineage, ltp_lineage and tree, with gtdb_labels and secondary_fill; then
+    check them (check_outputs)."""
     con.execute(
         f"""CREATE TABLE taxonomy_primary AS
         WITH records AS (
@@ -234,14 +237,27 @@ def build_outputs(con):
         FROM gtdb_lineage WHERE id IN (SELECT id FROM taxonomy_primary)"""
     )
     _log_outputs(con)
-    con.execute(
-        "CREATE VIEW lines AS "
-        + " UNION ALL ".join(
-            f"SELECT {literal(name)} AS file, id, lineage FROM taxonomy_{name}"
-            for name in FILES
+    check_outputs(con)
+
+
+def check_outputs(con):
+    """Create the views lines(file, id, lineage) and line_taxa(file, id, lineage,
+    domain ... strain) of taxonomy_primary and taxonomy_secondary, and
+    invariant_violations, checking the invariants on the rank columns the build would
+    give tax2tree, not on its lines read back."""
+    fields = ", ".join(identifier(name) for name in LINEAGE_FIELDS)
+    for view, columns in (
+        ("lines", "id, lineage"),
+        ("line_taxa", f"id, lineage, {fields}"),
+    ):
+        con.execute(
+            f"CREATE VIEW {view} AS "
+            + " UNION ALL ".join(
+                f"SELECT {literal(name)} AS file, {columns} FROM taxonomy_{name}"
+                for name in FILES
+            )
         )
-    )
-    check_invariants(con)
+    check_invariants(con, "line_taxa")
 
 
 def _log_outputs(con):

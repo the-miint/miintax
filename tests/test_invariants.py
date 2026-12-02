@@ -4,10 +4,14 @@ I1  each label has exactly one parent, over primary and secondary together: tax2
     reads both, and a label under two parents is two taxa to it;
 I2  each id appears once per file: a second line is a second lineage for one tip;
 I3  every id is a tree tip: tax2tree decorates the tree, and finds records by tip name;
-I4  no gaps between ranks: an empty rank above a set one breaks the lineage's chain.
+I4  no gaps between ranks: an empty rank above a set one breaks the lineage's chain;
+I6  every name is one tax2tree accepts: a name with whitespace at an end, or starting
+    with a rank prefix, looks like another label but isn't.
 
-A build checks its own lines, and writes no file while an invariant is violated unless
-told to. The same checks read any output's files, so pltax's can be checked too.
+I1, I2, I4 and I6 are miint's taxonomy_violations. A build checks the rank columns of
+its taxonomy tables, and writes no file while an invariant is violated unless told to.
+The same checks read any output's files with miint's parse_lineage, so pltax's can be
+checked too.
 """
 
 import logging
@@ -23,9 +27,12 @@ from input_files import (
     write_conflict_inputs,
 )
 
+import miintax.output
+from miintax.constants import LINEAGE_FIELDS, RANKS, TAGS
 from miintax.invariants import (
     InvariantViolations,
     check_invariants,
+    enforce_invariants,
     report,
     summary,
 )
@@ -55,6 +62,40 @@ def check(con, tmp_path, rows, newick=TREE):
     path.write_text(newick + "\n")
     load_tree(con, str(path))
     check_invariants(con)
+    return violations(con)
+
+
+def named(*names):
+    """A lineage's names by rank, domain down."""
+    return dict(zip(RANKS, names, strict=False))
+
+
+def write_tree(con, tmp_path, newick=TREE):
+    path = tmp_path / "tree.nwk"
+    path.write_text(newick + "\n")
+    load_tree(con, str(path))
+
+
+def columns(con, tmp_path, rows, lines=None):
+    """Check rows given as rank columns, (file, id, names by rank), as a build checks
+    its taxonomy tables, and return the violations. Each row's line is its names with
+    their tags, unless lines, (file, id, lineage) rows, gives the lines."""
+    con.execute(
+        "CREATE TABLE taxa (file VARCHAR, id VARCHAR, lineage VARCHAR, "
+        + ", ".join(f'"{name}" VARCHAR' for name in LINEAGE_FIELDS)
+        + ")"
+    )
+    for file, id, names in rows:
+        lineage = "; ".join(TAGS[rank] + (names.get(rank) or "") for rank in RANKS)
+        values = [file, id, lineage, *(names.get(name) for name in LINEAGE_FIELDS)]
+        con.execute(f"INSERT INTO taxa VALUES ({', '.join('?' * len(values))})", values)
+    if lines is None:
+        con.execute("CREATE VIEW lines AS SELECT file, id, lineage FROM taxa")
+    else:
+        con.execute("CREATE TABLE lines (file VARCHAR, id VARCHAR, lineage VARCHAR)")
+        con.executemany("INSERT INTO lines VALUES (?, ?, ?)", lines)
+    write_tree(con, tmp_path)
+    check_invariants(con, "taxa")
     return violations(con)
 
 
@@ -210,6 +251,111 @@ def test_malformed_lines_raise(con, tmp_path, id, lineage):
         check(con, tmp_path, [*CLEAN, ("primary", id, lineage)])
 
 
+def test_check_refuses_a_line_parse_lineage_cant_read(con, tmp_path):
+    """miintax check reads lines as miint's parse_lineage does. A line it can't read,
+    with whitespace after a tag (a species with no genus is written 's__ bar') or a
+    second tag, isn't an output's line: the check fails naming every such id, with
+    miint's reason for the first, rather than report violations that aren't there."""
+    unreadable = [
+        ("primary", "X1", gg2("dA", "pA", "cA", "oA", "fA", "", " bar")),
+        ("primary", "X2", gg2("dA", "pA", "cA", "oA", "fA", " gA", "gA sA")),
+        ("secondary", "X3", gg2("dA", "pA", "cA", "oA", "fA", "gA", "g__gA sA")),
+    ]
+    with pytest.raises(ValueError, match="malformed") as raised:
+        check(con, tmp_path, [*CLEAN, *unreadable])
+    message = str(raised.value)
+    for part in ("X1", "X2", "X3", "whitespace after its rank prefix"):
+        assert part in message
+
+
+def test_check_reads_a_line_as_parse_lineage_does(con, tmp_path):
+    """parse_lineage ignores whitespace around a field, so 'g__gA ; s__gA sA' names
+    the genus gA: one label with 'g__gA; s__gA sA', not a second parent of the
+    species. miintax never writes such a line; this pins how check reads one."""
+    line = G1.replace("g__gA;", "g__gA ;")
+    assert check(con, tmp_path, [*CLEAN, ("secondary", "G1", line)]) == []
+
+
+# --- I6, and the rank columns a build checks ---------------------------------------------
+
+
+def test_i6_a_name_tax2tree_would_refuse(con, tmp_path):
+    """tax2tree refuses a name with whitespace at either end, or one starting with a
+    rank prefix: as written, each is another label than the name it looks like. Each
+    (file, id) with such a name is one violation, its most general such name, with its
+    tag, the label, and miint's reason the detail."""
+    rows = [
+        ("primary", "L1", named("dA", "pA", "cA", "oA", "fZ ", "gZ", "gZ sZ")),
+        ("secondary", "L3", named("dA", "pA", "cA", "oA", "fY", "g__gY", "g__gY sY")),
+    ]
+    assert columns(con, tmp_path, rows) == [
+        ("I6", "primary", "L1", "f__fZ ", "starts or ends with whitespace"),
+        (
+            "I6",
+            "secondary",
+            "L3",
+            "g__g__gY",
+            "starts with a rank prefix such as 'p__'",
+        ),
+    ]
+
+
+def test_i6_is_reported_and_stops_a_build(con, tmp_path):
+    """I6 is an invariant like the others: the summary counts its ids by file, the
+    report states it with its violations, and while it is violated no file is
+    written."""
+    columns(
+        con,
+        tmp_path,
+        [("primary", "L1", named("dA", "pA", "cA", "oA", "fZ ", "gZ", "gZ sZ"))],
+    )
+    assert summary(con)[-1] == (
+        "I6",
+        "every name is one tax2tree accepts",
+        1,
+        [("primary", 1)],
+    )
+    assert report(con).splitlines()[-2:] == [
+        "I6 every name is one tax2tree accepts: violated by 1 id (primary 1)",
+        "  primary L1: starts or ends with whitespace",
+    ]
+    message = r"1 invariant violation \(I6: 1 id\)"
+    with pytest.raises(InvariantViolations, match=message):
+        enforce_invariants(con)
+
+
+def test_a_build_checks_its_taxonomy_tables(con, tmp_path):
+    """A build checks the eight rank columns it would give tax2tree, not its lines
+    read back. A species with no genus, which its line writes as 's__ bar', is a gap
+    and a name tax2tree refuses; reading the line would fail instead."""
+    lineage = "d__dA; p__pA; c__cA; o__oA; f__fA; g__; s__ bar"
+    for name in ("primary", "secondary"):
+        con.execute(
+            f"CREATE TABLE taxonomy_{name} (id VARCHAR, "
+            + ", ".join(f'"{field}" VARCHAR' for field in LINEAGE_FIELDS)
+            + ", lineage VARCHAR)"
+        )
+    con.execute(
+        "INSERT INTO taxonomy_primary VALUES "
+        "('L1', 'dA', 'pA', 'cA', 'oA', 'fA', NULL, ' bar', NULL, ?)",
+        [lineage],
+    )
+    write_tree(con, tmp_path)
+    miintax.output.check_outputs(con)
+    assert violations(con) == [
+        ("I4", "primary", "L1", "g__", lineage),
+        ("I6", "primary", "L1", "s__ bar", "starts or ends with whitespace"),
+    ]
+
+
+def test_a_violation_kind_the_check_doesnt_know_raises(con, tmp_path):
+    """Every kind of problem miint reports is one of the invariants, or the check fails
+    naming it: a kind miint adds later, or an id empty in the taxonomy but not in the
+    lines, is never dropped silently."""
+    with pytest.raises(ValueError, match="invalid_id"):
+        columns(con, tmp_path, [("primary", "", named("dA"))], lines=CLEAN)
+
+
 # --- the report ------------------------------------------------------------------------
 
 # Two labels under two parents, at family and species, and an id twice in a file.
@@ -230,6 +376,7 @@ def test_summary_counts_each_invariant(con, tmp_path):
         ("I2", "each id appears once per file", 1, [("primary", 1)]),
         ("I3", "every id is a tree tip", 0, []),
         ("I4", "no gaps between ranks", 0, []),
+        ("I6", "every name is one tax2tree accepts", 0, []),
     ]
 
 
@@ -244,7 +391,8 @@ def test_the_report_states_each_invariant_with_examples(con, tmp_path):
         "I2 each id appears once per file: violated by 1 id (primary 1)\n"
         "  primary G1: 2 lines\n"
         "I3 every id is a tree tip: holds\n"
-        "I4 no gaps between ranks: holds"
+        "I4 no gaps between ranks: holds\n"
+        "I6 every name is one tax2tree accepts: holds"
     )
 
 

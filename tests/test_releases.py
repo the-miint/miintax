@@ -261,7 +261,7 @@ def test_load_ltp_release_reads_like_load_ltp_and_caches(tmp_path):
     and caches the release in pltax's LTP parquet layout."""
     listing, downloads = ltp_server(tmp_path)
     cache = tmp_path / "cache"
-    with duckdb.connect() as a, duckdb.connect() as b:
+    with connect() as a, connect() as b:
         load_ltp_release(
             a, "LTP_10_2024", cache_dir=cache, listing=listing, downloads=downloads
         )
@@ -369,7 +369,7 @@ def test_a_cache_written_from_another_ltp_listing_is_refused(tmp_path):
     first = ltp_server(tmp_path / "first")
     second = ltp_server(tmp_path / "second")
     cache = tmp_path / "cache"
-    with duckdb.connect() as con:
+    with connect() as con:
         load_ltp_release(
             con, "LTP_10_2024", cache_dir=cache, listing=first[0], downloads=first[1]
         )

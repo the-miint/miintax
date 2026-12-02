@@ -134,10 +134,11 @@ def outcomes(con):
 
 
 def species_of(con, accession):
-    lin = con.execute(
-        "SELECT lin FROM ltp_lineage WHERE id = ?", [accession]
-    ).fetchone()[0]
-    return lin["genus"], lin["species"]
+    return con.execute(
+        "SELECT lin['genus'], gtdb_species_label(lin['species'])['epithet'] "
+        "FROM ltp_lineage WHERE id = ?",
+        [accession],
+    ).fetchone()
 
 
 # --- applied ---------------------------------------------------------------------------

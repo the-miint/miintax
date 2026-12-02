@@ -21,6 +21,7 @@ HOLDS = [
     ("I2", "each id appears once per file", 0, []),
     ("I3", "every id is a tree tip", 0, []),
     ("I4", "no gaps between ranks", 0, []),
+    ("I6", "every name is one tax2tree accepts", 0, []),
 ]
 
 

@@ -1,18 +1,23 @@
-"""Lineage parsing and formatting: a faithful port of pltax.
+"""Lineage parsing and formatting, in miint's shared lineage schema.
 
 Most cases are ported one-to-one from pltax's tests/test_expr.py (at commit 8340342), so
 a difference from pltax shows up at the step that causes it, not only in the final
-taxonomy.
+taxonomy. Lineages hold whole names; where a case states pltax's base names and
+suffixes, the lineage is read in pltax's form (reference.to_pltax), so the cases keep
+pltax's values. The label cases now exercise miint's gtdb_label and gtdb_species_label,
+so a change to miint's rules shows here.
 """
 
 import pytest
+from reference import to_pltax
 
-from miintax.constants import RANKS, TAGS
+from miintax.constants import LINEAGE_FIELDS, RANKS, TAGS
 from miintax.lineage import (
     LINEAGE_TYPE,
     bare_names,
-    base_label,
+    base,
     build_polyphyly,
+    conflicts,
     field,
     format_gg2,
     parse_lineages,
@@ -23,6 +28,7 @@ from miintax.lineage import (
     taxon_value,
 )
 
+# pltax's lineage struct: base names by rank, then each rank's suffix.
 FIELDS = [*RANKS, *(f"{rank}_poly" for rank in RANKS)]
 
 # The four lineages of pltax's test_lineage_to_struct and test_struct_to_lineage.
@@ -36,8 +42,15 @@ LINEAGES = [
 
 
 def lin(fields):
-    """A lineage struct as DuckDB returns it: every field present, NULL unless given."""
+    """A lineage in pltax's form, as to_pltax gives it: every field present, NULL
+    unless given."""
     return {name: fields.get(name) for name in FIELDS}
+
+
+def whole(fields):
+    """A lineage struct as DuckDB returns it: the eight fields of miint's shared
+    schema, NULL unless given."""
+    return {name: fields.get(name) for name in LINEAGE_FIELDS}
 
 
 def value(con, sql_of, x, *args):
@@ -46,25 +59,34 @@ def value(con, sql_of, x, *args):
     return con.execute(sql, [x]).fetchone()[0]
 
 
-def parse(con, *lineages):
-    """Parse lineage strings with parse_lineages; return the table name and structs."""
+def parse(con, *lineages, form=to_pltax):
+    """Parse lineage strings with parse_lineages into table parsed; return the
+    lineages, by default in pltax's form."""
     con.execute("CREATE OR REPLACE TABLE src (id INTEGER, lineage VARCHAR)")
     con.executemany("INSERT INTO src VALUES (?, ?)", list(enumerate(lineages)))
     parse_lineages(con, "src", "id", "lineage", "parsed")
+    selected = form("lin") if form else "lin"
     return [
-        row[0] for row in con.execute("SELECT lin FROM parsed ORDER BY id").fetchall()
+        row[0]
+        for row in con.execute(f"SELECT {selected} FROM parsed ORDER BY id").fetchall()
     ]
 
 
 def struct_table(con, *structs):
-    """A table `structs(id, lin)` holding lineage structs given as dicts."""
+    """A table `structs(id, lin)` holding lineage structs given as dicts of whole
+    names."""
     con.execute(f"CREATE OR REPLACE TABLE structs (id INTEGER, lin {LINEAGE_TYPE})")
-    placeholders = ", ".join(f"'{name}': ?" for name in FIELDS)
+    placeholders = ", ".join(f"'{name}': ?" for name in LINEAGE_FIELDS)
     for i, fields in enumerate(structs):
         con.execute(
             f"INSERT INTO structs VALUES (?, {{{placeholders}}})",
-            [i, *(fields.get(name) for name in FIELDS)],
+            [i, *(fields.get(name) for name in LINEAGE_FIELDS)],
         )
+
+
+def untagged(function):
+    """function(name, rank) applied to name without the rank's tag."""
+    return lambda x, rank: function(remove_tag(x, rank), rank)
 
 
 def column(con, expression, table="parsed"):
@@ -83,10 +105,10 @@ def column(con, expression, table="parsed"):
     "given, expected",
     [("g__foo_ABC", "foo"), ("foo bar", None), ("", None), ("foo", "foo")],
 )
-def test_base_label_general(con, given, expected):
+def test_base_general(con, given, expected):
     """pltax test_extract_label_general: the base drops the tag and the GTDB suffix,
     and anything that isn't a single name is not a label."""
-    assert value(con, base_label, given, "genus") == expected
+    assert value(con, untagged(base), given, "genus") == expected
 
 
 @pytest.mark.parametrize(
@@ -99,10 +121,10 @@ def test_base_label_general(con, given, expected):
         ("foo_A bar-B", "bar-B"),
     ],
 )
-def test_base_label_species(con, given, expected):
+def test_base_species(con, given, expected):
     """pltax test_extract_label_species: a species label's base is its epithet. The
-    genus written inside the species string is discarded; the genus rank supplies it."""
-    assert value(con, base_label, given, "species") == expected
+    genus written inside the species string isn't used; the genus rank supplies it."""
+    assert value(con, base, given, "species") == expected
 
 
 @pytest.mark.parametrize(
@@ -119,7 +141,7 @@ def test_base_label_species(con, given, expected):
 )
 def test_suffix_species(con, given, expected):
     """pltax test_extract_poly_species: the species suffix is the epithet's, never the
-    genus's. Absent means NULL; DuckDB's regexp_extract alone would give ''."""
+    genus's. Absent means NULL."""
     assert value(con, suffix, given, "species") == expected
 
 
@@ -176,9 +198,9 @@ def test_field_splits_and_trims(con):
 
 
 def test_parse_lineages(con):
-    """pltax test_lineage_to_struct: each rank becomes a base label plus a suffix, and a
-    tag on the wrong rank (p__ at phylum is fine, a bare species is not a binomial) is
-    handled as pltax handles it."""
+    """pltax test_lineage_to_struct: read in pltax's form, each rank is a base label
+    plus a suffix, and a tag (p__ at phylum is its own) and a species that isn't a
+    binomial are handled as pltax handles them."""
     assert parse(con, *LINEAGES) == [
         lin(
             {
@@ -246,16 +268,16 @@ def test_format_gg2(con):
 def test_build_polyphyly(con):
     """pltax test_get_polyphyletic_labels: a label is polyphyletic at a rank when any
     record carries it with a suffix. At species the taxon is genus plus epithet."""
-    base = {
+    names = {
         "domain": "A",
         "phylum": "B",
         "class": "C",
         "order": "D",
         "family": "E",
         "genus": "F",
-        "species": "G",
+        "species": "F G",
     }
-    struct_table(con, base, {**base, "species": "GX"}, {**base, "order_poly": "P1"})
+    struct_table(con, names, {**names, "species": "F GX"}, {**names, "order": "D_P1"})
     build_polyphyly(con, "structs", "polyphyly")
     rows = con.execute("SELECT rank, taxon, is_poly FROM polyphyly").fetchall()
     assert sorted(rows) == sorted(
@@ -285,7 +307,7 @@ def test_field_trims_unicode_whitespace(con):
 
 
 def test_inner_non_breaking_space_is_not_a_label(con):
-    """A non-breaking space inside a name fails the label pattern, so the rank is
+    """A non-breaking space inside a name fails miint's label rules, so the rank is
     NULL. The parser keeps this; load_ltp turns LTP's non-breaking spaces into spaces
     before it parses LTP's lineages, so no LTP name meets it."""
     [parsed] = parse(con, "Bacteria;P;C;O;F;Bacillus;Bacillus\u00a0subtilis")
@@ -315,9 +337,10 @@ def test_unassigned_lineages_format_as_bare_tags(con):
 
 
 def test_species_without_genus_keeps_the_epithet(con):
-    """A pltax quirk, kept for the faithful port: with no genus, the species part is
-    formatted as 's__ epithet' (with a space) rather than bare 's__'."""
-    struct_table(con, {"domain": "a", "species": "bar"})
+    """A pltax quirk, kept for the faithful port: with no genus in the lineage, the
+    species part is formatted as 's__ epithet' (with a space) rather than bare
+    's__'. The species' own genus isn't used."""
+    struct_table(con, {"domain": "a", "species": "foo bar"})
     assert column(con, format_gg2("lin"), "structs") == [
         "d__a; p__; c__; o__; f__; g__; s__ bar"
     ]
@@ -358,9 +381,9 @@ def test_taxon_value(con):
 
 def test_scrub_below(con):
     """A match at a rank says nothing about the ranks below it, so they are set to
-    NULL, suffixes included. The matched rank and those above keep their suffixes."""
+    NULL. The matched rank and those above keep their suffixes."""
     parse(con, LINEAGES[0])
-    [scrubbed] = column(con, scrub_below("lin", "family"))
+    [scrubbed] = column(con, to_pltax(scrub_below("lin", "family")))
     assert scrubbed == lin(
         {
             "domain": "a",
@@ -378,9 +401,9 @@ def test_polyphyly_at_species_ignores_the_genus_suffix(con):
     genus (gB_A sB) is still matched exactly; pltax's test_integrate relies on this."""
     struct_table(
         con,
-        {"genus": "gB", "genus_poly": "A", "species": "sB"},
-        {"genus": "gC", "species": "sC", "species_poly": "A"},
-        {"genus": "gC", "species": "sC"},
+        {"genus": "gB_A", "species": "gB_A sB"},
+        {"genus": "gC", "species": "gC sC_A"},
+        {"genus": "gC", "species": "gC sC"},
     )
     build_polyphyly(con, "structs", "polyphyly")
     rows = dict(
@@ -399,8 +422,8 @@ def test_polyphyly_at_species_uses_the_full_epithet(con):
     the subspecies is polyphyletic."""
     struct_table(
         con,
-        {"genus": "Foo", "species": "bar subsp. baz", "species_poly": "A"},
-        {"genus": "Foo", "species": "bar"},
+        {"genus": "Foo", "species": "Foo bar subsp. baz_A"},
+        {"genus": "Foo", "species": "Foo bar"},
     )
     build_polyphyly(con, "structs", "polyphyly")
     rows = con.execute(
@@ -423,8 +446,9 @@ def test_parse_lineages_keeps_columns(con):
     parse_lineages(con, "src", "id", "lineage", "parsed", keep=("extra", "lineage"))
     cursor = con.execute("SELECT * FROM parsed")
     assert [d[0] for d in cursor.description] == ["id", "extra", "lineage", "lin"]
-    [(id_, extra, lineage, struct)] = cursor.fetchall()
+    [(id_, extra, lineage, _)] = cursor.fetchall()
     assert (id_, extra, lineage) == (1, "x1", "d__A;p__B_C")
+    [struct] = column(con, to_pltax("lin"))
     assert (struct["phylum"], struct["phylum_poly"]) == ("B", "C")
 
 
@@ -443,3 +467,132 @@ def test_shared_rank_needs_ranks_from_domain_down(ranks):
     skip one. It refuses them instead."""
     with pytest.raises(ValueError, match="from domain down"):
         shared_rank("t", "id", ranks)
+
+
+# --- miint's shared lineage schema -----------------------------------------------------
+
+
+def test_the_lineage_type_is_miints_shared_schema(con):
+    """Lineages are miint's shared schema, the type parse_lineage returns and tax2tree
+    reads, so they pass between miintax and miint unchanged. DuckDB pads a struct that
+    lacks a field instead of failing, so the type is pinned here."""
+    shared = con.execute("SELECT typeof(parse_lineage('d__A'))").fetchone()[0]
+    assert con.execute(f"SELECT typeof(NULL::{LINEAGE_TYPE})").fetchone()[0] == shared
+    parse(con, LINEAGES[0])
+    assert column(con, "typeof(lin)") == [shared]
+
+
+def test_names_are_kept_whole(con):
+    """A lineage holds each name as GTDB writes it, suffix included, and the species
+    as its binomial; strain is NULL."""
+    assert parse(con, LINEAGES[0], form=None) == [
+        whole(
+            {
+                "domain": "a",
+                "phylum": "b",
+                "class": "c",
+                "order": "d_A",
+                "family": "e",
+                "genus": "f_Y_123",
+                "species": "g_Y_123 h_Z_4",
+            }
+        )
+    ]
+
+
+def test_a_name_miint_cant_split_is_left_out(con):
+    """A name that isn't a GTDB label (LTP's 'Bacillota_incertae_sedis', 'Aquipluma.')
+    can't be matched with GTDB's names, so its rank is NULL, as pltax's parser left
+    it. The ranks around it stay."""
+    [parsed] = parse(
+        con,
+        "Bacteria;Bacillota;Bacillota_incertae_sedis;O;F;Aquipluma.;Aquipluma. foo",
+        form=None,
+    )
+    assert parsed == whole(
+        {"domain": "Bacteria", "phylum": "Bacillota", "order": "O", "family": "F"}
+    )
+
+
+def test_fields_after_the_species_are_ignored(con):
+    """LTP's lineage has seven ranks; a field after the species (two LTP records had an
+    eighth before their corrections) is not a strain."""
+    [parsed] = parse(con, "a;b;c;d;e;f;f g;x", form=None)
+    assert parsed == whole(
+        {
+            "domain": "a",
+            "phylum": "b",
+            "class": "c",
+            "order": "d",
+            "family": "e",
+            "genus": "f",
+            "species": "f g",
+        }
+    )
+
+
+def test_a_null_lineage_is_a_struct_of_nulls(con):
+    """An LTP record without a lineage gets a struct of NULLs, not a NULL struct, so
+    it compares as every other lineage does."""
+    assert parse(con, None, form=None) == [whole({})]
+
+
+def test_a_species_naming_another_genus_takes_the_lineages_genus(con):
+    """LTP's species sometimes name another genus than their lineage's (AF159453:
+    Rhizobium, Pseudorhizobium banfieldiae). The lineage keeps the species as written,
+    and writes and matches it with the lineage's genus, as pltax did."""
+    [parsed] = parse(con, "B;P;C;O;F;Rhizobium;Pseudorhizobium banfieldiae", form=None)
+    assert parsed["species"] == "Pseudorhizobium banfieldiae"
+    assert column(con, format_gg2("lin"))[0].endswith(
+        "; g__Rhizobium; s__Rhizobium banfieldiae"
+    )
+    assert column(con, taxon_value("lin", "species")) == ["Rhizobium banfieldiae"]
+
+
+def test_polyphyly_keys_a_species_with_its_lineages_genus(con):
+    """The polyphyly table keys a species as taxon_value matches it, with the
+    lineage's genus rather than the genus written in the species, so a record whose
+    species names another genus is looked up under the taxon it is matched as."""
+    struct_table(
+        con, {"genus": "Rhizobium", "species": "Pseudorhizobium banfieldiae_A"}
+    )
+    build_polyphyly(con, "structs", "polyphyly")
+    rows = con.execute(
+        "SELECT taxon, is_poly FROM polyphyly WHERE rank = 'species'"
+    ).fetchall()
+    assert rows == [("Rhizobium banfieldiae", True)]
+
+
+def test_conflicts_compares_suffixes(con):
+    """Two lineages conflict where both have a rank and differ there, a suffix
+    included: gA and gA_B are different pieces of a genus. A rank only one has is no
+    conflict."""
+    struct_table(
+        con,
+        {"domain": "d", "genus": "gA"},
+        {"domain": "d", "genus": "gA_B"},
+        {"domain": "d"},
+    )
+    pairs = con.execute(
+        f"""SELECT a.id, b.id, {conflicts("a.lin", "b.lin")}
+        FROM structs a, structs b WHERE a.id < b.id ORDER BY ALL"""
+    ).fetchall()
+    assert pairs == [(0, 1, True), (0, 2, False), (1, 2, False)]
+
+
+def test_conflicts_compares_a_species_by_its_epithet(con):
+    """A species goes by its lineage's genus, not the genus written in it, so at
+    species two lineages conflict where their epithets differ, suffix included, and
+    not where only the written genus does (AF159453 writes Pseudorhizobium under
+    Rhizobium)."""
+    struct_table(
+        con,
+        {"genus": "gA", "species": "gB sX"},
+        {"genus": "gA", "species": "gA sX"},
+        {"genus": "gA", "species": "gA sX_A"},
+    )
+    pairs = con.execute(
+        f"""SELECT a.id, b.id, {conflicts("a.lin", "b.lin")}
+        FROM structs a, structs b WHERE a.id < b.id ORDER BY ALL"""
+    ).fetchall()
+    assert pairs == [(0, 1, False), (0, 2, True), (1, 2, True)]

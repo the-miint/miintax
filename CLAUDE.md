@@ -61,16 +61,21 @@ $M diff OLD NEW --details changes.tsv          # what changed between two output
   `<prefix>.duckdb`, for inspection in the DuckDB shell. It refuses a database that
   exists; `--database :memory:` keeps none. `miintax build --help` lists the options,
   including the release shortcuts `--gtdb-release` and `--ltp-release`.
-- **Invariants** (DESIGN.md §4.5, M8): a build checks I1–I4 on its own lines and writes
-  no TSV while one is violated; the violations stay in the database's
-  `invariant_violations`. `--allow-violations` writes the files anyway, for measuring a
-  build, never for a release. `miintax check` reads any output's files, pltax's
-  included; `miintax diff` compares two outputs, with each side's provenance from
-  `PREFIX.duckdb`. Both exit 0 (holds, or identical), 1 (violated, or different) or 2
-  (couldn't tell).
+- **Invariants** (DESIGN.md §4.5, M8): a build checks I1–I4 and I6 (I1, I2, I4 and I6
+  with miint's `taxonomy_violations`, on its taxonomy tables) and writes no TSV while
+  one is violated; the violations stay in the database's `invariant_violations`.
+  `--allow-violations` writes the files anyway, for measuring a build, never for a
+  release. `miintax check` reads any output's files, pltax's included, with miint's
+  `parse_lineage`; `miintax diff` compares two outputs, with each side's provenance
+  from `PREFIX.duckdb`. Both exit 0 (holds, or identical), 1 (violated, or different)
+  or 2 (couldn't tell).
 - **Measuring a fix** (M9–M13): build the previous milestone's commit in a worktree,
-  and diff the two outputs (DESIGN.md §5.4). Nothing is stored. A commit before M11
-  violates I1 on the reference inputs, so its build needs `--allow-violations`.
+  and diff the two outputs (DESIGN.md §5.4). Nothing is stored. Run it from inside
+  the worktree, `cd WORKTREE && $PY -m miintax.cli build …`: `python -m` puts the
+  current directory ahead of `PYTHONPATH`, so from the main clone it runs the main
+  clone's code. Check with `$PY -c 'import miintax; print(miintax.__file__)'`. A
+  commit before M11 violates I1 on the reference inputs, so its build needs
+  `--allow-violations`.
 - **Tests run in parallel** (pytest-xdist, `-n auto --dist loadfile` in
   `pyproject.toml`; without pytest-xdist, pytest stops with "unrecognized arguments").
   One worker per CPU; a file's tests share a worker, so its parity builds (about 4 GB
@@ -79,10 +84,16 @@ $M diff OLD NEW --details changes.tsv          # what changed between two output
 - **miint is required,** never skipped. Every connection comes from
   `miintax.db.connect`, which loads miint and checks that it has every function miintax
   calls. The miint loaded is the local build that `MIINT_EXTENSION` names, if set.
-  Otherwise it is installed from `MIINT_REPOSITORY`, by default the unsigned builds at
-  `https://ftp.microbio.me/pub/miint`.
-  - The first run downloads miint into `~/.duckdb/extensions`, and
-    `UPDATE EXTENSIONS (miint)` fetches a newer one.
+  Otherwise it is installed from `MIINT_REPOSITORY`, by default miint's unsigned
+  release builds at `https://ftp.microbio.me/pub/miint/tagged`.
+  - It must be a release no older than `miintax.db.MIINT_MINIMUM` (a local build may
+    report a commit hash instead). An older installed miint is replaced with
+    `FORCE INSTALL`. A build records the versions it ran with in `build_info`.
+  - Every connection keeps extensions in miintax's own directory,
+    `MIINT_EXTENSION_DIRECTORY`, by default
+    `${XDG_CACHE_HOME:-~/.cache}/miintax/duckdb-extensions`, not DuckDB's shared
+    `~/.duckdb`. The first run downloads miint there; `UPDATE EXTENSIONS (miint)`, on
+    a connection from `connect()`, fetches a newer release.
   - Without miint, pytest stops before any test, with the reason.
   - When miintax needs general functionality that miint lacks, tell the user. The
     feature request for the miint team is `../miint-feature-request.md`.
@@ -132,6 +143,12 @@ $M diff OLD NEW --details changes.tsv          # what changed between two output
   urllib or requests), parsing, set operations and checks. Python generates the SQL
   that repeats per rank and runs the stages in order (DESIGN.md §4.8).
 - Ranks and tags come only from `miintax.constants`.
+- A lineage is a struct of miint's shared schema (`miintax.lineage.LINEAGE_TYPE`): the
+  eight rank columns, domain to strain, each name whole (`Bacillota_A`, at species the
+  binomial), strain NULL. In code, build one with `lineage_struct`, not a literal, and
+  take a base name or suffix from miint's `gtdb_label`/`gtdb_species_label`
+  (`lineage.base`, `suffix`, `taxon_value`). A species is written and matched with its
+  lineage's genus.
 - Every test's docstring says what behavior it pins and why it matters.
 - Code, comments and docstrings never cite DESIGN.md's section or risk markers
   (`§4.2`, `A.1`, `R2`, …). Say the thing itself. The defect tags above are the one

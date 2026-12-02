@@ -6,7 +6,9 @@ import logging
 import duckdb
 import pytest
 from input_files import write_dmp, write_ltp, write_metadata, write_tsv
+from reference import to_pltax
 
+import miintax.sources
 from miintax.db import connect
 from miintax.sources import (
     g_accession,
@@ -121,16 +123,16 @@ def test_a_record_with_any_label_below_the_domain_is_kept(con, tmp_path):
     assert ids == {"G000000002", "G000000004"}
 
 
-def test_a_record_whose_labels_dont_parse_is_kept(con, tmp_path, caplog):
-    """GTDB gives this record a phylum and a class, but neither parses: a label with a
-    space fails the label pattern. It isn't a record with only a domain, so it is
-    kept, as before; leaving it out would count a parse failure as one."""
+def test_a_record_whose_labels_dont_parse_fails(con, tmp_path):
+    """GTDB gives this record a phylum and a class, but miint can't split either: a
+    label with a space fails the label pattern. Dropping them would leave a record
+    with only a domain, so the build stops, counting both names and naming each."""
     lineage = "d__Bacteria;p__Foo bar;c__Baz qux"
-    caplog.set_level(logging.INFO, logger="miintax")
-    load_gtdb(con, gtdb_files(tmp_path, bacteria=(("RS_GCF_000000004.1", lineage),)))
-    ids = {row[0] for row in rows(con, "SELECT id FROM gtdb_lineage")}
-    assert ids == {"G000000002", "G000000004"}
-    assert "records with only a domain, left out: 0" in caplog.text
+    bacteria = (("RS_GCF_000000004.1", lineage),)
+    with pytest.raises(ValueError, match=r"GTDB \(.*\): 2 names") as raised:
+        load_gtdb(con, gtdb_files(tmp_path, bacteria=bacteria))
+    for part in ("RS_GCF_000000004.1 Foo bar", "RS_GCF_000000004.1 Baz qux"):
+        assert part in str(raised.value)
 
 
 def test_an_unexpected_domain_raises(con, tmp_path):
@@ -199,10 +201,73 @@ def test_gtdb_lineage_has_ids_and_parsed_lineages(con, tmp_path):
         "lineage",
         "lin",
     ]
-    lin = dict(rows(con, "SELECT id, lin FROM gtdb_lineage"))
+    lin = dict(rows(con, f"SELECT id, {to_pltax('lin')} FROM gtdb_lineage"))
     assert lin["G000000002"]["genus"] == "Nitrosopumilus"
     assert lin["G000000003"]["order"] == "Actinomycetia"
     assert lin["G000000003"]["order_poly"] == "A"
+
+
+@pytest.mark.parametrize(
+    "lineage",
+    [
+        "d__Bacteria;c__Bacilli",
+        "d__Bacteria;p__p__Bacillota",
+        "d__Bacteria;;c__Bacilli",
+    ],
+)
+def test_a_gtdb_lineage_miint_cant_read_raises_naming_it(con, tmp_path, lineage):
+    """GTDB's lineages are read with miint's parse_lineage, which refuses a skipped
+    rank, a doubled tag or an empty field rather than shifting names into the wrong
+    ranks or dropping them. A build stops, naming GTDB and the lineage."""
+    files = gtdb_files(tmp_path, bacteria=(("GB_GCA_000000009.1", lineage),))
+    with pytest.raises(ValueError, match="GTDB") as raised:
+        load_gtdb(con, files)
+    assert lineage in str(raised.value)
+
+
+def test_every_gtdb_lineage_miint_cant_read_is_counted_and_named(con, tmp_path):
+    """Every unreadable lineage is found before the build stops, so a release with
+    several is fixed in one pass: the error counts them and names their accessions,
+    with miint's reason for the first."""
+    bacteria = (
+        ("GB_GCA_000000009.1", "d__Bacteria;p__p__Bacillota"),
+        ("GB_GCA_000000010.1", "d__Bacteria;;c__Bacilli"),
+    )
+    with pytest.raises(ValueError, match=r"GTDB \(.*\): 2 ") as raised:
+        load_gtdb(con, gtdb_files(tmp_path, bacteria=bacteria))
+    for part in ("GB_GCA_000000009.1", "GB_GCA_000000010.1", "p__p__Bacillota"):
+        assert part in str(raised.value)
+
+
+def test_other_errors_reading_gtdb_are_not_called_unreadable_lineages(
+    con, tmp_path, monkeypatch
+):
+    """Only a lineage miint can't read is reported as one. Any other failure while
+    GTDB's lineages are parsed, running out of memory or an interrupt, is raised as
+    it is, so it isn't mistaken for a problem in GTDB's data."""
+
+    def out_of_memory(*args, **kwargs):
+        raise duckdb.OutOfMemoryException("out of memory")
+
+    monkeypatch.setattr(miintax.sources, "parse_gtdb_lineages", out_of_memory)
+    with pytest.raises(duckdb.OutOfMemoryException):
+        load_gtdb(con, gtdb_files(tmp_path))
+
+
+def test_a_gtdb_name_miint_cant_split_raises_naming_it(con, tmp_path):
+    """GTDB defines the label rules miint's gtdb_label applies, so a GTDB name it
+    can't split into a base and a suffix means a reading problem, not a name to drop:
+    the build stops, naming the accession and the name. (LTP's names that miint can't
+    split are left out, as pltax left them.)"""
+    lineage = (
+        "d__Bacteria;p__Bacillota;c__Bacilli;o__Bacillales;f__Bacillaceae;"
+        "g__Foo_A_;s__Foo_A_ bar"
+    )
+    bacteria = (("GB_GCA_000000009.1", lineage),)
+    with pytest.raises(ValueError, match="GTDB") as raised:
+        load_gtdb(con, gtdb_files(tmp_path, bacteria=bacteria))
+    for part in ("GB_GCA_000000009.1", "Foo_A_"):
+        assert part in str(raised.value)
 
 
 def test_gtdb_keeps_each_genomes_ncbi_species_and_type_designation(con, tmp_path):
@@ -334,7 +399,7 @@ def test_a_mis_decoded_space_no_longer_nulls_a_subspecies(con, tmp_path):
             "Bifidobacteriaceae;Bifidobacterium",
         ),
     )
-    [lin] = [row[0] for row in rows(con, "SELECT lin FROM ltp_lineage")]
+    [lin] = [row[0] for row in rows(con, f"SELECT {to_pltax('lin')} FROM ltp_lineage")]
     assert (lin["genus"], lin["species"]) == (
         "Bifidobacterium",
         "longum subsp. Iuvenis",
@@ -372,7 +437,7 @@ def test_kf303137_keeps_its_species(con, tmp_path):
         "Bacteria;Bacteroidota;Flavobacteriia;Flavobacteriales;Flavobacteriaceae;"
         "Aestuariibaculum;Aestuariibaculum suncheonense"
     )
-    [lin] = [row[0] for row in rows(con, "SELECT lin FROM ltp_lineage")]
+    [lin] = [row[0] for row in rows(con, f"SELECT {to_pltax('lin')} FROM ltp_lineage")]
     assert lin["genus"] == "Aestuariibaculum"
     assert lin["species"] == "suncheonense"
 
@@ -462,7 +527,7 @@ def test_pltax_parquet_cache_reads_like_the_csv(tmp_path):
         "(" + ", ".join("NULL" if v is None else f"'{v}'" for v in r) + ", 'x', NULL)"
         for r in records
     )
-    with duckdb.connect() as a, duckdb.connect() as b:
+    with connect() as a, connect() as b:
         a.execute(
             f"""COPY (SELECT * FROM (VALUES {values})
                       t(accession_ltp, lineage_ltp_species, lineage_ltp, _unused1,

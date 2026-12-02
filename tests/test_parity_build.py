@@ -26,7 +26,7 @@ hasn't been found.
 """
 
 import pytest
-from reference import from_pltax, left_out, pltax_final
+from reference import left_out, pltax_final, pltax_struct, to_pltax
 
 from miintax.output import write_outputs
 from miintax.pipeline import build
@@ -53,9 +53,9 @@ def by_correction(theirs):
     return f"""
         SELECT o.id FROM ltp_lineage o
         JOIN (SELECT accession_greengenes2 AS id,
-                     {from_pltax("lineage_ltp_struct")} AS lin
+                     {pltax_struct("lineage_ltp_struct")} AS lin
               FROM read_parquet({literal(theirs)})) t USING (id)
-        WHERE o.lin IS DISTINCT FROM t.lin"""
+        WHERE {to_pltax("o.lin")} IS DISTINCT FROM t.lin"""
 
 
 @pytest.fixture

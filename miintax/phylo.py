@@ -210,7 +210,7 @@ def _build_genus_consensus(con):
     con.execute(
         f"""CREATE TABLE genus_consensus AS
         WITH genomes AS (
-            SELECT DISTINCT lin['genus'] AS genus, lin FROM gtdb_lineage
+            SELECT DISTINCT {taxon_value("lin", GENUS)} AS genus, lin FROM gtdb_lineage
             WHERE lin['genus'] IS NOT NULL
         ),
         shared AS ({shared_rank("genomes", "genus", _ABOVE_GENUS)}),
@@ -231,6 +231,7 @@ def _build_consensus_cases(con):
     the consensus does to it: 'extended', 'replaced', 'placement kept', or NULL where
     the row agrees with the consensus and goes as deep."""
     conflict = conflicts("a.lin", "c.lin")
+    genus = taxon_value("l.lin", GENUS)
     deeper = (
         f"list_position({RANK_LIST}, c.rank) "
         f"> coalesce(list_position({RANK_LIST}, a.rank), 0)"
@@ -245,8 +246,8 @@ def _build_consensus_cases(con):
         FROM name_assignment a
         JOIN ltp_lineage l ON l.id = a.id
         JOIN polyphyly p
-          ON p.rank = {literal(GENUS)} AND p.taxon = l.lin['genus'] AND p.is_poly
-        JOIN genus_consensus c ON c.genus = l.lin['genus']
+          ON p.rank = {literal(GENUS)} AND p.taxon = {genus} AND p.is_poly
+        JOIN genus_consensus c ON c.genus = {genus}
         WHERE a.lin['genus'] IS NULL AND c.rank IS NOT NULL"""
     )
 

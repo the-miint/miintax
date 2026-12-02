@@ -11,11 +11,16 @@ from miintax.db import (
     ExtensionVersionMismatch,
     MiintUnavailable,
     connect,
+    extension_directory,
+    needs_reinstall,
     parse_build_stamp,
+    release,
     repository,
     require_functions,
     require_matching_build,
+    require_release,
 )
+from miintax.sql import literal
 
 # The exact text DuckDB 2.0.0 raises when an extension's build stamp differs from
 # DuckDB's own version string. A local miint build is stamped with DuckDB's commit
@@ -92,22 +97,25 @@ def duckdb_build():
 def empty_repository(tmp_path, monkeypatch):
     """MIINT_EXTENSION unset and MIINT_REPOSITORY pointed at an empty directory, so
     connect() installs from a repository without a build, and no network is used.
-    HOME points at an empty directory too: DuckDB caches extensions under it, so the
-    user's cache is neither read nor changed."""
+    HOME and miintax's extension directory point at empty directories too, so the
+    user's caches are neither read nor changed."""
     repository = tmp_path / "repository"
     repository.mkdir()
     (tmp_path / "home").mkdir()
     monkeypatch.delenv("MIINT_EXTENSION", raising=False)
     monkeypatch.setenv("MIINT_REPOSITORY", str(repository))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("MIINT_EXTENSION_DIRECTORY", str(tmp_path / "extensions"))
     return repository
 
 
-def test_the_repository_defaults_to_microbio_me(monkeypatch):
-    """miint isn't in DuckDB's community repository. Its builds are published,
-    unsigned, at ftp.microbio.me, which is where micov installs them from too."""
+def test_the_repository_defaults_to_miints_tagged_releases(monkeypatch):
+    """miint's release builds are published, unsigned, under ftp.microbio.me's
+    tagged/; the builds beside it follow every merge. DuckDB's community repository
+    served a miint without the functions miintax calls (2026-11-18), so it isn't
+    used yet."""
     monkeypatch.delenv("MIINT_REPOSITORY", raising=False)
-    assert repository() == "https://ftp.microbio.me/pub/miint"
+    assert repository() == "https://ftp.microbio.me/pub/miint/tagged"
 
 
 def test_miint_repository_overrides_the_default(monkeypatch):
@@ -237,3 +245,234 @@ def test_miint_functions_lists_the_miint_functions_miintax_calls(con):
     source = "\n".join(p.read_text() for p in Path(db.__file__).parent.glob("*.py"))
     called = {n for n in miint_adds if re.search(rf"\b{re.escape(n)}\s*\(", source)}
     assert called == set(db.MIINT_FUNCTIONS)
+
+
+# --- the miint release ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "older, newer",
+    [
+        ("v1.0.0", "v1.1.0"),
+        ("v1.1.0", "v1.1.1"),
+        ("v1.9.0", "v1.10.0"),
+        ("v1.2.0-rc.1", "v1.2.0"),
+        ("v1.2.0-rc.2", "v1.2.0-rc.10"),
+    ],
+)
+def test_releases_are_ordered_by_their_numbers(older, newer):
+    """miint's releases are tagged vX.Y.Z, each preceded by vX.Y.Z-rc.N candidates on
+    the same commit; a number compares as a number, not as text."""
+    assert release(older) < release(newer)
+
+
+@pytest.mark.parametrize("version", ["5fbea2ab2b", "1.1.0", "v1.1", "v1.1.0-beta", ""])
+def test_a_version_that_isnt_a_release_tag_is_not_a_release(version):
+    """A build of an untagged commit reports the commit's hash; only a release tag
+    says which functions a miint has."""
+    assert release(version) is None
+
+
+def test_the_minimum_is_the_first_release_with_taxonomy_violations():
+    """The invariants I1, I2, I4 and I6 are miint's taxonomy_violations, first
+    released in v1.2.0: an older miint can't check a build."""
+    assert db.MIINT_MINIMUM == "v1.2.0"
+
+
+def test_the_minimum_release_and_newer_are_accepted():
+    """miintax needs the functions of its minimum release; later ones keep them."""
+    require_release(db.MIINT_MINIMUM, "https://example.org/miint")
+    require_release("v99.0.0", "https://example.org/miint")
+
+
+def test_a_release_older_than_the_minimum_is_refused_naming_both():
+    """An older miint lacks functions miintax calls or gives other lineages. The error
+    names the version found, the minimum and where it came from."""
+    with pytest.raises(MiintUnavailable) as raised:
+        require_release("v1.0.0", "https://example.org/miint")
+    message = str(raised.value)
+    for part in ("v1.0.0", db.MIINT_MINIMUM, "https://example.org/miint"):
+        assert part in message
+
+
+def test_a_repositorys_miint_must_report_a_release():
+    """A repository's build that reports a commit hash is no release, and can't be
+    compared with the minimum: DuckDB's community repository served one on
+    2026-11-18 that lacked seven functions miintax calls."""
+    with pytest.raises(MiintUnavailable, match="5fbea2ab2b"):
+        require_release("5fbea2ab2b", "https://example.org/miint")
+
+
+def test_a_local_build_may_report_a_commit_hash():
+    """A build of miint's source is how miint is worked on, and reports its commit;
+    the capability check still applies to it."""
+    require_release("5fbea2ab2b", "/x/miint.duckdb_extension", local=True)
+
+
+def test_a_local_build_of_an_older_release_is_refused():
+    """A local build that reports a release is held to the minimum like any other."""
+    with pytest.raises(MiintUnavailable, match="v1.0.0"):
+        require_release("v1.0.0", "/x/miint.duckdb_extension", local=True)
+
+
+@pytest.mark.parametrize(
+    "version, expected",
+    [("v1.0.0", True), ("5fbea2ab2b", True), (None, True), ("v99.0.0", False)],
+)
+def test_an_installed_miint_older_than_the_minimum_needs_reinstalling(
+    version, expected
+):
+    """INSTALL never replaces an installed extension, so a miint that isn't a release
+    as recent as the minimum must be installed again from the repository."""
+    assert needs_reinstall(version) is expected
+    assert needs_reinstall(db.MIINT_MINIMUM) is False
+
+
+def test_an_older_installed_miint_is_replaced_with_force_install(
+    empty_repository, monkeypatch
+):
+    """A repository serves only its latest release, so an older miint left in the
+    extension directory is replaced once with FORCE INSTALL. Here the repository has
+    no build, so the replacement fails, and the error says why it was tried."""
+
+    def plain_open(database, config, *statements):
+        return duckdb.connect()
+
+    monkeypatch.setattr(db, "_open", plain_open)
+    monkeypatch.setattr(db, "installed_version", lambda con: "v1.0.0")
+    with pytest.raises(MiintUnavailable) as raised:
+        connect()
+    message = str(raised.value)
+    for part in ("v1.0.0", db.MIINT_MINIMUM, "FORCE INSTALL", str(empty_repository)):
+        assert part in message
+
+
+def test_an_older_installed_miint_is_replaced_from_the_same_repository(
+    empty_repository, monkeypatch
+):
+    """INSTALL does nothing while miint is installed, whatever its version, so only
+    FORCE INSTALL replaces an older one. connect() sends it once, to the repository
+    INSTALL used, and then loads miint."""
+    statements = []
+
+    class Recorder:
+        """Stands in for a connection, recording each statement it is given."""
+
+        def execute(self, statement):
+            statements.append(statement)
+            return self
+
+        def close(self):
+            pass
+
+    def recorded(database, config, *sql):
+        statements.extend(sql)
+        return Recorder()
+
+    monkeypatch.setattr(db, "_open", recorded)
+    monkeypatch.setattr(db, "installed_version", lambda con: "v1.0.0")
+    # The stand-in still reports v1.0.0 after the replacement, so the release check
+    # refuses it.
+    with pytest.raises(MiintUnavailable, match="v1.0.0"):
+        connect()
+    install = f"INSTALL miint FROM {literal(str(empty_repository))}"
+    assert statements == [install, f"FORCE {install}", "LOAD miint"]
+
+
+def recorded_install(monkeypatch, failed_loads):
+    """Stand connect() on connections that record every statement and fail the first
+    failed_loads LOADs, as a damaged extension file does; return the statements."""
+    statements = []
+    left = [failed_loads]
+
+    class Recorder:
+        def execute(self, statement):
+            statements.append(statement)
+            if statement == "LOAD miint" and left[0]:
+                left[0] -= 1
+                raise duckdb.IOException("not a DuckDB extension")
+            return self
+
+        def close(self):
+            pass
+
+    def recorded(database, config, *sql):
+        connection = Recorder()
+        for statement in sql:
+            connection.execute(statement)
+        return connection
+
+    monkeypatch.setattr(db, "_open", recorded)
+    monkeypatch.setattr(db, "installed_version", lambda con: "v99.0.0")
+    monkeypatch.setattr(db, "require_functions", lambda con, source=None: None)
+    return statements
+
+
+def test_a_miint_that_wont_load_is_installed_again(empty_repository, monkeypatch):
+    """INSTALL does nothing while a file is there, so a damaged miint, from an
+    interrupted download, is replaced with FORCE INSTALL and loaded again."""
+    statements = recorded_install(monkeypatch, failed_loads=1)
+    connect()
+    install = f"INSTALL miint FROM {literal(str(empty_repository))}"
+    assert statements == [install, "LOAD miint", f"FORCE {install}", "LOAD miint"]
+
+
+def test_a_miint_that_still_wont_load_is_a_miint_failure(empty_repository, monkeypatch):
+    """If the reinstalled miint won't load either, connect() raises MiintUnavailable,
+    with both errors and how to choose another miint, not DuckDB's bare error."""
+    recorded_install(monkeypatch, failed_loads=2)
+    with pytest.raises(MiintUnavailable) as raised:
+        connect()
+    message = str(raised.value)
+    assert message.count("not a DuckDB extension") == 2
+    assert "MIINT_EXTENSION" in message
+
+
+def test_connect_checks_the_release_it_loads(monkeypatch):
+    """connect() holds the miint it loads to the minimum release."""
+
+    def refuse(version, source, local=False):
+        raise MiintUnavailable(f"checked {version}")
+
+    monkeypatch.setattr(db, "require_release", refuse)
+    with pytest.raises(MiintUnavailable, match="checked"):
+        connect()
+
+
+# --- miintax's extension directory -------------------------------------------------------
+
+
+def test_miint_lives_in_miintaxs_own_extension_directory(monkeypatch, tmp_path):
+    """Installing miint from one repository fails while DuckDB's extension directory
+    holds miint from another, and micov installs it from microbio.me's latest builds
+    into the shared ~/.duckdb. So miintax keeps its own, in its cache directory."""
+    monkeypatch.delenv("MIINT_EXTENSION_DIRECTORY", raising=False)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    assert extension_directory() == str(tmp_path / "miintax" / "duckdb-extensions")
+
+
+def test_without_xdg_cache_home_the_extension_directory_is_under_home(
+    monkeypatch, tmp_path
+):
+    """As for the release cache, ~/.cache stands in for XDG_CACHE_HOME."""
+    monkeypatch.delenv("MIINT_EXTENSION_DIRECTORY", raising=False)
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    expected = tmp_path / ".cache" / "miintax" / "duckdb-extensions"
+    assert extension_directory() == str(expected)
+
+
+def test_miint_extension_directory_overrides_it(monkeypatch, tmp_path):
+    """The directory can be moved without a code change. It doesn't follow
+    MIINTAX_CACHE_DIR, which tests point at temporary directories: miint would be
+    downloaded again for each."""
+    monkeypatch.setenv("MIINT_EXTENSION_DIRECTORY", str(tmp_path / "x"))
+    monkeypatch.setenv("MIINTAX_CACHE_DIR", str(tmp_path / "y"))
+    assert extension_directory() == str(tmp_path / "x")
+
+
+def test_connect_uses_the_extension_directory(con):
+    """Every connection installs and finds extensions there, miint and the ones DuckDB
+    loads itself (httpfs, encodings)."""
+    setting = "SELECT current_setting('extension_directory')"
+    assert con.execute(setting).fetchone()[0] == extension_directory()

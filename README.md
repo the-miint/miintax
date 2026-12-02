@@ -16,8 +16,9 @@ are placed by their names and the tree, and a record of a genus GTDB splits, lef
 genus, takes the ranks all of that genus's GTDB genomes share. The secondary file
 completes records from LTP as one taxonomy with the primary file, so a build of today's
 inputs holds every invariant below. LTP's typos and outdated names are corrected, each
-correction checked against NCBI and GTDB at every build. `DESIGN.md` has the design,
-the milestones and their status.
+correction checked against NCBI and GTDB at every build. Lineages now use miint's
+shared lineage schema, and miint makes four of the five invariant checks. `DESIGN.md`
+has the design, the milestones and their status.
 
 ## Usage
 
@@ -28,7 +29,8 @@ miintax build \
 ```
 
 This writes `gg2.primary.tsv` and `gg2.secondary.tsv` for tax2tree, and keeps every
-stage in `gg2.duckdb`. miintax reads GTDB's metadata only: GTDB's `qc_failed` file, of
+stage in `gg2.duckdb`, with the miintax, DuckDB and miint versions it ran with in
+`build_info`. miintax reads GTDB's metadata only: GTDB's `qc_failed` file, of
 genomes that failed GTDB's quality checks, isn't used. `--gtdb-release 232` and
 `--ltp-release LTP_10_2024` download a release once into a cache instead. `miintax build
 --help` lists every option.
@@ -39,11 +41,14 @@ expects; one that no longer matches LTP fails the build, and one the inputs don'
 confirm is skipped with a warning. `--ltp-corrections PATH` uses another file, and an
 empty file corrects nothing.
 
-Before writing, a build checks that its outputs hold four invariants:
+Before writing, a build checks that its outputs hold five invariants, all but the
+third with duckdb-miint's `taxonomy_violations`, the checks tax2tree makes of its input:
 - each label has exactly one parent, over both files;
 - each id appears once per file;
 - every id is a tip of the tree;
-- no rank is empty above a set one.
+- no rank is empty above a set one;
+- every name is one tax2tree accepts: none is empty, has whitespace at either end,
+  starts with a rank prefix or holds `;`.
 
 If one is violated, the build writes neither file, exits 1 and says which. The
 violations stay in `invariant_violations` in the database. `--allow-violations` writes
@@ -72,6 +77,9 @@ MIINTAX_PARITY_DIR=/path/to/miintax-parity pytest    # also the parity tests
 ruff check . && ruff format --check .
 ```
 
-miint is required. It is installed from its repository on first use, or loaded from a
-local build that `MIINT_EXTENSION` names, which must be built for the same DuckDB version
+miint v1.2.0 or later is required. On first use it is installed from miint's release
+builds at `https://ftp.microbio.me/pub/miint/tagged` (`MIINT_REPOSITORY` names another
+repository) into miintax's own extension directory,
+`~/.cache/miintax/duckdb-extensions` (`MIINT_EXTENSION_DIRECTORY` moves it). Or
+`MIINT_EXTENSION` names a local build, which must be built for the same DuckDB version
 as the installed `duckdb` package (currently 2.0.0).

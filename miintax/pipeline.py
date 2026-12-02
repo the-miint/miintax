@@ -1,9 +1,11 @@
 """build(): every stage, from the inputs to the taxonomy tables, on one connection."""
 
+import importlib.metadata
 import logging
 import time
 
 from miintax.corrections import LTP_CORRECTIONS, correct_ltp
+from miintax.db import installed_version
 from miintax.exact import exact_pass
 from miintax.output import build_outputs
 from miintax.phylo import phylo_pass
@@ -42,7 +44,8 @@ def build(
     ltp_corrections is a file of corrections to LTP's records, by default miintax's
     own; an empty file corrects nothing.
 
-    The arguments are checked before any input is read. Then GTDB, LTP and the NCBI
+    The arguments are checked before any input is read. Then build_info records the
+    miintax, DuckDB and miint the build runs with; GTDB, LTP and the NCBI
     names are loaded, LTP's records corrected and the tree loaded, the exact,
     polyphyletic and type-strain passes run, and
     the taxonomy tables and provenance are built and their invariants checked, into
@@ -53,6 +56,7 @@ def build(
         raise ValueError("give exactly one of ltp and ltp_release")
 
     start = time.perf_counter()
+    _record_versions(con)
     if gtdb_release is None:
         load_gtdb(con, gtdb_metadata)
     else:
@@ -69,3 +73,16 @@ def build(
     type_strain_pass(con)
     build_outputs(con)
     log.info("build: %.1f s", time.perf_counter() - start)
+
+
+def _record_versions(con):
+    """Create build_info(item, version): the miintax, DuckDB and miint versions con
+    runs, so an output can be traced to them."""
+    duckdb_version = con.execute("SELECT library_version FROM pragma_version()")
+    versions = [
+        ("miintax", importlib.metadata.version("miintax")),
+        ("duckdb", duckdb_version.fetchone()[0]),
+        ("miint", installed_version(con)),
+    ]
+    con.execute("CREATE TABLE build_info (item VARCHAR, version VARCHAR)")
+    con.executemany("INSERT INTO build_info VALUES (?, ?)", versions)

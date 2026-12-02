@@ -2,7 +2,7 @@
 reference inputs, and the reference tree and taxdump load."""
 
 import pytest
-from reference import assert_same_rows, from_pltax, left_out
+from reference import assert_same_rows, left_out, pltax_struct, to_pltax
 
 from miintax.sources import load_gtdb, load_ltp, load_ncbi
 from miintax.sql import literal
@@ -23,9 +23,9 @@ def test_gtdb_lineage_matches_pltax(con, parity_directory, parity_file):
     assert con.execute("SELECT count(*) FROM gtdb_lineage").fetchone()[0] == 901_341
     assert_same_rows(
         con,
-        "SELECT id, lineage, lin FROM gtdb_lineage",
+        f"SELECT id, lineage, {to_pltax('lin')} FROM gtdb_lineage",
         f"""SELECT accession_greengenes2, lineage_gtdb,
-                   {from_pltax("lineage_gtdb_struct")}
+                   {pltax_struct("lineage_gtdb_struct")}
             FROM read_parquet({literal(theirs)})
             WHERE accession_greengenes2 NOT IN
                   (SELECT id FROM left_out WHERE id IS NOT NULL)""",
@@ -60,13 +60,13 @@ def test_ltp_lineage_matches_pltax(con, parity_input, parity_file, name):
     con.execute(
         f"""CREATE TABLE theirs AS
         SELECT accession_greengenes2 AS id, lineage_ltp AS lineage,
-               {from_pltax("lineage_ltp_struct")} AS lin
+               {pltax_struct("lineage_ltp_struct")} AS lin
         FROM read_parquet({literal(theirs)})"""
     )
     kept = f"WHERE id NOT IN {_CHANGED}"
     assert_same_rows(
         con,
-        f"SELECT id, lineage, lin FROM ltp_lineage {kept}",
+        f"SELECT id, lineage, {to_pltax('lin')} FROM ltp_lineage {kept}",
         f"SELECT id, {_NORMALIZED}, lin FROM theirs {kept}",
     )
     differ = con.execute(
@@ -75,8 +75,8 @@ def test_ltp_lineage_matches_pltax(con, parity_input, parity_file, name):
     ).fetchone()[0]
     assert differ == 66
     changed = con.execute(
-        """SELECT list(o.id ORDER BY o.id) FROM ltp_lineage o JOIN theirs t USING (id)
-        WHERE o.lin IS DISTINCT FROM t.lin"""
+        f"""SELECT list(o.id ORDER BY o.id) FROM ltp_lineage o JOIN theirs t USING (id)
+        WHERE {to_pltax("o.lin")} IS DISTINCT FROM t.lin"""
     ).fetchone()[0]
     assert tuple(changed) == CHANGED
 

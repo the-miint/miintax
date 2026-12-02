@@ -5,6 +5,7 @@ It is required here instead: every connection comes from connect(), which loads 
 checks it has every function miintax calls, and otherwise raises, saying why.
 """
 
+import math
 import os
 import re
 
@@ -12,16 +13,28 @@ import duckdb
 
 from miintax.sql import literal
 
-# Where miint's builds are published. miint isn't in DuckDB's community repository.
-MIINT_REPOSITORY = "https://ftp.microbio.me/pub/miint"
+# Where miint's release builds are published, unsigned. DuckDB's community repository
+# is signed, but on 2026-11-18 it served a miint without the functions miintax calls.
+MIINT_REPOSITORY = "https://ftp.microbio.me/pub/miint/tagged"
+
+# The oldest miint release miintax runs with: the first with every function it calls.
+MIINT_MINIMUM = "v1.2.0"
+
+# A release tag: vX.Y.Z, or vX.Y.Z-rc.N for a candidate.
+_RELEASE = re.compile(r"v(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?")
 
 # Every miint function miintax calls, sorted. A miint without one of them fails in
 # connect(), naming it, instead of inside a query later.
 MIINT_FUNCTIONS = (
+    "gtdb_label",
+    "gtdb_species_label",
+    "lineage_rank",
+    "parse_lineage",
     "read_gtdb_metadata",
     "read_ncbi_taxdump",
     "read_ncbi_taxdump_names",
     "read_newick",
+    "taxonomy_violations",
     "tree_ancestors",
     "tree_nearest_tip",
 )
@@ -50,6 +63,70 @@ def repository():
     """The repository miint is installed from: $MIINT_REPOSITORY if set, else
     MIINT_REPOSITORY."""
     return os.environ.get("MIINT_REPOSITORY") or MIINT_REPOSITORY
+
+
+def extension_directory():
+    """Where miintax's connections install and find extensions:
+    $MIINT_EXTENSION_DIRECTORY if set, else miintax's own directory in the user's
+    cache. Not DuckDB's shared ~/.duckdb, where another project's miint, installed from
+    another repository, would make each INSTALL fail."""
+    configured = os.environ.get("MIINT_EXTENSION_DIRECTORY")
+    if configured:
+        return os.path.expanduser(configured)
+    cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(
+        os.path.expanduser("~"), ".cache"
+    )
+    return os.path.join(cache, "miintax", "duckdb-extensions")
+
+
+def release(version):
+    """(major, minor, patch, candidate) of a release tag, ordered as the releases
+    are, a candidate before its release; None for anything else, such as the commit
+    hash a build of an untagged commit reports."""
+    match = _RELEASE.fullmatch(version or "")
+    if match is None:
+        return None
+    major, minor, patch, candidate = match.groups()
+    return (
+        int(major),
+        int(minor),
+        int(patch),
+        math.inf if candidate is None else int(candidate),
+    )
+
+
+def needs_reinstall(version):
+    """Whether an installed miint reporting `version` must be installed again: it
+    isn't a release as recent as MIINT_MINIMUM."""
+    found = release(version)
+    return found is None or found < release(MIINT_MINIMUM)
+
+
+def require_release(version, source, local=False):
+    """Raise MiintUnavailable unless the miint from `source` reporting `version` is a
+    release no older than MIINT_MINIMUM. A local build may report a commit hash."""
+    found = release(version)
+    if found is None and local:
+        return
+    if found is None:
+        raise _unavailable(
+            f"miint from {source} reports {version}, not a release; miintax needs "
+            f"miint {MIINT_MINIMUM} or later"
+        )
+    if found < release(MIINT_MINIMUM):
+        raise _unavailable(
+            f"miint from {source} is {version}; miintax needs miint {MIINT_MINIMUM} "
+            "or later"
+        )
+
+
+def installed_version(con):
+    """The version the miint installed or loaded on `con` reports, or None."""
+    row = con.execute(
+        "SELECT extension_version FROM duckdb_extensions() "
+        "WHERE extension_name = 'miint' AND (installed OR loaded)"
+    ).fetchone()
+    return row[0] if row else None
 
 
 def parse_build_stamp(message):
@@ -95,9 +172,10 @@ def connect(database=":memory:", extension=None):
     miintax calls.
 
     miint is a local build if `extension`, or else $MIINT_EXTENSION, names one: the
-    way to work on miint itself. Otherwise it is installed from repository(). INSTALL
-    downloads miint into DuckDB's extension cache (~/.duckdb/extensions) the first
-    time, and does nothing after that.
+    way to work on miint itself. Otherwise it is installed from repository() into
+    extension_directory() the first time, and again when the installed miint is older
+    than MIINT_MINIMUM. Either way it must be a release no older than MIINT_MINIMUM; a
+    local build may report a commit hash instead.
 
     A local build is stamped with DuckDB's commit hash instead of its version tag, so
     DuckDB refuses it. If that hash is the commit the installed duckdb was built from,
@@ -110,13 +188,15 @@ def connect(database=":memory:", extension=None):
             "or the repository"
         )
     extension = extension or os.environ.get("MIINT_EXTENSION")
-    if extension:
+    local = bool(extension)
+    if local:
         source = os.path.expanduser(extension)
         con = _load_local(database, source)
     else:
         source = repository()
         con = _install(database, source)
     try:
+        require_release(installed_version(con), source, local=local)
         require_functions(con, source)
     except BaseException:
         con.close()
@@ -124,9 +204,14 @@ def connect(database=":memory:", extension=None):
     return con
 
 
-# miint's published builds are unsigned, and DuckDB refuses an unsigned extension
-# unless this is on. Remove it once miint is signed.
-_CONFIG = {"allow_unsigned_extensions": "true"}
+def _config():
+    """Every connection's settings: miintax's extension directory, and unsigned
+    extensions allowed, since miint's builds at microbio.me are unsigned. The latter
+    goes once miint is installed from DuckDB's community repository."""
+    return {
+        "allow_unsigned_extensions": "true",
+        "extension_directory": extension_directory(),
+    }
 
 
 def _load_local(database, extension):
@@ -135,15 +220,16 @@ def _load_local(database, extension):
     if not os.path.isfile(extension):
         raise FileNotFoundError(f"miint extension not found: {extension}")
     load = "LOAD " + literal(extension)
+    config = _config()
     try:
         try:
-            return _open(database, _CONFIG, load)
+            return _open(database, config, load)
         except duckdb.Error as error:
             stamp = parse_build_stamp(str(error))
             if stamp is None:
                 raise
             require_matching_build(stamp, _duckdb_source_id())
-        mismatch = {**_CONFIG, "allow_extensions_metadata_mismatch": "true"}
+        mismatch = {**config, "allow_extensions_metadata_mismatch": "true"}
         return _open(database, mismatch, load)
     except duckdb.Error as error:
         raise _unavailable(
@@ -154,16 +240,55 @@ def _load_local(database, extension):
 def _install(database, repository):
     """Connect, install miint from `repository` and load it.
 
-    INSTALL fails when the cached miint came from another repository, or is damaged,
-    so any failure is retried once as FORCE INSTALL, which replaces it. If the retry
-    fails too, both errors are reported: the first is often the one to fix."""
+    INSTALL does nothing when miint is installed, so an installed miint older than
+    MIINT_MINIMUM is replaced with FORCE INSTALL: a repository serves only its latest
+    build. For the same reason, a miint that won't load, as an interrupted download
+    leaves it, is replaced with FORCE INSTALL and loaded once more, on a fresh
+    connection. If that fails too, both errors are reported."""
     install = f"INSTALL miint FROM {literal(repository)}"
+    con = _installed(database, install, repository)
     try:
-        return _open(database, _CONFIG, install, "LOAD miint")
+        found = installed_version(con)
+        if needs_reinstall(found):
+            try:
+                con.execute(f"FORCE {install}")
+            except duckdb.Error as error:
+                raise _unavailable(
+                    f"the installed miint, {found}, is older than miintax's minimum, "
+                    f"{MIINT_MINIMUM}, and FORCE INSTALL from {repository} failed: "
+                    f"{error}"
+                ) from error
+        try:
+            con.execute("LOAD miint")
+            return con
+        except duckdb.Error as error:
+            first = error
+    except BaseException:
+        con.close()
+        raise
+    con.close()
+    try:
+        return _open(database, _config(), f"FORCE {install}", "LOAD miint")
+    except duckdb.Error as error:
+        raise _unavailable(
+            f"miint from {repository} could not be loaded: {first}\n"
+            f"Retried with FORCE INSTALL: {error}"
+        ) from error
+
+
+def _installed(database, install, repository):
+    """Connect and run `install`.
+
+    INSTALL fails when the installed miint came from another repository, or is
+    damaged, so any failure is retried once as FORCE INSTALL, which replaces it. If
+    the retry fails too, both errors are reported: the first is often the one to
+    fix."""
+    try:
+        return _open(database, _config(), install)
     except duckdb.Error as error:
         first = error
     try:
-        return _open(database, _CONFIG, f"FORCE {install}", "LOAD miint")
+        return _open(database, _config(), f"FORCE {install}")
     except duckdb.Error as error:
         problem = f"miint could not be installed from {repository}: {first}"
         if str(error) != str(first):
@@ -192,9 +317,8 @@ def _unavailable(problem):
         f"{problem}\n"
         f"miintax needs a miint built for DuckDB {version} on {platform}. "
         "MIINT_EXTENSION loads a local build. Without it, miint is installed from "
-        f"MIINT_REPOSITORY, by default {MIINT_REPOSITORY}, and cached in "
-        "~/.duckdb/extensions; UPDATE EXTENSIONS (miint) replaces the cached build "
-        "with the repository's current one."
+        f"MIINT_REPOSITORY, by default {MIINT_REPOSITORY}, into "
+        f"MIINT_EXTENSION_DIRECTORY, by default {extension_directory()}."
     )
 
 

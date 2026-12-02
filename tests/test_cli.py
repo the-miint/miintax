@@ -305,6 +305,7 @@ def test_check_exits_0_when_every_invariant_holds(inputs, tmp_path, capsys):
         "I2 each id appears once per file: holds\n"
         "I3 every id is a tree tip: holds\n"
         "I4 no gaps between ranks: holds\n"
+        "I6 every name is one tax2tree accepts: holds\n"
     )
 
 
@@ -336,9 +337,14 @@ def test_check_exits_1_and_reports_each_violation(conflict, tmp_path, capsys):
     [
         (None, None, "out.secondary.tsv"),
         ("AB000002\td__Bacteria\n", None, "malformed"),
+        (
+            "AB000002\td__Bacteria; p__; c__; o__; f__; g__ X; s__\n",
+            None,
+            "whitespace after its rank prefix",
+        ),
         (BUILD_SECONDARY, "missing.nwk", "missing.nwk"),
     ],
-    ids=["missing file", "malformed line", "missing tree"],
+    ids=["missing file", "malformed line", "unreadable line", "missing tree"],
 )
 def test_check_exits_2_when_it_cannot_check(
     inputs, tmp_path, capsys, secondary, tree, message

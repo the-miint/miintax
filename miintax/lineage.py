@@ -1,29 +1,32 @@
-"""Lineage strings and lineage structs as SQL: a faithful port of pltax's
-lineage_to_struct, struct_to_lineage and get_polyphyletic_labels.
+"""Lineages as SQL, in miint's shared lineage schema.
+
+A lineage is a struct of the eight rank columns miint's lineage functions use, domain
+to strain, each holding its name whole, as GTDB writes it: 'Bacillota_A', and at
+species the binomial 'Pseudomonas_E fluorescens_B'. strain is always NULL here. Where a
+comparison needs a name's base or its GTDB suffix, miint's gtdb_label and
+gtdb_species_label split it.
+
+A species is written, matched and keyed with the genus of its lineage, not the genus
+written in the species: LTP's species sometimes name another genus.
 
 The expression functions take SQL text and return SQL text. The table functions run
-one statement on a connection and create their target table. Table and column names
-are inserted as given.
+one statement on a connection and create their target table. unreadable and
+unsplit_names find the lineages and names miint refuses, for error messages. Table and
+column names are inserted as given.
 """
 
-from miintax.constants import (
-    GENUS,
-    LABEL_PATTERN,
-    RANKS,
-    SPECIES,
-    SPECIES_PATTERN,
-    TAGS,
-)
-from miintax.sql import identifier, literal
+import duckdb
 
-POLY = {rank: f"{rank}_poly" for rank in RANKS}
-FIELDS = (*RANKS, *POLY.values())
+from miintax.constants import GENUS, LINEAGE_FIELDS, RANKS, SPECIES, TAGS
+from miintax.sql import identifier, literal, sample
 
 # The ranks as an SQL list, most general first: list_position gives specificity.
 RANK_LIST = "[" + ", ".join(literal(rank) for rank in RANKS) + "]"
 
-# The internal lineage struct: base labels by rank, then each rank's suffix.
-LINEAGE_TYPE = "STRUCT(" + ", ".join(f'"{name}" VARCHAR' for name in FIELDS) + ")"
+# miint's shared lineage schema, the type parse_lineage returns.
+LINEAGE_TYPE = (
+    "STRUCT(" + ", ".join(f'"{name}" VARCHAR' for name in LINEAGE_FIELDS) + ")"
+)
 
 # Unicode White_Space, which is what Rust's str::trim, and so polars' strip_chars(),
 # removes from both ends.
@@ -38,9 +41,14 @@ def _get(lin, name):
     return f"({lin})[{literal(name)}]"
 
 
-def _struct(values):
-    """A struct literal from a dict of field name to SQL expression."""
-    return "{" + ", ".join(f"{literal(k)}: {v}" for k, v in values.items()) + "}"
+def lineage_struct(values):
+    """A struct literal of LINEAGE_TYPE from a dict of rank to SQL expression; the
+    fields it doesn't name, strain among them, are NULL."""
+    fields = (
+        f"{literal(name)}: {values.get(name, 'NULL::VARCHAR')}"
+        for name in LINEAGE_FIELDS
+    )
+    return "{" + ", ".join(fields) + "}"
 
 
 def trim(x):
@@ -55,33 +63,17 @@ def _field_of(parts, rank):
     return trim(f"{parts}[{RANKS.index(rank) + 1}]")
 
 
+def field(x, rank):
+    """The rank's field of lineage string x: split on ';', trimmed of Unicode
+    whitespace, NULL when the lineage is too short."""
+    return _field_of(f"string_split({x}, ';')", rank)
+
+
 def _extract(x, pattern, group):
     """Capture group of pattern in x, or NULL when there is no match or the group
     doesn't take part, as in polars. regexp_extract gives '' then, so this is exact
     only for a group that is never empty when it matches; every group used here is."""
     return f"nullif(regexp_extract({x}, {literal(pattern)}, {group}), '')"
-
-
-def _label_pattern(rank):
-    """The rank's label pattern and the numbers of its base and suffix groups."""
-    return (SPECIES_PATTERN, 3, 4) if rank == SPECIES else (LABEL_PATTERN, 1, 2)
-
-
-def _base_of(untagged, rank):
-    pattern, base, _ = _label_pattern(rank)
-    return _extract(untagged, pattern, base)
-
-
-def _suffix_of(untagged, rank):
-    pattern, _, group = _label_pattern(rank)
-    # The group starts with '_', which is not part of the suffix.
-    return f"substr({_extract(untagged, pattern, group)}, 2)"
-
-
-def field(x, rank):
-    """The rank's field of lineage string x: split on ';', trimmed of Unicode
-    whitespace, NULL when the lineage is too short."""
-    return _field_of(f"string_split({x}, ';')", rank)
 
 
 def remove_tag(x, rank):
@@ -96,62 +88,156 @@ def remove_tag(x, rank):
     )
 
 
-def base_label(x, rank):
-    """The base label of field x: the name without tag or suffix. At species, the
+def _split(name, rank):
+    """miint's split of name: gtdb_label above species, gtdb_species_label at species.
+    NULL for a name that isn't a GTDB label."""
+    if rank == SPECIES:
+        return f"gtdb_species_label({name})"
+    return f"gtdb_label({name})"
+
+
+def base(name, rank):
+    """The base name of name, a name at rank: without GTDB's suffix. At species, the
     epithet."""
-    return _base_of(remove_tag(x, rank), rank)
+    part = "epithet" if rank == SPECIES else "base"
+    return f"{_split(name, rank)}[{literal(part)}]"
 
 
-def suffix(x, rank):
-    """The GTDB suffix of field x, without its '_'. At species, the epithet's."""
-    return _suffix_of(remove_tag(x, rank), rank)
+def suffix(name, rank):
+    """GTDB's suffix of name, a name at rank, without its '_'. At species, the
+    epithet's."""
+    part = "epithet_suffix" if rank == SPECIES else "suffix"
+    return f"{_split(name, rank)}[{literal(part)}]"
+
+
+def unsuffixed(name, rank):
+    """name without GTDB's suffix. At species only the epithet's goes: the genus
+    written in the species isn't used."""
+    if rank != SPECIES:
+        return base(name, rank)
+    s = _split(name, rank)
+    return (
+        f"{s}['genus_base'] || coalesce('_' || {s}['genus_suffix'], '') || ' ' "
+        f"|| {s}['epithet']"
+    )
+
+
+def fitted(name, rank):
+    """name, or NULL when it isn't a GTDB label: such a name says nothing GTDB's
+    names can be matched with."""
+    return f"CASE WHEN {_split(name, rank)} IS NOT NULL THEN {name} END"
+
+
+def _parsed(con, target, source, kept, fields):
+    """Create target(id, *kept, lin) from source, a FROM clause, where fields gives
+    each rank's name."""
+    lin = lineage_struct({rank: fitted(fields[rank], rank) for rank in RANKS})
+    con.execute(f"CREATE TABLE {target} AS SELECT id{kept}, {lin} AS lin FROM {source}")
 
 
 def parse_lineages(con, source, id_col, lineage_col, target, keep=()):
-    """Create table target(id, *keep, lin) with a lineage struct for each row of source.
+    """Create table target(id, *keep, lin) with a lineage struct for each row of
+    source, from lineage strings with or without rank tags: the fields split on ';'
+    are the ranks in order, trimmed of Unicode whitespace, each rank's own tag removed,
+    and fields after the species ignored.
 
     source is a table name or a parenthesized query. keep names columns of source that
     are carried through unchanged, in order."""
     kept = "".join(f", {identifier(column)}" for column in keep)
-    fields = ", ".join(f"{_field_of('parts', r)} AS {identifier(r)}" for r in RANKS)
     untagged = ", ".join(
-        f"{remove_tag(identifier(r), r)} AS {identifier(r)}" for r in RANKS
+        f"{remove_tag(_field_of('parts', r), r)} AS {identifier(r)}" for r in RANKS
     )
-    lin = _struct(
-        {r: _base_of(identifier(r), r) for r in RANKS}
-        | {POLY[r]: _suffix_of(identifier(r), r) for r in RANKS}
-    )
-    con.execute(
-        f"""CREATE TABLE {target} AS
-        WITH split AS (
+    _parsed(
+        con,
+        target,
+        f"""(SELECT id{kept}, {untagged} FROM (
             SELECT {id_col} AS id{kept}, string_split({lineage_col}, ';') AS parts
-            FROM {source}
-        ),
-        fields AS (SELECT id{kept}, {fields} FROM split),
-        untagged AS (SELECT id{kept}, {untagged} FROM fields)
-        SELECT id{kept}, {lin} AS lin FROM untagged"""
+            FROM {source}))""",
+        kept,
+        {r: identifier(r) for r in RANKS},
+    )
+
+
+def unreadable(con, source, id_col, lineage_col, order=None):
+    """The lineages of source, a table or parenthesized query, that miint's
+    parse_lineage can't read: their count, up to five of their ids, comma-separated,
+    and parse_lineage's error for the first, in order (by default id_col). (0, '',
+    None) when it reads every one; a NULL lineage isn't counted.
+
+    TRY finds them all, so one error can name them all; parse_lineage then runs on the
+    first alone, for the reason TRY swallowed."""
+    order = order or id_col
+    where = (
+        f"FROM {source} WHERE {lineage_col} IS NOT NULL "
+        f"AND TRY(parse_lineage({lineage_col})) IS NULL"
+    )
+    n = con.execute(f"SELECT count(*) {where}").fetchone()[0]
+    if not n:
+        return 0, "", None
+    ids = sample(con, f"SELECT {id_col} {where} ORDER BY {order}")
+    [lineage] = con.execute(
+        f"SELECT {lineage_col} {where} ORDER BY {order} LIMIT 1"
+    ).fetchone()
+    try:
+        con.execute("SELECT parse_lineage(?)", [lineage]).fetchall()
+    except duckdb.Error as error:
+        return n, ids, error
+    raise AssertionError(f"TRY(parse_lineage) is NULL for {lineage!r}, which it reads")
+
+
+def unsplit_names(con, table, id_col, lineage_col):
+    """The names in table's lineages that miint's parse_lineage reads but gtdb_label
+    (at species gtdb_species_label) can't split, so the table's lin, from
+    parse_gtdb_lineages, leaves them out: their count, and up to five as 'id name',
+    comma-separated."""
+    left_out = ", ".join(
+        f"CASE WHEN {_get('lin', r)} IS NULL THEN parsed[{literal(r)}] END"
+        for r in RANKS
+    )
+    found = con.execute(
+        f"""SELECT {id_col} || ' ' || name, count(*) OVER () FROM (
+            SELECT {id_col}, unnest([{left_out}]) AS name FROM (
+                SELECT {id_col}, lin, parse_lineage({lineage_col}) AS parsed
+                FROM {table}))
+        WHERE name IS NOT NULL ORDER BY {id_col}, name LIMIT 5"""
+    ).fetchall()
+    if not found:
+        return 0, ""
+    return found[0][1], ", ".join(named for named, _ in found)
+
+
+def parse_gtdb_lineages(con, source, id_col, lineage_col, target, keep=()):
+    """parse_lineages for GTDB's lineages, which carry every rank's tag, with miint's
+    parse_lineage: a lineage it can't read fails."""
+    kept = "".join(f", {identifier(column)}" for column in keep)
+    _parsed(
+        con,
+        target,
+        f"""(SELECT {id_col} AS id{kept}, parse_lineage({lineage_col}) AS parsed
+            FROM {source})""",
+        kept,
+        {r: f"parsed[{literal(r)}]" for r in RANKS},
     )
 
 
 def _formatted(lin, rank):
-    """One rank of the GG2 string, tag included.
-
-    concat() skips NULLs and || propagates them, so '_' || poly adds the suffix only
-    when there is one."""
+    """One rank of the GG2 string, tag included."""
     tag = literal(TAGS[rank])
     if rank != SPECIES:
-        return f"concat({tag}, {_get(lin, rank)}, '_' || {_get(lin, POLY[rank])})"
-    genus = f"concat({tag}, {_get(lin, GENUS)}, '_' || {_get(lin, POLY[GENUS])})"
+        return f"concat({tag}, {_get(lin, rank)})"
+    s = _split(_get(lin, SPECIES), SPECIES)
     epithet = (
-        f"split_part({_get(lin, SPECIES)}, ' ', 1)"
-        f" || coalesce('_' || {_get(lin, POLY[SPECIES])}, '')"
+        f"split_part({s}['epithet'], ' ', 1)"
+        f" || coalesce('_' || {s}['epithet_suffix'], '')"
     )
+    genus = f"concat({tag}, {_get(lin, GENUS)})"
     # Without an epithet, the bare tag. Without a genus, 's__ epithet' (a pltax quirk).
     return f"coalesce({genus} || ' ' || {epithet}, {tag})"
 
 
 def format_gg2(lin):
-    """The GG2 lineage string of struct lin: 'd__X; p__Y; ...; s__Genus epithet'."""
+    """The GG2 lineage string of struct lin: 'd__X; p__Y; ...; s__Genus epithet'. The
+    species takes its genus from the lineage and only the first word of its epithet."""
     return "concat_ws('; ', " + ", ".join(_formatted(lin, r) for r in RANKS) + ")"
 
 
@@ -165,30 +251,37 @@ def bare_names(lin):
 
 
 def taxon_value(lin, rank):
-    """The value matched at rank: the base label, or at species the genus and the
-    first token of the epithet."""
+    """The value matched at rank: the base name, or at species the genus's base name
+    and the first word of the epithet."""
     if rank != SPECIES:
-        return _get(lin, rank)
-    first = f"split_part({_get(lin, SPECIES)}, ' ', 1)"
-    return f"{_get(lin, GENUS)} || ' ' || {first}"
+        return base(_get(lin, rank), rank)
+    first = f"split_part({base(_get(lin, SPECIES), SPECIES)}, ' ', 1)"
+    return f"{base(_get(lin, GENUS), GENUS)} || ' ' || {first}"
 
 
 def scrub_below(lin, rank):
-    """Struct lin with the ranks below rank, and their suffixes, set to NULL."""
+    """Struct lin with the ranks below rank set to NULL."""
     kept = RANKS[: RANKS.index(rank) + 1]
-    return _struct(
-        {r: _get(lin, r) if r in kept else "NULL::VARCHAR" for r in RANKS}
-        | {POLY[r]: _get(lin, POLY[r]) if r in kept else "NULL::VARCHAR" for r in RANKS}
-    )
+    return lineage_struct({r: _get(lin, r) for r in kept})
 
 
 def conflicts(a, b):
-    """SQL true when structs a and b both have some rank and differ there, in its base
-    label or its suffix: one lineage puts the record where the other doesn't."""
+    """SQL true when structs a and b both have some rank and differ there, suffix
+    included: one lineage puts the record where the other doesn't. A species goes by
+    its lineage's genus, so at species only the epithets are compared, not the genus
+    written in the binomial."""
+
+    def differ(r):
+        x, y = _get(a, r), _get(b, r)
+        if r != SPECIES:
+            return f"{x} <> {y}"
+        return (
+            f"({base(x, r)} IS DISTINCT FROM {base(y, r)} "
+            f"OR {suffix(x, r)} IS DISTINCT FROM {suffix(y, r)})"
+        )
+
     return " OR ".join(
-        f"({_get(a, r)} IS NOT NULL AND {_get(b, r)} IS NOT NULL "
-        f"AND ({_get(a, r)} <> {_get(b, r)} "
-        f"OR {_get(a, POLY[r])} IS DISTINCT FROM {_get(b, POLY[r])}))"
+        f"({_get(a, r)} IS NOT NULL AND {_get(b, r)} IS NOT NULL AND {differ(r)})"
         for r in RANKS
     )
 
@@ -235,18 +328,23 @@ def shared_rank(source, key, ranks=RANKS):
 def build_polyphyly(con, source, target):
     """Create table target(rank, taxon, is_poly) from the lin column of source. A taxon
     is polyphyletic at a rank when any record carries it with a suffix there. At
-    species the taxon is genus and full epithet, and only the species suffix counts."""
+    species the taxon is the genus's base name and the whole epithet, and only the
+    epithet's suffix counts."""
 
     def select(rank):
+        lin = "lin"
         if rank == SPECIES:
-            # Not taxon_value: pltax keys species polyphyly on the whole epithet,
-            # so 'bar subsp. baz' and 'bar' are different taxa here.
-            taxon = f"{_get('lin', GENUS)} || ' ' || {_get('lin', SPECIES)}"
+            # Not taxon_value: species polyphyly is keyed on the whole epithet, so
+            # 'bar subsp. baz' and 'bar' are different taxa here.
+            taxon = (
+                f"{base(_get(lin, GENUS), GENUS)} || ' ' || "
+                f"{base(_get(lin, SPECIES), SPECIES)}"
+            )
         else:
-            taxon = _get("lin", rank)
+            taxon = base(_get(lin, rank), rank)
         return (
             f"SELECT {literal(rank)} AS rank, {taxon} AS taxon, "
-            f"{_get('lin', POLY[rank])} AS poly FROM {source}"
+            f"{suffix(_get(lin, rank), rank)} AS poly FROM {source}"
         )
 
     con.execute(

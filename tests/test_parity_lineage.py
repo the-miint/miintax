@@ -6,7 +6,7 @@ Unicode behaviour surfaces here rather than in end-to-end parity.
 """
 
 import pytest
-from reference import assert_same_rows, from_pltax
+from reference import assert_same_rows, from_pltax, pltax_struct, to_pltax
 
 from miintax.lineage import build_polyphyly, format_gg2, parse_lineages
 from miintax.sql import literal
@@ -15,12 +15,14 @@ pytestmark = pytest.mark.parity
 
 
 def reference_lineages(con, parity_file, component, lineage, struct, rows):
-    """Load a pltax lineage component as `reference(id, lineage, lin)`, with the
-    parquet row number as id."""
+    """Load a pltax lineage component as `reference(id, lineage, lin, plin)`, with
+    the parquet row number as id: lin is pltax's struct as a lineage struct, and plin
+    pltax's struct itself, to compare with to_pltax."""
     path = parity_file(f"components/{component}.parquet")
     con.execute(
         f"""CREATE TABLE reference AS
-            SELECT file_row_number AS id, {lineage} AS lineage, {from_pltax(struct)} AS lin
+            SELECT file_row_number AS id, {lineage} AS lineage, {from_pltax(struct)} AS lin,
+                   {pltax_struct(struct)} AS plin
             FROM read_parquet({literal(path)}, file_row_number = true)"""
     )
     assert con.execute("SELECT count(*) FROM reference").fetchone()[0] == rows
@@ -38,7 +40,9 @@ def test_gtdb_lineages_parse_as_pltax_parsed_them(con, parity_file):
         1_052_365,
     )
     parse_lineages(con, "reference", "id", "lineage", "ours")
-    assert_same_rows(con, "SELECT id, lin FROM ours", "SELECT id, lin FROM reference")
+    assert_same_rows(
+        con, f"SELECT id, {to_pltax('lin')} FROM ours", "SELECT id, plin FROM reference"
+    )
 
 
 def test_ltp_lineages_parse_as_pltax_parsed_them(con, parity_file):
@@ -49,7 +53,9 @@ def test_ltp_lineages_parse_as_pltax_parsed_them(con, parity_file):
         con, parity_file, "ltp_lineage", "lineage_ltp", "lineage_ltp_struct", 20_286
     )
     parse_lineages(con, "reference", "id", "lineage", "ours")
-    assert_same_rows(con, "SELECT id, lin FROM ours", "SELECT id, lin FROM reference")
+    assert_same_rows(
+        con, f"SELECT id, {to_pltax('lin')} FROM ours", "SELECT id, plin FROM reference"
+    )
 
 
 def test_polyphyly_matches_pltax(con, parity_file):
