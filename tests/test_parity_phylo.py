@@ -11,6 +11,7 @@ independent truth: GTDB's classification of each LTP record's type-strain genome
 import pytest
 from reference import load_pltax_lineages, pltax_final
 
+from miintax.corrections import follow_current_names
 from miintax.exact import exact_pass
 from miintax.lineage import RANK_LIST, format_gg2, parse_lineages, taxon_value
 from miintax.phylo import phylo_pass
@@ -31,6 +32,7 @@ def phylo(con, parity_file, parity_input):
     structs (r232 and 10_2024), the reference taxdump and the reference tree."""
     load_pltax_lineages(con, parity_file)
     load_ncbi(con, str(parity_input("ncbi_taxdump")))
+    follow_current_names(con)
     exact_pass(con)
     load_tree(con, str(parity_input("tree")))
     phylo_pass(con)
@@ -50,7 +52,12 @@ def test_every_difference_from_pltax_is_explained(phylo, parity_file):
     - both placed it at the same rank, in another piece (10): pltax's search ignored
       the edge to each child, and broke ties by child order;
     - pltax matched it through a genus synonym, and its nearest genome carries a piece
-      of its own genus, where miintax places it (17).
+      of its own genus, where miintax places it (17);
+    - pltax matched its genus by name, through the fallback from its species or a
+      synonym, and its nearest genome carries another genus, so miintax cuts the match
+      to the ranks above genus they share (489: 465 fallbacks, 24 synonyms);
+    - pltax matched its genus by name, and its nearest genome carries another of its
+      candidate genera, an NCBI synonym, which miintax takes (1).
     No other difference exists. In particular miintax places no other record that
     pltax left to its exact match."""
     theirs = pltax_final(parity_file("components/ltp_after_polyphyletic.parquet"))
@@ -73,6 +80,14 @@ def test_every_difference_from_pltax_is_explained(phylo, parity_file):
             WHEN t.method = 'ncbi_synonym' AND o.method = 'phylogenetic'
                  AND o.rank = t.rank AND t.rank <> 'species'
                  THEN 'the tree replaces a genus synonym'
+            WHEN o.method = t.method AND t.rank = 'genus'
+                 AND EXISTS (SELECT 1 FROM genus_checks g
+                             WHERE g.id = o.id AND g.outcome = 'cut')
+                 THEN 'the tree cuts a genus match'
+            WHEN t.rank = 'genus' AND o.rank = 'genus'
+                 AND EXISTS (SELECT 1 FROM genus_checks g
+                             WHERE g.id = o.id AND g.outcome = 'chosen')
+                 THEN 'the tree chooses another of its candidate genera'
             ELSE 'unexplained' END AS category,
             count(*)
         FROM name_assignment o JOIN theirs t ON t.id = o.id
@@ -80,12 +95,14 @@ def test_every_difference_from_pltax_is_explained(phylo, parity_file):
         GROUP BY category"""
     ).fetchall()
     assert dict(rows) == {
-        "same": 19_268,
+        "same": 18_778,
         "the consensus parent": 201,
         "the tree conflicts with the name": 431,
         "placed at another rank": 44,
         "placed in another piece": 10,
         "the tree replaces a genus synonym": 17,
+        "the tree cuts a genus match": 489,
+        "the tree chooses another of its candidate genera": 1,
     }
 
 
@@ -122,17 +139,19 @@ def test_the_pass_per_rank(phylo):
 
 def test_the_final_assignment_by_method(phylo):
     """Every LTP record has one row in name_assignment. The placements replace 1,716
-    exact matches and 120 synonym matches, and the consensus parent then takes over
-    164 exact matches, 10 synonym matches and 27 placements. The search finds a nearest genome for every
-    LTP record in the tree, and 51 of those searches end in a tie."""
+    exact matches and 120 synonym matches; the genus check gives one exact match
+    (JN620361) the synonym genus its nearest genome carries; and the consensus parent
+    then takes over 164 exact matches, 11 synonym matches (one, AB021393, cut by the
+    genus check) and 27 placements. The search finds a nearest genome for every LTP
+    record in the tree, and 51 of those searches end in a tie."""
     by_method = phylo.execute(
         "SELECT method, count(*) FROM name_assignment GROUP BY ALL"
     ).fetchall()
     assert dict(by_method) == {
-        "exact": 17_048,
+        "exact": 17_047,
         "ncbi_synonym": 1_224,
         "phylogenetic": 1_809,
-        "consensus": 201,
+        "consensus": 202,
         None: 4,
     }
     records = phylo.execute(

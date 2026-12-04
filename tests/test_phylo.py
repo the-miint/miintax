@@ -22,6 +22,9 @@ PIECES = [("G1", f"{FAMILY};gA;gA sA_A"), ("G2", f"{FAMILY};gA;gA sA_B")]
 RECORD = ("L1", f"{FAMILY};gA;gA sA")
 # What L1 gets without a placement: gA is not split, so the exact pass matches it there.
 L1_EXACT = ("genus", "exact", lin(f"{FAMILY};gA"), 1, None)
+# What L1 gets where its nearest genome is in another genus of its family: the tree
+# contradicts its genus, so the match is cut to the family.
+L1_FAMILY = ("family", "exact", lin(FAMILY), 1, None)
 
 
 def run(con, tmp_path, newick, gtdb, ltp, ncbi=()):
@@ -99,24 +102,26 @@ def test_pltax_polyphyletic_pass(con, tmp_path, gd, piece, nearest):
 
 
 @pytest.mark.parametrize(
-    "other, other_taxon",
+    "other, other_taxon, expected",
     [
-        # Another split label.
-        (f"{FAMILY};gA;gA sZ_A", "gA sZ"),
+        # Another split label, in L1's genus: L1 keeps its exact genus match.
+        (f"{FAMILY};gA;gA sZ_A", "gA sZ", L1_EXACT),
         # A label GTDB doesn't split. pltax never searched such genomes, so it found
-        # G1 or G2 further away and placed L1 in their piece.
-        (f"{FAMILY};gB;gB sB", "gB sB"),
-        # No label at the rank.
-        (f"{FAMILY};gB", None),
+        # G1 or G2 further away and placed L1 in their piece. G3 is in gB, so the tree
+        # contradicts L1's genus too, and its match is cut to their family.
+        (f"{FAMILY};gB;gB sB", "gB sB", L1_FAMILY),
+        # No label at the rank, and again in gB.
+        (f"{FAMILY};gB", None, L1_FAMILY),
     ],
 )
 def test_a_record_whose_nearest_genome_has_another_label_is_not_placed(
-    con, tmp_path, other, other_taxon
+    con, tmp_path, other, other_taxon, expected
 ):
     """L1's nearest genome, G3, does not carry L1's species label, so the tree and the
     name disagree, and neither piece of gA sA can be trusted. Usually GTDB has moved
-    the species to another genus. L1 keeps its exact match, and the conflict is kept
-    in phylo_candidates."""
+    the species to another genus. L1 keeps its exact match where G3 is in its genus,
+    and is cut to their family where G3 is in another; the conflict is kept in
+    phylo_candidates."""
     result = run(
         con,
         tmp_path,
@@ -124,7 +129,7 @@ def test_a_record_whose_nearest_genome_has_another_label_is_not_placed(
         [*PIECES, ("G3", other)],
         [RECORD],
     )
-    assert result == {"L1": L1_EXACT}
+    assert result == {"L1": expected}
     assert candidates(con) == [("species", "L1", "gA sA", "G3", other_taxon, False)]
     assert placements(con) == []
 
@@ -322,7 +327,8 @@ def test_a_candidate_outside_the_tree_is_counted_and_not_placed(con, tmp_path):
 
 def test_a_label_split_only_outside_the_tree_makes_no_candidates(con, tmp_path):
     """No genome in the tree carries gA sA, so the tree can't place L1 in a piece of
-    it, and L1 isn't a candidate, as in pltax."""
+    it, and L1 isn't a candidate, as in pltax. Its nearest genome, G3, is in gB, so
+    its genus match is cut to their family."""
     result = run(
         con,
         tmp_path,
@@ -330,7 +336,7 @@ def test_a_label_split_only_outside_the_tree_makes_no_candidates(con, tmp_path):
         [*PIECES, ("G3", f"{FAMILY};gB;gB sB")],
         [RECORD],
     )
-    assert result == {"L1": L1_EXACT}
+    assert result == {"L1": L1_FAMILY}
     assert candidates(con) == []
 
 
@@ -628,3 +634,392 @@ def test_the_consensus_is_what_every_genome_of_the_genus_shares(
         "SELECT rank, lin FROM genus_consensus WHERE genus = 'gA'"
     ).fetchone()
     assert row == consensus
+
+
+# --- the genus check -------------------------------------------------------------------
+
+# GTDB has no gA sA, so the exact pass falls back to L1's genus, gA (G1). G2 is in
+# another genus of the same family, G3 in another order and G4 has no genus.
+CHECK_GTDB = [
+    ("G1", f"{FAMILY};gA;gA sZ"),
+    ("G2", f"{FAMILY};gB;gB sB"),
+    ("G3", "dA;pA;cA;oC;fC;gC;gC sC"),
+    ("G4", "dA;pA;cA;oA;fA"),
+]
+GENUS_A = ("genus", "exact", lin(f"{FAMILY};gA"), 1, None)
+
+
+def checks(con):
+    """genus_checks as sorted (id, method, genus, gtdb_id, nearest_genus, outcome,
+    rank)."""
+    return sorted(
+        con.execute(
+            "SELECT id, method, genus, gtdb_id, nearest_genus, outcome, rank "
+            "FROM genus_checks"
+        ).fetchall()
+    )
+
+
+def test_a_genus_fallback_the_tree_contradicts_is_cut_to_their_family(con, tmp_path):
+    """L1's species doesn't match, so its names give it its genus, gA. Its nearest
+    genome, G2, is in gB: against type strains, such a fallback was wrong 179 times in
+    223, so the genus goes, and L1 keeps the family it shares with G2. Nothing takes
+    G2's genus from the tree alone: tax2tree names the tip from the genomes around
+    it."""
+    result = run(
+        con,
+        tmp_path,
+        "((L1:0.1,G2:0.1):0.1,(G1:0.1,G3:0.1,G4:0.1):0.1)root;",
+        CHECK_GTDB,
+        [RECORD],
+    )
+    assert result == {"L1": ("family", "exact", lin(FAMILY), 1, None)}
+    assert checks(con) == [("L1", "exact", "gA", "G2", "gB", "cut", "family")]
+
+
+def test_a_genus_fallback_the_tree_agrees_with_stands(con, tmp_path):
+    """L1's nearest genome, G1, carries its genus: such fallbacks were right 627 times
+    in 644, so L1 keeps gA, and the check is recorded."""
+    result = run(
+        con,
+        tmp_path,
+        "((L1:0.1,G1:0.1):0.1,(G2:0.1,G3:0.1,G4:0.1):0.1)root;",
+        CHECK_GTDB,
+        [RECORD],
+    )
+    assert result == {"L1": GENUS_A}
+    assert checks(con) == [("L1", "exact", "gA", "G1", "gA", "agrees", "genus")]
+
+
+def test_a_conflict_above_family_cuts_at_the_deepest_shared_rank(con, tmp_path):
+    """L1's nearest genome, G3, is in another order, oC, so L1 keeps only the ranks it
+    shares with G3: its class."""
+    result = run(
+        con,
+        tmp_path,
+        "((L1:0.1,G3:0.1):0.1,(G1:0.1,G2:0.1,G4:0.1):0.1)root;",
+        CHECK_GTDB,
+        [RECORD],
+    )
+    assert result == {"L1": ("class", "exact", lin("dA;pA;cA"), 1, None)}
+    assert checks(con) == [("L1", "exact", "gA", "G3", "gC", "cut", "class")]
+
+
+@pytest.mark.parametrize(
+    "newick, nearest, outcome",
+    [
+        # G4 has no genus, so it says nothing about L1's.
+        ("((L1:0.1,G4:0.1):0.1,(G1:0.1,G2:0.1,G3:0.1):0.1)root;", "G4", "no genus"),
+        # G2 and G3 are equally near: the tree can't say which genome is nearest.
+        ("((L1:0.1,G2:0.1,G3:0.1):0.1,(G1:0.1,G4:0.1):0.1)root;", "G2", "tied"),
+    ],
+    ids=["no genus", "tied"],
+)
+def test_a_nearest_genome_that_says_nothing_of_the_genus_leaves_it(
+    con, tmp_path, newick, nearest, outcome
+):
+    """The tree contradicts a genus only through one nearest genome carrying another.
+    A nearest genome without a genus, or one tied with others, leaves L1's gA, and
+    the check records why."""
+    result = run(con, tmp_path, newick, CHECK_GTDB, [RECORD])
+    assert result == {"L1": GENUS_A}
+    genus = None if nearest == "G4" else "gB"
+    assert checks(con) == [("L1", "exact", "gA", nearest, genus, outcome, "genus")]
+
+
+def test_a_record_off_the_tree_keeps_its_genus(con, tmp_path):
+    """L1 isn't in the tree, so nothing contradicts its genus, and it isn't checked."""
+    result = run(con, tmp_path, "(G1:0.1,G2:0.1)root;", CHECK_GTDB, [RECORD])
+    assert result == {"L1": GENUS_A}
+    assert checks(con) == []
+
+
+# L1's genus, gA, isn't in GTDB; NCBI lists gQ and gS as other names of it, and GTDB
+# has both. G5 is in L1's family but in another genus.
+RENAMED_GTDB = [
+    ("G3", "dA;pA;cA;oA;fQ;gQ;gQ sQ"),
+    ("G5", f"{FAMILY};gR;gR sR"),
+    ("G6", "dA;pA;cA;oA;fS;gS;gS sS"),
+]
+RENAMED_NCBI = [
+    (9, "gA", "scientific name", "genus"),
+    (9, "gQ", "synonym", "genus"),
+]
+
+
+def test_a_genus_synonym_the_tree_contradicts_is_cut(con, tmp_path):
+    """L1's genus, gA, matches only through NCBI's synonym gQ. Its nearest genome, G5,
+    is in gR: against type strains, such synonyms were wrong 203 times in 206, so the
+    match is cut to the order L1 shares with G5."""
+    result = run(
+        con,
+        tmp_path,
+        "((L1:0.1,G5:0.1):0.1,(G3:0.1,G6:0.1):0.1)root;",
+        RENAMED_GTDB,
+        [SYNONYM_RECORD],
+        RENAMED_NCBI,
+    )
+    assert result == {"L1": ("order", "ncbi_synonym", lin("dA;pA;cA;oA"), 1, None)}
+    assert checks(con) == [("L1", "ncbi_synonym", "gQ", "G5", "gR", "cut", "order")]
+
+
+@pytest.mark.parametrize(
+    "newick, expected, check",
+    [
+        (
+            "((L1:0.1,G6:0.1):0.1,(G3:0.1,G5:0.1):0.1)root;",
+            ("genus", "ncbi_synonym", lin("dA;pA;cA;oA;fS;gS"), 2, None),
+            ("L1", "ncbi_synonym", "gQ", "G6", "gS", "chosen", "genus"),
+        ),
+        (
+            "((L1:0.1,G5:0.1):0.1,(G3:0.1,G6:0.1):0.1)root;",
+            ("order", "ncbi_synonym", lin("dA;pA;cA;oA"), 2, None),
+            ("L1", "ncbi_synonym", "gQ", "G5", "gR", "cut", "order"),
+        ),
+    ],
+    ids=["the tree chooses one", "the tree chooses none"],
+)
+def test_the_tree_chooses_among_several_genus_synonyms(
+    con, tmp_path, newick, expected, check
+):
+    """NCBI lists both gQ and gS as other names of L1's genus, and GTDB has both, so
+    the exact pass takes the first and counts 2, which was right for 2 of 194 such
+    records. Where L1's nearest genome carries one of them, L1 takes it; where it
+    carries neither, the match is cut. n_alternatives still counts the two."""
+    ncbi = [*RENAMED_NCBI, (9, "gS", "synonym", "genus")]
+    result = run(con, tmp_path, newick, RENAMED_GTDB, [SYNONYM_RECORD], ncbi)
+    assert result == {"L1": expected}
+    assert checks(con) == [check]
+
+
+def test_a_cut_record_of_a_split_genus_takes_its_consensus_parent(con, tmp_path):
+    """GTDB splits L1's genus, gA, and NCBI's synonym gQ matches it at genus. L1's
+    nearest genome, G3, is in oL, so the match is cut to class; then, left above
+    genus in a split genus, L1 takes gA's consensus parent, oT; fT."""
+    ncbi = [(9, "gA", "scientific name", "genus"), (9, "gQ", "synonym", "genus")]
+    gtdb = [*CONSENSUS_GTDB, ("G7", "dA;pA;cA;oT;fQ;gQ;gQ sQ")]
+    result = run(
+        con,
+        tmp_path,
+        "((L1:0.1,G3:0.1):0.1,(G1:0.1,G2:0.1,G7:0.1):0.1)root;",
+        gtdb,
+        [("L1", "dA;pA;cA;oT;fT;gA;gA sZ")],
+        ncbi,
+    )
+    assert result == {"L1": CONSENSUS}
+    assert checks(con) == [("L1", "ncbi_synonym", "gQ", "G3", "gL", "cut", "class")]
+
+
+def test_the_tree_chooses_between_the_genera_of_a_names_two_forms(con, tmp_path):
+    """LTP writes L1's species gB sX but files it under gA. Neither species is in
+    GTDB, and both genera are, so its names give it two genera. Its nearest genome,
+    G2, is in gB, so L1 takes gB."""
+    result = run(
+        con,
+        tmp_path,
+        "((L1:0.1,G2:0.1):0.1,(G1:0.1,G3:0.1):0.1)root;",
+        CHECK_GTDB[:3],
+        [("L1", f"{FAMILY};gA;gB sX")],
+    )
+    assert result == {"L1": ("genus", "exact", lin(f"{FAMILY};gB"), 2, None)}
+    assert checks(con) == [("L1", "exact", "gA", "G2", "gB", "chosen", "genus")]
+
+
+def test_genus_checks_is_kept(con, tmp_path):
+    """genus_checks stays in the database, one row per genus-level name match of a
+    record in the tree, with the evidence the check used."""
+    run(con, tmp_path, PLTAX_TREE.format(gd=0.01), PLTAX_GTDB, PLTAX_LTP)
+    found = con.execute(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_name = 'genus_checks' ORDER BY ordinal_position"
+    ).fetchall()
+    assert [row[0] for row in found] == [
+        "id",
+        "method",
+        "genus",
+        "gtdb_id",
+        "nearest_genus",
+        "outcome",
+        "rank",
+    ]
+
+
+def test_an_ambiguous_genus_the_tree_cant_settle_keeps_what_the_candidates_share(
+    con, tmp_path
+):
+    """NCBI's synonyms gQ and gS of L1's genus are both GTDB genera. Where L1's nearest
+    genomes tie, or the nearest has no genus, the tree can't choose between them, and
+    neither is used: L1 keeps the ranks both candidates share, their order, and the
+    check says why."""
+    ncbi = [*RENAMED_NCBI, (9, "gS", "synonym", "genus")]
+    gtdb = [*RENAMED_GTDB, ("G4", "dA;pA;cA;oA;fA")]
+    shared = ("order", "ncbi_synonym", lin("dA;pA;cA;oA"), 2, None)
+    tied = "((L1:0.1,G3:0.1,G6:0.1):0.1,(G4:0.1,G5:0.1):0.1)root;"
+    assert run(con, tmp_path, tied, gtdb, [SYNONYM_RECORD], ncbi) == {"L1": shared}
+    assert checks(con) == [("L1", "ncbi_synonym", "gQ", "G3", "gQ", "tied", "order")]
+
+
+def test_an_ambiguous_genus_whose_nearest_genome_has_none_keeps_what_they_share(
+    con, tmp_path
+):
+    """As above, where L1's nearest genome, G4, has no genus."""
+    ncbi = [*RENAMED_NCBI, (9, "gS", "synonym", "genus")]
+    gtdb = [*RENAMED_GTDB, ("G4", "dA;pA;cA;oA;fA")]
+    shared = ("order", "ncbi_synonym", lin("dA;pA;cA;oA"), 2, None)
+    apart = "((L1:0.1,G4:0.1):0.1,(G3:0.1,G5:0.1,G6:0.1):0.1)root;"
+    assert run(con, tmp_path, apart, gtdb, [SYNONYM_RECORD], ncbi) == {"L1": shared}
+    assert checks(con) == [
+        ("L1", "ncbi_synonym", "gQ", "G4", None, "no genus", "order")
+    ]
+
+
+def test_the_tree_chooses_a_synonym_over_the_genus_it_contradicts(con, tmp_path):
+    """L1's species isn't in GTDB, so its names give it its own genus, gA, and through
+    NCBI the synonym gQ. Its nearest genome, G3, carries gQ: of the record's two names
+    for its genus, the tree agrees with the synonym, so L1 takes it. The method is the
+    synonym's, and n_alternatives counts the two genera the tree chose between."""
+    gtdb = [("G1", f"{FAMILY};gA;gA sY"), *RENAMED_GTDB]
+    result = run(
+        con,
+        tmp_path,
+        "((L1:0.1,G3:0.1):0.1,(G1:0.1,G5:0.1,G6:0.1):0.1)root;",
+        gtdb,
+        [SYNONYM_RECORD],
+        RENAMED_NCBI,
+    )
+    assert result == {
+        "L1": ("genus", "ncbi_synonym", lin("dA;pA;cA;oA;fQ;gQ"), 2, None)
+    }
+    assert checks(con) == [("L1", "exact", "gA", "G3", "gQ", "chosen", "genus")]
+
+
+def test_a_genus_the_tree_contradicts_down_to_the_domain_is_left_unassigned(
+    con, tmp_path
+):
+    """L1's nearest genome, G9, shares not even a domain with its genus gA: nothing of
+    the match stands, so L1 has no lineage and no method, and the check says why."""
+    gtdb = [*CHECK_GTDB, ("G9", "dB;pB;cB;oB;fB;gB;gB sB")]
+    result = run(
+        con,
+        tmp_path,
+        "((L1:0.1,G9:0.1):0.1,(G1:0.1,G2:0.1,G3:0.1):0.1)root;",
+        gtdb,
+        [RECORD],
+    )
+    assert result == {"L1": (None, None, None, None, None)}
+    assert checks(con) == [("L1", "exact", "gA", "G9", "gB", "cut", None)]
+
+
+def test_a_form_that_matches_by_name_leaves_the_other_to_the_tree(con, tmp_path):
+    """LTP files L1 under gA, which GTDB splits, but writes its species gB sN, and gB
+    is a GTDB genus. L1's nearest genome, G1, is in gA_A: the tree and one of L1's
+    names agree, which beats the other name alone, so L1 is placed in gA_A."""
+    gtdb = [
+        ("G1", "dA;pA;cA;oA;fA;gA_A;gA_A sX"),
+        ("G2", "dA;pA;cA;oA;fA;gA_B;gA_B sY"),
+        ("G3", "dA;pA;cA;oB;fB;gB;gB sZ"),
+    ]
+    result = run(
+        con,
+        tmp_path,
+        "((L1:0.1,G1:0.1):0.1,(G2:0.1,G3:0.1):0.1)root;",
+        gtdb,
+        [("L1", "dA;pA;cA;oA;fA;gA;gB sN")],
+    )
+    placed = ("genus", "phylogenetic", lin("dA;pA;cA;oA;fA;gA_A"), 1, "G1")
+    assert result == {"L1": placed}
+    assert checks(con) == []
+
+
+def test_a_cut_genus_keeps_what_the_tree_confirms_against_the_consensus(con, tmp_path):
+    """LTP files L1 under gA, which GTDB splits in oA, and writes its species gB sN, in
+    oB. Its nearest genome, G4, is in gC of fB, so the match gB is cut to fB, which
+    the name and the tree share. gA's consensus parent, oA, conflicts with it, and
+    rests only on LTP's lineage, so the cut stands, as a placement would."""
+    gtdb = [
+        ("G1", "dA;pA;cA;oA;fA;gA_A;gA_A sX"),
+        ("G2", "dA;pA;cA;oA;fA2;gA_B;gA_B sY"),
+        ("G3", "dA;pA;cA;oB;fB;gB;gB sZ"),
+        ("G4", "dA;pA;cA;oB;fB;gC;gC sC"),
+    ]
+    result = run(
+        con,
+        tmp_path,
+        "((L1:0.1,G4:0.1):0.1,(G1:0.1,G2:0.1,G3:0.1):0.1)root;",
+        gtdb,
+        [("L1", "dA;pA;cA;oA;fA;gA;gB sN")],
+    )
+    assert result == {"L1": ("family", "exact", lin("dA;pA;cA;oB;fB"), 1, None)}
+    assert checks(con) == [("L1", "exact", "gB", "G4", "gC", "cut", "family")]
+    outcomes = con.execute("SELECT id, outcome FROM consensus_cases").fetchall()
+    assert outcomes == [("L1", "cut kept")]
+
+
+# --- the species check -----------------------------------------------------------------
+
+# LTP files L1 under gA but writes its species gZ sN, and GTDB has both gA sN and gZ sN:
+# its name's two forms are two GTDB species, so the exact pass takes the first GG2
+# string, gA sN, and counts 2. G3 is another species of gA; G4 has no species.
+SPECIES_GTDB = [
+    ("G1", "dA;pA;cA;oA;fA;gA;gA sN"),
+    ("G2", "dA;pA;cA;oZ;fZ;gZ;gZ sN"),
+    ("G3", "dA;pA;cA;oA;fA;gA;gA sQ"),
+    ("G4", "dA;pA;cA;oA;fA;gA"),
+]
+TWO_SPECIES = ("L1", "dA;pA;cA;oA;fA;gA;gZ sN")
+
+
+def species_checks(con):
+    """species_checks as sorted (id, method, species, gtdb_id, nearest_species,
+    outcome, rank)."""
+    return sorted(
+        con.execute(
+            "SELECT id, method, species, gtdb_id, nearest_species, outcome, rank "
+            "FROM species_checks"
+        ).fetchall()
+    )
+
+
+@pytest.mark.parametrize(
+    "newick, expected, check",
+    [
+        # The nearest genome carries gZ sN: L1 takes it.
+        (
+            "((L1:0.1,G2:0.1):0.1,(G1:0.1,G3:0.1,G4:0.1):0.1)root;",
+            ("species", lin("dA;pA;cA;oZ;fZ;gZ;gZ sN")),
+            ("G2", "gZ sN", "chosen", "species"),
+        ),
+        # It carries neither, but is in gA, which L1's pick shares with it.
+        (
+            "((L1:0.1,G3:0.1):0.1,(G1:0.1,G2:0.1,G4:0.1):0.1)root;",
+            ("genus", lin("dA;pA;cA;oA;fA;gA")),
+            ("G3", "gA sQ", "cut", "genus"),
+        ),
+        # The nearest genomes tie: L1 keeps what both candidates share.
+        (
+            "((L1:0.1,G1:0.1,G2:0.1):0.1,(G3:0.1,G4:0.1):0.1)root;",
+            ("class", lin("dA;pA;cA")),
+            ("G1", "gA sN", "tied", "class"),
+        ),
+        # The nearest genome has no species: likewise.
+        (
+            "((L1:0.1,G4:0.1):0.1,(G1:0.1,G2:0.1,G3:0.1):0.1)root;",
+            ("class", lin("dA;pA;cA")),
+            ("G4", None, "no species", "class"),
+        ),
+    ],
+    ids=["the tree chooses one", "the tree chooses none", "tied", "no species"],
+)
+def test_the_tree_chooses_between_two_species_a_name_gives(
+    con, tmp_path, newick, expected, check
+):
+    """Where both forms of L1's name are GTDB species, the first GG2 string was an
+    arbitrary choice between two species (in LTP 10_2024: Marmoricola and Nocardioides
+    endophyticus). The tree settles it as it settles genera: L1 takes the candidate
+    its nearest genome carries; where the genome carries another species, the match is
+    cut below the rank it shares with it; where the tree can't say, L1 keeps the ranks
+    both candidates share."""
+    rank, lineage = expected
+    result = run(con, tmp_path, newick, SPECIES_GTDB, [TWO_SPECIES])
+    assert result == {"L1": (rank, "exact", lineage, 2, None)}
+    assert species_checks(con) == [("L1", "exact", "gA sN", *check)]

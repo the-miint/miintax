@@ -149,9 +149,7 @@ def test_synonyms_that_are_different_gtdb_taxa_count_both(con):
     taxon's other names include Chryseomonas and Serpens, both monophyletic GTDB
     genera. pltax picked one arbitrarily, which made 222 Pseudomonas records flip
     between runs; miintax picks the one whose GG2 string sorts first and records that
-    there were 2."""
-    # pltax defect D3: open for records without a type genome; recorded for the
-    # later correctness work
+    there were 2. The polyphyletic pass's genus check then lets the tree choose."""
     result = run(
         con,
         [
@@ -449,3 +447,34 @@ def test_duplicate_gtdb_ids_raise(con):
     )
     with pytest.raises(ValueError, match="gtdb_lineage: duplicate ids: G1$"):
         exact_pass(con)
+
+
+# --- a name's two forms ----------------------------------------------------------------
+
+
+def test_a_species_written_with_another_genus_matches_as_written(con):
+    """LTP files L1 under gA but writes its species gB sX, its published name, which
+    GTDB has (in LTP 10_2024: Bombiscardovia coagulans under Bifidobacterium). The
+    species matches as written."""
+    gtdb = [("G1", "dA;pA;cA;oA;fB;gB;gB sX")]
+    result = run(con, gtdb, [("L1", "dA;pA;cA;oA;fA;gA;gB sX")])
+    assert result == {"L1": ("species", "exact", lin("dA;pA;cA;oA;fB;gB;gB sX"), 1)}
+
+
+def test_a_species_still_matches_under_its_lineages_genus(con):
+    """Where GTDB has the species under LTP's lineage genus instead (Ideonella
+    sakaiensis, written Piscinibacter sakaiensis), that form matches."""
+    gtdb = [("G1", "dA;pA;cA;oA;fA;gA;gA sX")]
+    result = run(con, gtdb, [("L1", "dA;pA;cA;oA;fA;gA;gB sX")])
+    assert result == {"L1": ("species", "exact", lin("dA;pA;cA;oA;fA;gA;gA sX"), 1)}
+
+
+def test_the_genera_of_both_forms_are_candidates(con):
+    """Neither species is in GTDB, and both genera are, so L1's names give it two
+    genera: the first GG2 string is taken and n_alternatives counts 2, for the tree to
+    choose between."""
+    gtdb = [("G1", "dA;pA;cA;oA;fA;gA;gA sY"), ("G2", "dA;pA;cA;oA;fA;gB;gB sZ")]
+    result = run(con, gtdb, [("L1", "dA;pA;cA;oA;fA;gA;gB sX")])
+    assert result == {"L1": ("genus", "exact", lin("dA;pA;cA;oA;fA;gA"), 2)}
+    at_genus = [row for row in candidates(con, "L1") if row[0] == "genus"]
+    assert at_genus == [("genus", "exact", 2), ("genus", "exact", 2)]

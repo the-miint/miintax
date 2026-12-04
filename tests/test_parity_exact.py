@@ -9,6 +9,7 @@ other record must get pltax's lineage, rank and method.
 import pytest
 from reference import assert_same_rows, from_pltax, load_pltax_lineages
 
+from miintax.corrections import follow_current_names
 from miintax.exact import exact_pass
 from miintax.sources import load_ncbi
 from miintax.sql import literal
@@ -25,6 +26,7 @@ def exact(con, parity_file, parity_input):
     10_2024) and the reference taxdump."""
     load_pltax_lineages(con, parity_file)
     load_ncbi(con, str(parity_input("ncbi_taxdump")))
+    follow_current_names(con)
     exact_pass(con)
     return con
 

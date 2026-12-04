@@ -1,7 +1,7 @@
 """End-to-end parity: a build from the raw reference inputs (GTDB r232's files, LTP
 10_2024's csv, the taxdump and the tree) against pltax's output, ref1.
 
-Seven sets of ids are left out of the comparison:
+Eight sets of ids are left out of the comparison:
 - U, pltax's unstable ids: their lines differ between pltax's two runs;
 - A, the ids miintax flags as ambiguous, with n_alternatives > 1 in the exact pass or
   in the name-and-tree assignment: pltax chose among their candidates arbitrarily;
@@ -17,6 +17,10 @@ Seven sets of ids are left out of the comparison:
   lineage allows, where GTDB doesn't use LTP's genus as written: pltax wrote LTP's
   genus, and miintax writes GTDB's piece, by decision. Only their secondary lines
   change, so S is left out of the secondary file's comparison alone;
+- N, the LTP ids whose secondary species isn't LTP's binomial in the line's genus:
+  pltax wrote LTP's epithet under the line's genus, a binomial nobody may have
+  published, and miintax writes a published name in that genus, or leaves the line
+  out, by decision. N, too, is left out of the secondary file's comparison alone;
 - C, the LTP ids whose parsed lineage differs from pltax's: the records the
   corrections and the whitespace normalization change, by decision. P and T are taken
   outside C, so they stay the polyphyletic pass's and the type strain's differences.
@@ -43,8 +47,10 @@ BY_TYPE_STRAIN = """
     SELECT a.id FROM ltp_assignment a JOIN name_assignment n USING (id)
     WHERE a.lin IS DISTINCT FROM n.lin"""
 
-# The records whose secondary line takes a piece of their split genus.
+# The records whose secondary line takes a piece of their split genus, or whose
+# secondary species is renamed or left out.
 BY_PIECE = "SELECT id FROM secondary_fill WHERE piece"
+BY_NAME = "SELECT id FROM secondary_names WHERE source <> 'LTP'"
 
 
 def by_correction(theirs):
@@ -128,7 +134,7 @@ def _compare(con, ours, theirs, unstable, here=None):
 
 
 def test_the_build_matches_pltax_outside_the_excluded_ids(built, parity_file):
-    """Outside U, A, P, T, Q and C, and in the secondary file S, both files equal
+    """Outside U, A, P, T, Q and C, and in the secondary file S and N, both files equal
     ref1's line for line, and every unstable id is flagged ambiguous. Per file: our
     lines, ref1's, the excluded ids in ours and in ref1's, the kept lines, the kept
     lines only one side has (none), the unstable ids not flagged (none), and whether
@@ -136,7 +142,7 @@ def test_the_build_matches_pltax_outside_the_excluded_ids(built, parity_file):
     holds a '"' or a carriage return.
 
     Our primary file has 825 lines fewer than ref1's: the qc_failed genomes that are
-    tree tips, in Q. The secondary file has 2,323 lines fewer than ref1's, all for
+    tree tips, in Q. The secondary file has 2,344 lines fewer than ref1's, all for
     excluded ids: a record whose type strain gives it a species is complete in the
     primary file, and needs no secondary line."""
     con, prefix = built
@@ -161,6 +167,8 @@ def test_the_build_matches_pltax_outside_the_excluded_ids(built, parity_file):
         "WHERE id NOT IN (SELECT id FROM corrected)"
     )
     con.execute(f"CREATE TABLE pieces AS {BY_PIECE}")
+    con.execute(f"CREATE TABLE renamed AS {BY_NAME}")
+    con.execute("CREATE TABLE secondary_only AS FROM pieces UNION FROM renamed")
     con.execute(
         "CREATE TABLE by_decision AS SELECT id FROM polyphyletic "
         "UNION SELECT id FROM type_strains UNION SELECT id FROM left_out "
@@ -169,9 +177,10 @@ def test_the_build_matches_pltax_outside_the_excluded_ids(built, parity_file):
     sizes = con.execute(
         "SELECT (SELECT count(*) FROM ambiguous), (SELECT count(*) FROM polyphyletic), "
         "(SELECT count(*) FROM type_strains), (SELECT count(*) FROM left_out), "
-        "(SELECT count(*) FROM pieces), (SELECT count(*) FROM corrected)"
+        "(SELECT count(*) FROM pieces), (SELECT count(*) FROM renamed), "
+        "(SELECT count(*) FROM corrected)"
     ).fetchone()
-    assert sizes == (350, 666, 2_906, 151_024, 1, 29)
+    assert sizes == (355, 1_149, 2_906, 151_024, 1, 34, 78)
 
     results = {
         name: _compare(
@@ -181,11 +190,11 @@ def test_the_build_matches_pltax_outside_the_excluded_ids(built, parity_file):
             parity_file(f"unstable.{name}.ids"),
             here,
         )
-        for name, here in (("primary", None), ("secondary", "pieces"))
+        for name, here in (("primary", None), ("secondary", "secondary_only"))
     }
     assert results == {
-        "primary": (28_800, 29_625, 2_815, 3_640, 25_985, 0, 0, 0, True),
-        "secondary": (2_574, 4_897, 329, 2_652, 2_245, 0, 0, 0, True),
+        "primary": (28_800, 29_625, 3_089, 3_914, 25_711, 0, 0, 0, True),
+        "secondary": (2_553, 4_897, 581, 2_925, 1_972, 0, 0, 0, True),
     }
 
 
@@ -202,8 +211,8 @@ def test_provenance_covers_the_primary_file(built):
 
 
 def test_type_strains_decide_most_records(built):
-    """Of the 17,120 LTP records with a type-strain genome in GTDB, 16,985 take its
-    lineage. 120 keep their name-and-tree lineage, which agrees with their type genomes
+    """Of the 17,159 LTP records with a type-strain genome in GTDB, 17,025 take its
+    lineage. 119 keep their name-and-tree lineage, which agrees with their type genomes
     and goes deeper; 15 keep it because their name and the tree agree against their
     type genome at phylum, class or order. Every record has one final row, and 66 end
     with their genus's consensus parent. The tree is otherwise a check: its conflicts
@@ -212,15 +221,15 @@ def test_type_strains_decide_most_records(built):
     outcomes = con.execute(
         "SELECT outcome, count(*) FROM type_strain_assignment GROUP BY ALL"
     ).fetchall()
-    assert dict(outcomes) == {"used": 16_985, "name_deeper": 120, "contradicted": 15}
+    assert dict(outcomes) == {"used": 17_025, "name_deeper": 119, "contradicted": 15}
     by_method = con.execute(
         "SELECT method, count(*) FROM ltp_assignment GROUP BY ALL"
     ).fetchall()
     assert dict(by_method) == {
-        "type_strain": 16_985,
-        "exact": 2_470,
-        "ncbi_synonym": 128,
-        "phylogenetic": 633,
+        "type_strain": 17_025,
+        "exact": 2_435,
+        "ncbi_synonym": 122,
+        "phylogenetic": 634,
         "consensus": 66,
         None: 4,
     }
@@ -233,8 +242,8 @@ def test_type_strains_decide_most_records(built):
         "class": 5,
         "order": 30,
         "family": 70,
-        "genus": 1_367,
-        "species": 8_304,
+        "genus": 1_369,
+        "species": 8_310,
     }
 
 

@@ -151,7 +151,8 @@ def test_a_scientific_name_is_preferred_to_a_synonym(con, tmp_path):
 def test_only_type_strains_of_species_count(con, tmp_path, designation):
     """A subspecies' or a heterotypic synonym's type strain is another strain of the
     species, and a genome without a designation isn't type material. With no type
-    genome, L1 keeps the lineage its names give it."""
+    genome, L1 keeps the lineage its names and the tree give it: T1 is its nearest
+    genome, in gB, so its genus fallback, gA, is cut to their family."""
     result = run(
         con,
         tmp_path,
@@ -159,7 +160,7 @@ def test_only_type_strains_of_species_count(con, tmp_path, designation):
         [GENUS_MATCH, ("T1", "dA;pA;cA;oA;fA;gB;gB sA")],
         {"T1": (1, designation)},
     )
-    assert result == {"L1": L1_NAMES}
+    assert result == {"L1": ("family", "exact", lin("dA;pA;cA;oA;fA"), 1, None)}
     assert genomes(con) == []
     assert type_strains(con) == {}
 
@@ -342,3 +343,71 @@ def test_a_type_strain_comes_before_the_consensus_parent(con, tmp_path):
     ).fetchone()
     assert names == ("family", "consensus", lin("dA;pA;cA;oT;fT"))
     assert type_strains(con)["L1"][-1] == "used"
+
+
+# --- a name's two forms ----------------------------------------------------------------
+
+# L1's species is written gB sX but filed under gA, so its name has two forms, gB sX and
+# gA sX. T1 is the type genome of taxid 1, T2 of taxid 2.
+TWO_FORMS = ("L1", "dA;pA;cA;oA;fA;gA;gB sX")
+FORM_GENOMES = [
+    ("T1", "dA;pA;cA;oA;fA;gA;gA sY"),
+    ("T2", "dA;pA;cA;oA;fB;gB;gB sZ"),
+]
+FORM_TYPES = {"T1": (1, SPECIES), "T2": (2, SPECIES)}
+NEAR_T2 = "((L1:0.1,T2:0.1):0.1,T1:0.3)root;"
+NEAR_T1 = "((L1:0.1,T1:0.1):0.1,T2:0.3)root;"
+
+
+def links(con):
+    """type_strain_genomes as sorted (id, gtdb_id, taxid, name_class, name)."""
+    return sorted(
+        con.execute(
+            "SELECT id, gtdb_id, taxid, name_class, name FROM type_strain_genomes"
+        ).fetchall()
+    )
+
+
+@pytest.mark.parametrize(
+    "ncbi, newick, linked",
+    [
+        # NCBI knows only the binomial as written (Bombiscardovia coagulans, filed
+        # under Bifidobacterium).
+        ([(2, "gB sX", "scientific name", "species")], NEAR_T2, ("T2", 2, "gB sX")),
+        # Both forms are scientific names, of different species (Marmoricola
+        # endophyticus and Nocardioides endophyticus): LTP's own name links.
+        (
+            [
+                (1, "gA sX", "scientific name", "species"),
+                (2, "gB sX", "scientific name", "species"),
+            ],
+            NEAR_T2,
+            ("T2", 2, "gB sX"),
+        ),
+        # NCBI doesn't know the binomial as written, but knows the lineage's form
+        # (LTP writes Rhodococcus corynebacterioides; NCBI knows Nocardia
+        # corynebacterioides).
+        ([(1, "gA sX", "synonym", "species")], NEAR_T1, ("T1", 1, "gA sX")),
+        # NCBI's scientific name comes first: the lineage's form is one, and the
+        # binomial as written only another species' synonym.
+        (
+            [
+                (1, "gA sX", "scientific name", "species"),
+                (2, "gB sX", "synonym", "species"),
+            ],
+            NEAR_T1,
+            ("T1", 1, "gA sX"),
+        ),
+    ],
+    ids=["as written", "both scientific", "the lineage's form", "scientific first"],
+)
+def test_the_link_takes_the_first_form_of_the_name_ncbi_knows(
+    con, tmp_path, ncbi, newick, linked
+):
+    """Neither of LTP's two forms of a name is always the current one, so the link
+    takes the first NCBI knows: its scientific name first, then LTP's form as
+    written. type_strain_genomes keeps the form that linked."""
+    gtdb_id, taxid, name = linked
+    run(con, tmp_path, newick, FORM_GENOMES, FORM_TYPES, ltp=(TWO_FORMS,), ncbi=ncbi)
+    name_class = next(row[2] for row in ncbi if row[1] == name)
+    assert links(con) == [("L1", gtdb_id, taxid, name_class, name)]

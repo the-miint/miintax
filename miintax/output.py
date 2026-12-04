@@ -18,11 +18,16 @@ one taxonomy with the primary file's:
   record is in, and the genus keeps its LTP name;
 - a line whose anchor's GTDB lineage contradicts the record's final lineage is left
   out: LTP's label is somewhere else in GTDB than the evidence puts the record;
+- the species is a name published in the line's genus: LTP's binomial where its
+  genus is the line's; else the one species GTDB names there with the record's
+  epithet; else NCBI's scientific name or synonym there for the record's taxon. With
+  none, the line is left out, rather than coin a binomial from LTP's epithet and the
+  line's genus;
 - only the lines this completes are kept.
 Both tables are restricted to tree tips, and have miint's lineage columns (domain to
 species as bare names, GTDB suffixes kept, the species as a binomial; strain always
 NULL), plus id and the GG2 lineage string. provenance says how each primary record got
-its lineage. gtdb_labels and secondary_fill are kept for inspection.
+its lineage. gtdb_labels, secondary_fill and secondary_names are kept for inspection.
 
 The files are <prefix>.primary.tsv and <prefix>.secondary.tsv: one 'id<TAB>lineage'
 line per row, no header, sorted by lineage and then by id. This is the format pltax
@@ -35,19 +40,30 @@ import logging
 
 import duckdb
 
-from miintax.constants import GENUS, LINEAGE_FIELDS, RANKS, TAGS
+from miintax.constants import (
+    GENUS,
+    LINEAGE_FIELDS,
+    RANKS,
+    SCIENTIFIC,
+    SPECIES,
+    SYNONYM,
+    TAGS,
+)
 from miintax.invariants import check_invariants, check_lines, enforce_invariants
 from miintax.lineage import (
     RANK_LIST,
     at_rank,
     bare_names,
+    base,
     conflicts,
     each_rank,
     format_gg2,
     lineage_struct,
     scrub_below,
+    suffix,
     taxon_value,
     unsuffixed,
+    written_genus,
 )
 from miintax.sql import identifier, literal, sample
 
@@ -83,9 +99,10 @@ def _filled(final, own):
     )
 
 
-def _any_rank_null(lin):
-    """SQL true when struct lin lacks any rank, as an all-NULL or NULL struct does."""
-    return " OR ".join(f"({lin})[{literal(rank)}] IS NULL" for rank in RANKS)
+def _any_rank_null(lin, ranks=RANKS):
+    """SQL true when struct lin lacks any of ranks, as an all-NULL or NULL struct
+    does."""
+    return " OR ".join(f"({lin})[{literal(rank)}] IS NULL" for rank in ranks)
 
 
 def _build_gtdb_labels(con):
@@ -208,10 +225,82 @@ def _build_secondary_fill(con):
     )
 
 
+def _name_secondary_species(con):
+    """Give each secondary_fill row's species a published name in its line's genus,
+    or none, creating secondary_names(id, written, line_genus, source, name): LTP's
+    binomial, the base name of the line's genus, where the name comes from, and the
+    name.
+
+    The source is the first that has one: 'LTP', the binomial itself where its genus
+    is the line's, GTDB's suffix aside; 'GTDB', the one species GTDB names in the
+    line's genus, suffix included, with the record's epithet and no epithet suffix, so
+    the tip and GTDB's genomes of that species carry one name; 'NCBI', a two-word name
+    in the line's genus of the NCBI taxa the record's name finds (ltp_name_taxa): its
+    scientific name, else a synonym, which miint reads as a species. Otherwise 'none':
+    nobody has published the species in that genus, and a binomial written there
+    would be coined, so the line goes. The species is still written with the line's
+    genus."""
+    genus, species = literal(GENUS), literal(SPECIES)
+    published = ", ".join(literal(c) for c in (SCIENTIFIC, SYNONYM))
+    con.execute(
+        f"""CREATE TABLE secondary_names AS
+        WITH lines AS (
+            SELECT f.id, l.lin[{species}] AS written, f.lin[{genus}] AS genus_label,
+                   {taxon_value("f.lin", GENUS)} AS line_genus,
+                   {written_genus("l.lin")} AS written_genus,
+                   split_part({base(f"l.lin[{species}]", SPECIES)}, ' ', 1) AS epithet
+            FROM secondary_fill f JOIN ltp_lineage l ON l.id = f.id
+            WHERE f.lin[{species}] IS NOT NULL
+        ),
+        gtdb AS (
+            SELECT l.id, min(g.lin[{species}]) AS name,
+                   count(DISTINCT g.lin[{species}]) AS n
+            FROM lines l
+            JOIN gtdb_lineage g
+              ON g.lin[{genus}] = l.genus_label
+             AND split_part({base(f"g.lin[{species}]", SPECIES)}, ' ', 1) = l.epithet
+             AND {suffix(f"g.lin[{species}]", SPECIES)} IS NULL
+            GROUP BY l.id
+        ),
+        ncbi AS (
+            SELECT l.id, n.name
+            FROM lines l
+            JOIN ltp_name_taxa t ON t.id = l.id
+            JOIN ncbi_names n ON n.taxid = t.taxid AND n.rank = {species}
+            WHERE n.name_class IN ({published})
+              AND len(string_split(n.name, ' ')) = 2
+              AND split_part(n.name, ' ', 1) = l.line_genus
+              AND gtdb_species_label(n.name) IS NOT NULL
+            QUALIFY row_number() OVER (
+                PARTITION BY l.id
+                ORDER BY n.name_class <> {literal(SCIENTIFIC)}, n.name
+            ) = 1
+        ),
+        named AS (
+            SELECT l.id, l.written, l.line_genus,
+                   CASE WHEN l.written_genus = l.line_genus THEN 'LTP'
+                        WHEN g.n = 1 THEN 'GTDB'
+                        WHEN c.name IS NOT NULL THEN 'NCBI'
+                        ELSE 'none' END AS source,
+                   g.name AS gtdb_name, c.name AS ncbi_name
+            FROM lines l LEFT JOIN gtdb g USING (id) LEFT JOIN ncbi c USING (id)
+        )
+        SELECT id, written, line_genus, source,
+               CASE source WHEN 'LTP' THEN written
+                           WHEN 'GTDB' THEN gtdb_name
+                           WHEN 'NCBI' THEN ncbi_name END AS name
+        FROM named"""
+    )
+    con.execute(
+        f"""UPDATE secondary_fill f SET lin = struct_update(f.lin, {SPECIES} := n.name)
+        FROM secondary_names n WHERE n.id = f.id AND n.source <> 'LTP'"""
+    )
+
+
 def build_outputs(con):
     """Create taxonomy_primary, taxonomy_secondary and provenance from ltp_assignment,
-    gtdb_lineage, ltp_lineage and tree, with gtdb_labels and secondary_fill; then
-    check them (check_outputs)."""
+    gtdb_lineage, ltp_lineage, ltp_name_taxa, ncbi_names and tree, with gtdb_labels,
+    secondary_fill and secondary_names; then check them (check_outputs)."""
     con.execute(
         f"""CREATE TABLE taxonomy_primary AS
         WITH records AS (
@@ -223,6 +312,7 @@ def build_outputs(con):
     )
     _build_gtdb_labels(con)
     _build_secondary_fill(con)
+    _name_secondary_species(con)
     con.execute(
         f"""CREATE TABLE taxonomy_secondary AS
         SELECT id, {_taxonomy("lin")} FROM secondary_fill
@@ -264,8 +354,9 @@ def _log_outputs(con):
     """Log the records in each taxonomy table, by source; the secondary lines anchored
     to a GTDB label, by the anchor's rank, most specific first; of the secondary lines
     whose genus GTDB has only in suffixed pieces, those that take the one piece their
-    lineage allows and those that keep LTP's plain name; and the lines left out of the
-    secondary file that would otherwise be written."""
+    lineage allows and those that keep LTP's plain name; the lines left out of the
+    secondary file that would otherwise be written; where the secondary lines'
+    species names come from; and the lines left out for want of one."""
     for source, n in con.execute(
         "SELECT source, count(*) FROM provenance GROUP BY source ORDER BY source"
     ).fetchall():
@@ -301,6 +392,27 @@ def _log_outputs(con):
         "taxonomy_secondary: lines left out, GTDB placing their LTP label "
         "elsewhere: %d",
         left_out,
+    )
+    names = dict(
+        con.execute(
+            """SELECT source, count(*) FROM secondary_names
+            WHERE id IN (SELECT id FROM taxonomy_secondary) GROUP BY source"""
+        ).fetchall()
+    )
+    for source in ("LTP", "NCBI", "GTDB"):
+        log.info(
+            "taxonomy_secondary: lines whose species is named from %s: %d",
+            source,
+            names.get(source, 0),
+        )
+    unnamed = con.execute(
+        f"""SELECT count(*) FROM secondary_names n JOIN secondary_fill f USING (id)
+        WHERE n.source = 'none' AND NOT f.left_out
+          AND NOT ({_any_rank_null("f.lin", RANKS[:-1])}) AND f.id IN ({_TIPS})"""
+    ).fetchone()[0]
+    log.info(
+        "taxonomy_secondary: lines left out, no name published in the line's genus: %d",
+        unnamed,
     )
 
 

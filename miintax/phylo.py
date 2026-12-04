@@ -5,9 +5,11 @@ Each LTP record in the tree has one nearest GTDB genome, found by miint's
 tree_nearest_tip: the nearest genome in the smallest clade around the record that holds
 any. At each rank, a record is a candidate if its label there is split by GTDB, some
 genome in the tree carries that label, and the record has neither an exact match at
-that rank nor a placement at a more specific one. A candidate is placed only if its
-nearest genome carries its label. It then takes that genome's lineage, cut below the
-rank. pltax searched only the genomes of split labels, and placed records in a piece
+that rank nor a placement at a more specific one; an exact match of the other form
+of its name, where LTP's binomial names another genus than its lineage, leaves the
+rank open, since the tree and one name together beat the other name alone. A
+candidate is placed only if its nearest genome carries its label. It then takes that
+genome's lineage, cut below the rank. pltax searched only the genomes of split labels, and placed records in a piece
 of their label even where the tree put them with another taxon.
 
 An NCBI synonym match counts as an exact match only at species. A species synonym names
@@ -19,20 +21,34 @@ the tree doesn't place the record. The ranks above it stay resolved.
 Whether a candidate is placed depends only on its own nearest genome, so the ranks
 need no loop: a record's candidacies stop at the most specific rank where it is placed.
 
+Then the checks. A genus matched by name, through a synonym or as the fallback from
+a species that doesn't match, rests on the name, not on the organism: where GTDB has
+moved the species, or split the genus, it is often wrong. Where the record's one
+nearest genome carries another genus, the tree contradicts it: the record takes the
+one of its candidate genera the genome carries, or else keeps only the ranks above
+genus it shares with that genome. Nothing takes the genome's genus from the tree
+alone. Where a name gives two GTDB species (its two forms), the tree chooses between
+them the same way. A nearest genome tied with others, or without a taxon at the rank,
+says nothing of it: an unambiguous match stands, and an ambiguous one keeps only the
+ranks its candidates share.
+
 Last, the consensus parent. A record of a genus GTDB splits, which its names and the
 tree leave above genus, belongs in one of the genus's pieces, whichever it is, so it
 takes the ranks all GTDB genomes of the genus share. Its lineage, if any, is extended
 to them where it agrees with them. A name match that conflicts with them is replaced,
 since it rests only on LTP's labels above the genus. A placement that conflicts
-stands: the tree is evidence about the record itself, and the consensus only about its
-genus.
+stands, as does a match the checks cut to the ranks it shares with the nearest
+genome: the tree is evidence about the record itself, and the consensus only about
+its genus.
 
 Reads gtdb_lineage(id, lin), ltp_lineage(id, lin), tree (read_newick's schema), and
-the exact pass's polyphyly, ltp_taxa and exact_assignment. Creates the views gtdb_tips,
-ltp_tips and phylo_label_tips, and the tables nearest_genome, gtdb_tip_taxa,
-phylo_candidates, phylo_assignment, genus_consensus, consensus_cases and
-name_assignment, which are kept for inspection. name_assignment is each LTP record's lineage from its names and the
-tree; the type-strain pass then decides the final lineage.
+the exact pass's polyphyly, ltp_taxa, exact_candidates and exact_assignment. Creates
+the views gtdb_tips, ltp_tips and phylo_label_tips, and the tables nearest_genome,
+gtdb_tip_taxa, phylo_candidates, phylo_assignment, genus_checks, species_checks,
+genus_consensus,
+consensus_cases and name_assignment, which are kept for inspection. name_assignment
+is each LTP record's lineage from its names and the tree; the type-strain pass then
+decides the final lineage.
 """
 
 import logging
@@ -106,6 +122,9 @@ def _build_candidates(con):
     # species doesn't resolve its own rank.
     exact_field = at_rank("t.rank", lambda r: f"(e.lin)[{literal(r)}]")
     weak_synonym = f"e.method = 'ncbi_synonym' AND e.rank = t.rank AND e.rank <> {literal(SPECIES)}"
+    # An exact match is of a taxon GTDB doesn't split, so one at the candidate's own
+    # rank is of the other form of the record's name.
+    other_form = "e.method = 'exact' AND e.rank = t.rank"
     con.execute(
         f"""CREATE TABLE phylo_candidates AS
         WITH labelled AS (
@@ -118,7 +137,7 @@ def _build_candidates(con):
             FROM ltp_taxa t
             JOIN labelled l ON l.rank = t.rank AND l.taxon = t.taxon
             LEFT JOIN exact_assignment e ON e.id = t.id
-            WHERE {exact_field} IS NULL OR ({weak_synonym})
+            WHERE {exact_field} IS NULL OR ({weak_synonym}) OR ({other_form})
         ),
         judged AS (
             SELECT o.rank, o.id, o.taxon, n.gtdb_id, x.taxon AS gtdb_taxon,
@@ -201,6 +220,119 @@ def _build_name_assignment(con):
     )
 
 
+def _check_names(con, rank):
+    """Check the name matches at rank (genus or species) of records in the tree
+    against each record's nearest genome, creating <rank>_checks(id, method, <rank>,
+    gtdb_id, nearest_<rank>, outcome, rank): the match's method and taxon before the
+    check, the nearest genome and its taxon there, the outcome, and the row's rank
+    after it. At genus every match is checked; at species only the ambiguous ones,
+    since a species name is tied to its type strain.
+
+    The outcomes:
+    - 'agrees': the match is unambiguous and the nearest genome carries its taxon;
+    - 'chosen': otherwise, exactly one of the record's candidate lineages at the rank,
+      by either method, has the nearest genome's taxon, and the row takes it, with its
+      method; n_alternatives counts the lineages the tree chose among;
+    - 'tied' or 'no <rank>': other genomes are as near, or the nearest genome has no
+      taxon at the rank, so the tree says nothing of it. An unambiguous match stands;
+      an ambiguous one keeps only the ranks all its candidates share;
+    - 'cut': otherwise; the row keeps only the ranks above the rank it shares with the
+      nearest genome.
+    A row left without a rank is unassigned: no lineage, method or n_alternatives.
+    A changed row has no matched genome. Records off the tree keep their match,
+    unchecked."""
+    table = f"{rank}_checks"
+    at = literal(rank)
+    above = RANKS[: RANKS.index(rank)]
+    deepest_shared = (
+        "CASE "
+        + " ".join(
+            f"WHEN lin[{literal(r)}] = nearest[{literal(r)}] THEN {literal(r)}"
+            for r in reversed(above)
+        )
+        + " END"
+    )
+    checked = "" if rank == GENUS else "AND a.n_alternatives > 1"
+    con.execute(
+        f"""CREATE TABLE {table} AS
+        WITH matches AS (
+            SELECT a.id, a.method, a.lin, a.n_alternatives, n.gtdb_id, n.n_tied,
+                   g.lin AS nearest
+            FROM name_assignment a
+            JOIN nearest_genome n ON n.id = a.id
+            JOIN gtdb_lineage g ON g.id = n.gtdb_id
+            WHERE a.rank = {at} AND a.method IN ('exact', 'ncbi_synonym') {checked}
+        ),
+        carried AS (
+            SELECT m.id, count(DISTINCT c.lin) AS n
+            FROM matches m
+            JOIN exact_candidates c
+              ON c.id = m.id AND c.rank = {at} AND c.lin[{at}] = m.nearest[{at}]
+            GROUP BY m.id
+        ),
+        candidates AS (
+            SELECT c.id, c.lin
+            FROM matches m
+            JOIN exact_candidates c
+              ON c.id = m.id AND c.rank = {at} AND c.method = m.method
+            WHERE m.n_alternatives > 1
+        ),
+        shared AS ({shared_rank("candidates", "id", above)}),
+        judged AS (
+            SELECT m.*, s.rank AS candidates_share,
+                   CASE WHEN m.n_tied > 1 THEN 'tied'
+                        WHEN m.nearest[{at}] IS NULL THEN {literal("no " + rank)}
+                        WHEN m.n_alternatives = 1
+                             AND m.lin[{at}] = m.nearest[{at}] THEN 'agrees'
+                        WHEN c.n = 1 THEN 'chosen'
+                        ELSE 'cut' END AS outcome
+            FROM matches m
+            LEFT JOIN carried c USING (id)
+            LEFT JOIN shared s USING (id)
+        )
+        SELECT id, method, lin[{at}] AS {rank}, gtdb_id,
+               nearest[{at}] AS nearest_{rank}, outcome,
+               CASE WHEN outcome = 'cut' THEN {deepest_shared}
+                    WHEN outcome IN ('tied', {literal("no " + rank)})
+                         AND n_alternatives > 1 THEN candidates_share
+                    ELSE {at} END AS rank
+        FROM judged"""
+    )
+    cut = at_rank("c.rank", lambda r: scrub_below("a.lin", r))
+    unassigned = "c.rank IS NULL"
+    con.execute(
+        f"""UPDATE name_assignment a
+        SET lin = coalesce(c.chosen, {cut}),
+            rank = c.rank,
+            method = CASE WHEN {unassigned} THEN NULL
+                          ELSE coalesce(c.chosen_method, a.method) END,
+            n_alternatives = CASE WHEN {unassigned} THEN NULL
+                                  ELSE coalesce(c.n, a.n_alternatives) END,
+            matched_gtdb_id = NULL
+        FROM (
+            SELECT k.id, k.rank, x.lin AS chosen, x.method AS chosen_method, x.n
+            FROM {table} k
+            LEFT JOIN (
+                SELECT k.id, any_value(c.lin) AS lin, min(c.method) AS method,
+                       any_value(t.n) AS n
+                FROM {table} k
+                JOIN exact_candidates c
+                  ON c.id = k.id AND c.rank = {at} AND c.lin[{at}] = k.nearest_{rank}
+                JOIN (SELECT id, count(DISTINCT lin) AS n FROM exact_candidates
+                      WHERE rank = {at} GROUP BY id) t ON t.id = k.id
+                WHERE k.outcome = 'chosen'
+                GROUP BY k.id
+            ) x ON x.id = k.id
+            WHERE k.outcome = 'chosen' OR k.rank IS DISTINCT FROM {at}
+        ) c
+        WHERE c.id = a.id"""
+    )
+    for method, outcome, n in con.execute(
+        f"SELECT method, outcome, count(*) FROM {table} GROUP BY ALL ORDER BY ALL"
+    ).fetchall():
+        log.info("polyphyletic pass: %s checks: %s: %s: %d", rank, method, outcome, n)
+
+
 def _build_genus_consensus(con):
     """genus_consensus(genus, rank, lin): for each GTDB genus base name, the most
     specific rank above genus at which all GTDB genomes with that base name, in every
@@ -228,8 +360,10 @@ def _build_genus_consensus(con):
 def _build_consensus_cases(con):
     """consensus_cases(id, rank, lin, outcome): each name_assignment row without a
     genus whose LTP genus GTDB splits, its genus's consensus rank and lineage, and what
-    the consensus does to it: 'extended', 'replaced', 'placement kept', or NULL where
-    the row agrees with the consensus and goes as deep."""
+    the consensus does to it: 'extended', 'replaced', 'placement kept', 'cut kept', or
+    NULL where the row agrees with the consensus and goes as deep. A placement, and a
+    name match the checks cut to the ranks it shares with the nearest genome, rest on
+    the tree, so a consensus that conflicts with them doesn't replace them."""
     conflict = conflicts("a.lin", "c.lin")
     genus = taxon_value("l.lin", GENUS)
     deeper = (
@@ -241,6 +375,10 @@ def _build_consensus_cases(con):
         SELECT a.id, c.rank, c.lin,
                CASE WHEN ({conflict}) AND a.method = 'phylogenetic'
                     THEN 'placement kept'
+                    WHEN ({conflict}) AND a.id IN (
+                        SELECT id FROM genus_checks WHERE outcome = 'cut'
+                        UNION SELECT id FROM species_checks WHERE outcome = 'cut')
+                    THEN 'cut kept'
                     WHEN ({conflict}) THEN 'replaced'
                     WHEN {deeper} THEN 'extended' END AS outcome
         FROM name_assignment a
@@ -309,7 +447,8 @@ def _log_pass(con, seconds):
 
 def phylo_pass(con):
     """Place LTP records in the pieces of their split labels where the tree agrees,
-    give the records of split genera left above genus their genus's consensus parent,
+    cut the genera matched by name that the tree contradicts, give the records of
+    split genera left above genus their genus's consensus parent,
     and create name_assignment, every record's lineage from its names and the tree,
     with the tables listed in the module docstring."""
     start = time.perf_counter()
@@ -318,6 +457,8 @@ def phylo_pass(con):
     _build_candidates(con)
     _build_assignment(con)
     _build_name_assignment(con)
+    _check_names(con, GENUS)
+    _check_names(con, SPECIES)
     _build_genus_consensus(con)
     _build_consensus_cases(con)
     _apply_consensus(con)

@@ -8,17 +8,12 @@ same records in miint's lineage columns, and provenance says how each record got
 lineage.
 """
 
-import importlib.metadata
 import logging
 
 import pytest
-from input_files import BUILD_PRIMARY, BUILD_SECONDARY, write_build_inputs
 from pass_inputs import PLTAX_GTDB, PLTAX_LTP, PLTAX_TREE, lin, run_all_passes
 
-import miintax.pipeline
 from miintax.output import build_outputs, read_outputs, write_outputs, write_tsv
-from miintax.pipeline import build
-from miintax.sources import load_gtdb, load_ltp
 
 # pltax's records after both passes on its tree, with GD nearest LC: LA and LB match
 # exactly at species, LC is placed in gC sC_B, LD matches at genus and LE at order.
@@ -652,162 +647,190 @@ def test_a_malformed_lineage_raises_naming_the_id(con, tmp_path):
         read_outputs(con, str(tmp_path / "out"), "lines")
 
 
-# --- build -----------------------------------------------------------------------------
+# --- the secondary file's species names ------------------------------------------------
 
-STAGES = {
-    "gtdb_raw",
-    "gtdb_lineage",
-    "ltp_raw",
-    "ltp_lineage",
-    "ncbi_names",
-    "ltp_corrections",
-    "build_info",
-    "tree",
-    "polyphyly",
-    "exact_assignment",
-    "nearest_genome",
-    "phylo_assignment",
-    "name_assignment",
-    "type_strain_genomes",
-    "type_strain_assignment",
-    "ltp_assignment",
-    "taxonomy_primary",
-    "taxonomy_secondary",
-    "provenance",
-}
+# L1's type genomes, T1 and T2, are both in gB but in different species, so its type
+# strain gives it gB, and the secondary file fills its species from LTP's gA sN: a
+# binomial in another genus than the line's.
+NAMES_GTDB = [
+    ("T1", "dA;pA;cA;oA;fA;gB;gB sX"),
+    ("T2", "dA;pA;cA;oA;fA;gB;gB sY"),
+]
+NAMES_TYPES = {"T1": (1, "type strain of species"), "T2": (1, "type strain of species")}
+NAMES_TREE = "((L1:0.1,T1:0.1):0.1,(T2:0.2,T3:0.5):0.1)root;"
+NAMED = (1, "gA sN", "scientific name", "species")
+OTHER = ("T3", "dA;pA;cQ;oQ;fQ;gQ;gQ sQ")
 
 
-def tables_of(con):
-    rows = con.execute("SELECT table_name FROM duckdb_tables()").fetchall()
-    return {row[0] for row in rows}
+def names_written(con):
+    """secondary_names as {id: (written, line_genus, source, name)}."""
+    rows = con.execute(
+        "SELECT id, written, line_genus, source, name FROM secondary_names"
+    ).fetchall()
+    return {row[0]: tuple(row[1:]) for row in rows}
 
 
-def test_build_runs_every_stage_from_the_input_files(con, tmp_path):
-    """build() reads GTDB's files, LTP's csv, a taxdump and the tree, runs both
-    passes and creates the outputs, keeping every stage's table for inspection."""
-    build(con, **write_build_inputs(tmp_path))
-    assert STAGES <= tables_of(con)
-    write_outputs(con, str(tmp_path / "out"))
-    assert (tmp_path / "out.primary.tsv").read_bytes() == BUILD_PRIMARY.encode()
-    assert (tmp_path / "out.secondary.tsv").read_bytes() == BUILD_SECONDARY.encode()
-
-
-def test_every_lineage_of_a_build_is_miints_shared_schema(con, tmp_path):
-    """Every stage's lin has the type miint's parse_lineage returns, so lineages pass
-    between miintax and miint, and on to tax2tree, unchanged."""
-    build(con, **write_build_inputs(tmp_path))
-    shared = con.execute("SELECT typeof(parse_lineage('d__A'))").fetchone()[0]
-    types = dict(
-        con.execute(
-            "SELECT table_name, data_type FROM duckdb_columns() "
-            "WHERE column_name = 'lin'"
-        ).fetchall()
-    )
-    assert {"gtdb_lineage", "ltp_lineage", "ltp_assignment"} <= set(types)
-    assert {table: t for table, t in types.items() if t != shared} == {}
-
-
-def test_a_build_records_the_versions_it_ran_with(con, tmp_path):
-    """build_info names the miintax, DuckDB and miint a build ran with, so an output
-    can be traced to them: a miint with other label rules could give other
-    lineages."""
-    build(con, **write_build_inputs(tmp_path))
-    duckdb_version, miint = con.execute(
-        "SELECT library_version, extension_version "
-        "FROM pragma_version(), duckdb_extensions() WHERE extension_name = 'miint'"
-    ).fetchone()
-    assert dict(con.execute("SELECT item, version FROM build_info").fetchall()) == {
-        "miintax": importlib.metadata.version("miintax"),
-        "duckdb": duckdb_version,
-        "miint": miint,
+def test_the_secondary_writes_ltps_binomial_in_its_own_genus(outputs):
+    """A secondary line's species is LTP's binomial where its genus is the line's,
+    a GTDB suffix aside: LD's gC sD and LE's gX sX. secondary_names says so."""
+    assert names_written(outputs) == {
+        "LD": ("gC sD", "gC", "LTP", "gC sD"),
+        "LE": ("gX sX", "gX", "LTP", "gX sX"),
     }
 
 
-def test_build_checks_miintax_corrections_by_default(con, tmp_path):
-    """Without a corrections file, build() checks miintax's own against LTP. None of
-    their records is in the tiny build's LTP, so none applies."""
-    build(con, **write_build_inputs(tmp_path))
-    got = con.execute(
-        "SELECT outcome, count(*) FROM ltp_corrections GROUP BY outcome"
-    ).fetchall()
-    assert got == [("not in input", 28)]
-
-
-def test_build_applies_a_given_corrections_file(con, tmp_path):
-    """A corrections file given to build() is applied in place of miintax's own. Here
-    AB000002, Bacillus novus, is corrected to Bacillus subtilis, which GTDB confirms, so
-    it matches the genome's species and needs no secondary line."""
-    path = tmp_path / "corrections.ndjson"
-    path.write_text(
-        '{"accession": "AB000002", "kind": "spelling", "original": "Bacillus novus", '
-        '"corrected": "Bacillus subtilis", "ncbi_taxid": 1423, "evidence": "a test"}\n'
-    )
-    build(con, **write_build_inputs(tmp_path), ltp_corrections=str(path))
-    assert con.execute("SELECT count(*) FROM ltp_corrections").fetchone()[0] == 1
-    write_outputs(con, str(tmp_path / "out"))
-    primary = (tmp_path / "out.primary.tsv").read_text()
-    assert (
-        "AB000002\td__Bacteria; p__Bacillota; c__Bacilli; o__Bacillales; "
-        "f__Bacillaceae; g__Bacillus; s__Bacillus subtilis\n"
-    ) in primary
-    assert (tmp_path / "out.secondary.tsv").read_text() == ""
-
-
-def test_a_genome_with_only_a_domain_is_neither_written_nor_searched(con, tmp_path):
-    """The tiny build's G000000004 has only a domain: it would tell tax2tree nothing,
-    and it has no label for an LTP record's name to agree with. So it gets no primary
-    line, and though it is AB000002's sister in the tree, AB000002's nearest genome is
-    G000000003, in the next clade out."""
-    build(con, **write_build_inputs(tmp_path))
-    ids = {row[0] for row in con.execute("SELECT id FROM taxonomy_primary").fetchall()}
-    assert ids == {"AB000001", "AB000002", "G000000001", "G000000003"}
-    nearest = con.execute(
-        "SELECT gtdb_id FROM nearest_genome WHERE id = 'AB000002'"
-    ).fetchone()[0]
-    assert nearest == "G000000003"
-
-
-def test_build_reads_releases_through_the_shortcuts(con, tmp_path, monkeypatch):
-    """A GTDB or LTP release goes to its release shortcut, with the cache directory."""
-    inputs = write_build_inputs(tmp_path)
-    calls = []
-
-    def gtdb_release(con, release, cache_dir=None):
-        calls.append(("gtdb", release, cache_dir))
-        load_gtdb(con, inputs["gtdb_metadata"])
-
-    def ltp_release(con, release, cache_dir=None):
-        calls.append(("ltp", release, cache_dir))
-        load_ltp(con, inputs["ltp"])
-
-    monkeypatch.setattr(miintax.pipeline, "load_gtdb_release", gtdb_release)
-    monkeypatch.setattr(miintax.pipeline, "load_ltp_release", ltp_release)
-    cache = str(tmp_path / "cache")
-    build(
+@pytest.mark.parametrize(
+    "ncbi, gtdb, line, named",
+    [
+        # NCBI has a name of the record's taxon in the line's genus.
+        (
+            [NAMED, (1, "gB sN", "synonym", "species")],
+            [OTHER],
+            "g__gB; s__gB sN",
+            ("NCBI", "gB sN"),
+        ),
+        # Its scientific name comes first: the record links through a synonym, and
+        # NCBI's current name corrects the epithet's ending (Sejongia antarctica,
+        # Chryseobacterium antarcticum).
+        (
+            [
+                (1, "gA sN", "synonym", "species"),
+                (1, "gB sNum", "scientific name", "species"),
+                (1, "gB sN", "synonym", "species"),
+            ],
+            [OTHER],
+            "g__gB; s__gB sNum",
+            ("NCBI", "gB sNum"),
+        ),
+        # NCBI has none, but GTDB names a species in the line's genus with the
+        # record's epithet.
+        (
+            [NAMED],
+            [("T3", "dA;pA;cA;oA;fA;gB;gB sN")],
+            "g__gB; s__gB sN",
+            ("GTDB", "gB sN"),
+        ),
+        # GTDB's species carries a suffix: a piece of a species the record may not be
+        # in, so it isn't a name for it.
+        ([NAMED], [("T3", "dA;pA;cA;oA;fA;gB;gB sN_A")], None, ("none", None)),
+        # Nobody published a name for the record in the line's genus.
+        ([NAMED], [OTHER], None, ("none", None)),
+    ],
+    ids=["NCBI", "NCBI's scientific name", "GTDB", "GTDB with a suffix", "none"],
+)
+def test_a_secondary_species_is_a_published_name_or_none(
+    con, tmp_path, ncbi, gtdb, line, named
+):
+    """A secondary line's species is a published name in the line's genus: LTP's
+    binomial, else the species GTDB names there with the record's epithet, else a name
+    NCBI has for the record's taxon there (its scientific name first). With none, the
+    record has no secondary line: writing gB sN would coin a binomial, as writing
+    LTP's epithet under the line's genus coined Enterobacter adecarboxylata for
+    Leclercia adecarboxylata."""
+    run_all_passes(
         con,
-        tree=inputs["tree"],
-        gtdb_release="232",
-        ltp_release="LTP_10_2024",
-        taxdump=inputs["taxdump"],
-        cache_dir=cache,
+        tmp_path,
+        NAMES_TREE,
+        [*NAMES_GTDB, *gtdb],
+        [("L1", "dA;pA;cA;oA;fA;gA;gA sN")],
+        ncbi,
+        NAMES_TYPES,
     )
-    assert calls == [("gtdb", "232", cache), ("ltp", "LTP_10_2024", cache)]
-    assert STAGES <= tables_of(con)
+    build_outputs(con)
+    above = "d__dA; p__pA; c__cA; o__oA; f__fA; "
+    assert lineages(con, "taxonomy_primary")["L1"] == f"{above}g__gB; s__"
+    expected = {} if line is None else {"L1": above + line}
+    assert lineages(con, "taxonomy_secondary") == expected
+    assert names_written(con) == {"L1": ("gA sN", "gB", *named)}
 
 
 @pytest.mark.parametrize(
-    "change, message",
-    [
-        ({"gtdb_metadata": ()}, "exactly one of gtdb_metadata and gtdb_release"),
-        ({"gtdb_release": "232"}, "exactly one of gtdb_metadata and gtdb_release"),
-        ({"ltp": None}, "exactly one of ltp and ltp_release"),
-        ({"ltp_release": "LTP_10_2024"}, "exactly one of ltp and ltp_release"),
-    ],
+    "name_class",
+    ["includes", "in-part", "misspelling", "equivalent name"],
 )
-def test_build_needs_one_source_of_each(con, tmp_path, change, message):
-    """GTDB comes from files or a release, and LTP from a file or a release: exactly
-    one of each. Anything else raises before any input is read."""
-    inputs = write_build_inputs(tmp_path) | change
-    with pytest.raises(ValueError, match=message):
-        build(con, **inputs)
-    assert "gtdb_raw" not in tables_of(con)
+def test_a_secondary_species_takes_only_ncbis_published_names(
+    con, tmp_path, name_class
+):
+    """NCBI's names of a taxon include names of the taxa it includes, names it has
+    only in part, misspellings and variant spellings. None is a published name for
+    the record, so none is written, and L1, with no other name in gB, has no
+    secondary line."""
+    ncbi = [NAMED, (1, "gB sM", name_class, "species")]
+    run_all_passes(
+        con,
+        tmp_path,
+        NAMES_TREE,
+        [*NAMES_GTDB, OTHER],
+        [("L1", "dA;pA;cA;oA;fA;gA;gA sN")],
+        ncbi,
+        NAMES_TYPES,
+    )
+    build_outputs(con)
+    assert lineages(con, "taxonomy_secondary") == {}
+    assert names_written(con) == {"L1": ("gA sN", "gB", "none", None)}
+
+
+def test_a_secondary_species_takes_no_name_miint_cannot_read(con, tmp_path):
+    """NCBI's synonym gB baér is in the line's genus, but miint can't read it as a
+    species name, so it would be written as a bare s__: it isn't taken."""
+    ncbi = [NAMED, (1, "gB baér", "synonym", "species")]
+    run_all_passes(
+        con,
+        tmp_path,
+        NAMES_TREE,
+        [*NAMES_GTDB, OTHER],
+        [("L1", "dA;pA;cA;oA;fA;gA;gA sN")],
+        ncbi,
+        NAMES_TYPES,
+    )
+    build_outputs(con)
+    assert lineages(con, "taxonomy_secondary") == {}
+    assert names_written(con) == {"L1": ("gA sN", "gB", "none", None)}
+
+
+def test_a_gtdb_species_names_a_line_only_in_its_own_genus(con, tmp_path):
+    """L1's type genomes put it in gB_A, one piece of gB. GTDB names gB_C sN, in
+    another piece: writing gB_A sN would put the epithet in a piece GTDB doesn't, so
+    L1 has no secondary line."""
+    gtdb = [
+        ("T1", "dA;pA;cA;oA;fA;gB_A;gB_A sX"),
+        ("T2", "dA;pA;cA;oA;fA;gB_A;gB_A sY"),
+        ("T3", "dA;pA;cA;oA;fA;gB_C;gB_C sN"),
+    ]
+    run_all_passes(
+        con,
+        tmp_path,
+        NAMES_TREE,
+        gtdb,
+        [("L1", "dA;pA;cA;oA;fA;gA;gA sN")],
+        [NAMED],
+        NAMES_TYPES,
+    )
+    build_outputs(con)
+    above = "d__dA; p__pA; c__cA; o__oA; f__fA; "
+    assert lineages(con, "taxonomy_primary")["L1"] == f"{above}g__gB_A; s__"
+    assert lineages(con, "taxonomy_secondary") == {}
+    assert names_written(con) == {"L1": ("gA sN", "gB", "none", None)}
+
+
+def test_gtdbs_species_in_the_lines_genus_comes_before_ncbis_name(con, tmp_path):
+    """GTDB names gB sN, in L1's line's genus, and NCBI's scientific name for L1's
+    taxon is gB sNum. The line keeps GTDB's species, so its tip and GTDB's genomes of
+    that species carry one name."""
+    ncbi = [
+        (1, "gA sN", "synonym", "species"),
+        (1, "gB sNum", "scientific name", "species"),
+    ]
+    run_all_passes(
+        con,
+        tmp_path,
+        NAMES_TREE,
+        [*NAMES_GTDB, ("T3", "dA;pA;cA;oA;fA;gB;gB sN")],
+        [("L1", "dA;pA;cA;oA;fA;gA;gA sN")],
+        ncbi,
+        NAMES_TYPES,
+    )
+    build_outputs(con)
+    above = "d__dA; p__pA; c__cA; o__oA; f__fA; "
+    assert lineages(con, "taxonomy_secondary") == {"L1": f"{above}g__gB; s__gB sN"}
+    assert names_written(con) == {"L1": ("gA sN", "gB", "GTDB", "gB sN")}

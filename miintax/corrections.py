@@ -19,6 +19,11 @@ Each correction has one outcome:
 The evidence: a spelling fix's corrected name is NCBI's scientific name for its taxid,
 or a species in GTDB; a renaming's is both; a lineage fix only removes empty ranks
 and ranks repeating the one before them.
+
+follow_current_names then gives a record whose binomial names another genus than its
+lineage the binomial's genus, where the binomial is NCBI's scientific name and the
+epithet under the lineage's genus isn't, and records both forms of such names in
+ltp_name_forms.
 """
 
 import logging
@@ -26,8 +31,16 @@ from importlib.resources import files
 
 import duckdb
 
-from miintax.constants import GENUS, RANKS, SPECIES
-from miintax.lineage import field, taxon_value, trim
+from miintax.constants import GENUS, RANKS, SCIENTIFIC, SPECIES
+from miintax.lineage import (
+    field,
+    lineage_struct,
+    scrub_below,
+    taxon_value,
+    trim,
+    written_genus,
+    written_species,
+)
 from miintax.sources import build_ltp_lineage, ltp_records
 from miintax.sql import literal
 
@@ -201,7 +214,7 @@ def _judge(con):
             SELECT c.*,
                 CASE WHEN c.kind <> 'lineage' THEN EXISTS (
                     SELECT 1 FROM ncbi_names n
-                    WHERE n.taxid = c.ncbi_taxid AND n.name_class = 'scientific name'
+                    WHERE n.taxid = c.ncbi_taxid AND n.name_class = {literal(SCIENTIFIC)}
                       AND n.name = c.corrected) END AS ncbi,
                 CASE WHEN c.kind <> 'lineage' THEN EXISTS (
                     SELECT 1 FROM gtdb_species g WHERE g.name = {corrected_species})
@@ -328,3 +341,93 @@ def correct_ltp(con, path=LTP_CORRECTIONS):
     )
     for outcome in OUTCOMES:
         log.info("ltp_corrections: %s: %d", outcome, counts.get(outcome, 0))
+
+
+def follow_current_names(con):
+    """Give each LTP record whose binomial names another genus than its lineage the
+    genus of its current name, where LTP supplies it.
+
+    LTP gives such a name two forms: the binomial as written, and its epithet under
+    the lineage's genus. Neither is always the current one. Where NCBI's scientific
+    name is the binomial as written and not the lineage's form, the lineage's genus is
+    stale or misspelled, and ltp_lineage's lin takes the binomial's genus, with the
+    ranks above it of LTP's other records of that genus where they all agree, as a
+    renaming does; LTP's lineage string is kept. Otherwise the lineage's form is current, and nothing
+    changes.
+
+    Needs ltp_lineage and ncbi_names. Creates ltp_name_forms(id, form, name, genus,
+    ncbi_status, current): for each record with two forms, each form ('written' or
+    'lineage'), the species as matched (the genus's base name and the epithet's first
+    word), its genus's base name, NCBI's status of it ('scientific name', 'other name'
+    or 'unknown') and whether it is the current one. The passes match, link and name
+    a record by both forms."""
+    con.execute(
+        f"""CREATE TABLE ltp_name_forms AS
+        WITH forms AS (
+            SELECT id, 'written' AS form, {written_species("lin")} AS name,
+                   {written_genus("lin")} AS genus
+            FROM ltp_lineage
+            UNION ALL
+            SELECT id, 'lineage', {taxon_value("lin", SPECIES)},
+                   {taxon_value("lin", GENUS)}
+            FROM ltp_lineage
+        ),
+        two AS (
+            SELECT * FROM forms
+            WHERE id IN (SELECT id FROM forms GROUP BY id
+                         HAVING count(DISTINCT name) = 2)
+        ),
+        known AS (
+            SELECT name, bool_or(name_class = {literal(SCIENTIFIC)}) AS scientific
+            FROM ncbi_names
+            WHERE rank = {literal(SPECIES)} AND name IN (SELECT name FROM two)
+            GROUP BY name
+        ),
+        judged AS (
+            SELECT t.*,
+                   CASE WHEN k.scientific THEN {literal(SCIENTIFIC)}
+                        WHEN k.name IS NOT NULL THEN 'other name'
+                        ELSE 'unknown' END AS ncbi_status
+            FROM two t LEFT JOIN known k USING (name)
+        )
+        SELECT id, form, name, genus, ncbi_status,
+               (form = 'written') = (
+                   bool_or(form = 'written' AND ncbi_status = {literal(SCIENTIFIC)})
+                       OVER (PARTITION BY id)
+                   AND NOT bool_or(form = 'lineage'
+                                   AND ncbi_status = {literal(SCIENTIFIC)})
+                       OVER (PARTITION BY id)
+               ) AS current
+        FROM judged"""
+    )
+    # The genus's ranks above it come from LTP's other records of the genus where they
+    # all agree, as for a renaming; otherwise the record keeps its own.
+    above = scrub_below("lin", RANKS[RANKS.index(GENUS) - 1])
+    placed = "coalesce(c.above, l.lin)"
+    lineage = {r: f"{placed}[{literal(r)}]" for r in RANKS[: RANKS.index(GENUS)]}
+    lineage |= {GENUS: "c.genus", SPECIES: f"l.lin[{literal(SPECIES)}]"}
+    con.execute(
+        f"""UPDATE ltp_lineage l
+        SET lin = {lineage_struct(lineage)}
+        FROM (
+            SELECT f.id, f.genus, p.above
+            FROM ltp_name_forms f
+            LEFT JOIN (
+                SELECT {taxon_value("lin", GENUS)} AS genus,
+                       any_value({above}) AS above
+                FROM ltp_lineage
+                GROUP BY 1
+                HAVING count(DISTINCT {above}) = 1
+            ) p USING (genus)
+            WHERE f.form = 'written' AND f.current
+        ) c
+        WHERE c.id = l.id"""
+    )
+    forms, followed = con.execute(
+        "SELECT count(DISTINCT id), count(*) FILTER (form = 'written' AND current) "
+        "FROM ltp_name_forms"
+    ).fetchone()
+    log.info("ltp_name_forms: %d LTP records whose name has two forms", forms)
+    log.info(
+        "ltp_name_forms: lineage genus follows the binomial as written: %d", followed
+    )

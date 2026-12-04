@@ -4,10 +4,12 @@ lineage for that genome, over the lineage its names and the tree give it.
 LTP records are type strains, and GTDB classifies genomes, so where GTDB has a genome of
 a record's type strain, its lineage for that genome is the answer by definition.
 
-The link: the record's binomial is looked up among NCBI's species names. A binomial
-that is a scientific name links only through scientific names, since an old synonym of
-another species would bring in that species' type strain; any other binomial links
-through every name class. The taxids found are the ncbi_species_taxid of the record's
+The link: the record's binomial is looked up among NCBI's species names. Where its name
+has two forms (ltp_name_forms), the binomial as written and its epithet under the
+lineage's genus, the first form NCBI knows is used: a scientific name first, then the
+form as written. A binomial that is a scientific name links only through scientific
+names, since an old synonym of another species would bring in that species' type
+strain; any other binomial links through every name class. The taxids found are the ncbi_species_taxid of the record's
 type genomes: GTDB genomes designated 'type strain of species'. Genomes designated the
 type strain of a subspecies or of a heterotypic synonym are other strains, so they
 don't count.
@@ -29,15 +31,16 @@ Two exceptions keep the name-and-tree lineage:
 Otherwise the tree is only a check: the most general rank where the nearest genome
 conflicts with the type strain is recorded.
 
-Reads ltp_lineage(id, lin), ncbi_names, gtdb_lineage (with its ncbi_species_taxid and
-gtdb_type_designation_ncbi_taxa), and the polyphyletic pass's name_assignment and
-nearest_genome. Creates type_strain_genomes, type_strain_assignment and
-ltp_assignment, every record's final lineage.
+Reads ltp_lineage(id, lin), ltp_name_forms, ncbi_names, gtdb_lineage (with its
+ncbi_species_taxid and gtdb_type_designation_ncbi_taxa), and the polyphyletic pass's
+name_assignment and nearest_genome. Creates ltp_name_taxa (each record's NCBI taxa,
+which the secondary file's names also use), type_strain_genomes,
+type_strain_assignment and ltp_assignment, every record's final lineage.
 """
 
 import logging
 
-from miintax.constants import RANKS, SPECIES
+from miintax.constants import RANKS, SCIENTIFIC, SPECIES
 from miintax.lineage import (
     RANK_LIST,
     at_rank,
@@ -51,32 +54,57 @@ from miintax.sql import identifier, literal
 log = logging.getLogger(__name__)
 
 TYPE_STRAIN = "type strain of species"
-SCIENTIFIC = "scientific name"
 # The ranks where a nearest genome agreeing with the name overrules the type genomes.
 _OVERRULED = RANKS[: RANKS.index("order") + 1]
 
 
+def _name_taxa(con):
+    """ltp_name_taxa(id, name, taxid, name_class): each LTP record's NCBI species
+    taxa, the form of its name that finds them, and the class of the name.
+
+    A name with two forms (ltp_name_forms) is looked up by the first one NCBI knows:
+    a scientific name first, then the binomial as written. Within that form, a
+    scientific name finds taxa only through scientific names, since an old synonym of
+    another species would bring in that species."""
+    con.execute(
+        f"""CREATE TABLE ltp_name_taxa AS
+        WITH forms AS (
+            SELECT id, name, form = 'written' AS written FROM ltp_name_forms
+            UNION ALL
+            SELECT id, {taxon_value("lin", SPECIES)}, true FROM ltp_lineage
+            WHERE id NOT IN (SELECT id FROM ltp_name_forms)
+        ),
+        named AS (
+            SELECT DISTINCT f.id, f.name, f.written, n.taxid, n.name_class
+            FROM forms f
+            JOIN ncbi_names n ON n.name = f.name AND n.rank = {literal(SPECIES)}
+        ),
+        chosen AS (
+            SELECT id, name FROM named GROUP BY id, name, written
+            QUALIFY row_number() OVER (
+                PARTITION BY id
+                ORDER BY bool_or(name_class = {literal(SCIENTIFIC)}) DESC, written DESC
+            ) = 1
+        ),
+        found AS (
+            SELECT k.* FROM named k JOIN chosen c USING (id, name)
+        )
+        SELECT k.id, k.name, k.taxid, k.name_class
+        FROM found k
+        WHERE k.name_class = {literal(SCIENTIFIC)}
+           OR NOT EXISTS (SELECT 1 FROM found s
+                          WHERE s.id = k.id AND s.name_class = {literal(SCIENTIFIC)})"""
+    )
+
+
 def _link(con):
-    """type_strain_genomes(id, gtdb_id, taxid, name_class): each LTP record's type
-    genomes, the NCBI species taxid that links them, and the class of the name it was
-    linked through."""
+    """type_strain_genomes(id, gtdb_id, taxid, name_class, name): each LTP record's
+    type genomes, the NCBI species taxid that links them, and the class and form of
+    the name it was linked through."""
     con.execute(
         f"""CREATE TABLE type_strain_genomes AS
-        WITH named AS (
-            SELECT DISTINCT l.id, n.taxid, n.name_class
-            FROM ltp_lineage l
-            JOIN ncbi_names n
-              ON n.name = {taxon_value("l.lin", SPECIES)}
-             AND n.rank = {literal(SPECIES)}
-        ),
-        linked AS (
-            SELECT * FROM named k
-            WHERE k.name_class = {literal(SCIENTIFIC)}
-               OR NOT EXISTS (SELECT 1 FROM named s
-                              WHERE s.id = k.id AND s.name_class = {literal(SCIENTIFIC)})
-        )
-        SELECT k.id, g.id AS gtdb_id, k.taxid, k.name_class
-        FROM linked k
+        SELECT k.id, g.id AS gtdb_id, k.taxid, k.name_class, k.name
+        FROM ltp_name_taxa k
         JOIN gtdb_lineage g ON g.ncbi_species_taxid = k.taxid
         WHERE g.gtdb_type_designation_ncbi_taxa = {literal(TYPE_STRAIN)}"""
     )
@@ -213,6 +241,7 @@ def type_strain_pass(con):
     """Give each LTP record with a type genome in GTDB its type strain's lineage, as
     the module docstring says, and create ltp_assignment, every record's final
     lineage."""
+    _name_taxa(con)
     _link(con)
     _judge(con)
     _build_ltp_assignment(con)

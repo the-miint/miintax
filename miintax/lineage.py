@@ -6,8 +6,9 @@ species the binomial 'Pseudomonas_E fluorescens_B'. strain is always NULL here. 
 comparison needs a name's base or its GTDB suffix, miint's gtdb_label and
 gtdb_species_label split it.
 
-A species is written, matched and keyed with the genus of its lineage, not the genus
-written in the species: LTP's species sometimes name another genus.
+A species is written and keyed with the genus of its lineage, not the genus written in
+the species: LTP's species sometimes name another genus. written_species gives the
+other form, the binomial as written, which the passes also match.
 
 The expression functions take SQL text and return SQL text. The table functions run
 one statement on a connection and create their target table. unreadable and
@@ -257,6 +258,20 @@ def taxon_value(lin, rank):
         return base(_get(lin, rank), rank)
     first = f"split_part({base(_get(lin, SPECIES), SPECIES)}, ' ', 1)"
     return f"{base(_get(lin, GENUS), GENUS)} || ' ' || {first}"
+
+
+def written_genus(lin):
+    """The base name of the genus written in struct lin's binomial, which may not be
+    its lineage's genus."""
+    return f"{_split(_get(lin, SPECIES), SPECIES)}['genus_base']"
+
+
+def written_species(lin):
+    """The species of struct lin as its binomial is written: the binomial's own genus
+    base name and the first word of the epithet. taxon_value keys it with the
+    lineage's genus instead."""
+    first = f"split_part({base(_get(lin, SPECIES), SPECIES)}, ' ', 1)"
+    return f"{written_genus(lin)} || ' ' || {first}"
 
 
 def scrub_below(lin, rank):

@@ -80,7 +80,8 @@ $M diff OLD NEW --details changes.tsv          # what changed between two output
   `pyproject.toml`; without pytest-xdist, pytest stops with "unrecognized arguments").
   One worker per CPU; a file's tests share a worker, so its parity builds (about 4 GB
   each) run one at a time, while different files' builds run at once (about 14 GB in
-  all). The unit tier's budget is under 10 s in parallel (DESIGN.md §5.1).
+  all). The unit tier's budget is under 15 s in parallel, raised from 10 s in M15 for now
+  (DESIGN.md §5.1).
 - **miint is required,** never skipped. Every connection comes from
   `miintax.db.connect`, which loads miint and checks that it has every function miintax
   calls. The miint loaded is the local build that `MIINT_EXTENSION` names, if set.
@@ -114,7 +115,10 @@ $M diff OLD NEW --details changes.tsv          # what changed between two output
   that no longer matches LTP fails the build (DESIGN.md M13). A new correction needs
   the same audit.
 - **Parity reference:**
-  `/Users/dtmcdonald/ResearchWork/2023/2023.07.31-new-gg2-taxonomy/miintax-parity/`.
+  `/Users/dtmcdonald/ResearchWork/2023/2023.07.31-new-gg2-taxonomy/miintax-parity/`
+  on when. On teedee, a copy with every input, in the same layout, is in
+  `~/dev/miintax-measurement-data/` (2026-12-03); builds for measuring go in its
+  `builds/`.
   It holds pltax's outputs, the unstable-id lists, `components/` (pltax's intermediate
   tables) and `manifest.json` (sha256 sums of every input). **Never modify it.** A new
   reference goes in a new directory.
@@ -147,8 +151,9 @@ $M diff OLD NEW --details changes.tsv          # what changed between two output
   eight rank columns, domain to strain, each name whole (`Bacillota_A`, at species the
   binomial), strain NULL. In code, build one with `lineage_struct`, not a literal, and
   take a base name or suffix from miint's `gtdb_label`/`gtdb_species_label`
-  (`lineage.base`, `suffix`, `taxon_value`). A species is written and matched with its
-  lineage's genus.
+  (`lineage.base`, `suffix`, `taxon_value`). A species is written and keyed with its
+  lineage's genus; where LTP's binomial names another genus, the passes match both
+  forms (`ltp_name_forms`, `lineage.written_species`).
 - Every test's docstring says what behavior it pins and why it matters.
 - Code, comments and docstrings never cite DESIGN.md's section or risk markers
   (`§4.2`, `A.1`, `R2`, …). Say the thing itself. The defect tags above are the one

@@ -9,10 +9,12 @@ import tomllib
 from pathlib import Path
 
 import pytest
-from input_files import write_ltp
+from input_files import write_build_inputs, write_ltp
 
+import miintax.corrections
 from miintax.corrections import LTP_CORRECTIONS, correct_ltp
 from miintax.lineage import parse_lineages
+from miintax.pipeline import build
 from miintax.sources import load_ltp
 
 YERSINIA = (
@@ -644,3 +646,184 @@ def test_the_packaged_corrections_ship_with_the_package():
     assert "data/*.ndjson" in config["tool"]["setuptools"]["package-data"]["miintax"]
     assert Path(LTP_CORRECTIONS).is_file()
     assert Path(LTP_CORRECTIONS).parent.name == "data"
+
+
+# --- the current name ------------------------------------------------------------------
+
+NOCARDIOIDACEAE = (
+    "Bacteria;Actinomycetota;Actinomycetes;Propionibacteriales;Nocardioidaceae;"
+    "Nocardioides"
+)
+
+
+def forms(con):
+    """ltp_name_forms as sorted (id, form, name, genus, ncbi_status, current)."""
+    return sorted(
+        con.execute(
+            "SELECT id, form, name, genus, ncbi_status, current FROM ltp_name_forms"
+        ).fetchall()
+    )
+
+
+@pytest.mark.parametrize(
+    "species, lineage, ncbi, genus, rows",
+    [
+        # The binomial as written is NCBI's scientific name, and NCBI doesn't know the
+        # lineage's form: LTP files Nocardiopsis alkaliphila under Nocardioides,
+        # another order.
+        (
+            "Nocardiopsis alkaliphila",
+            NOCARDIOIDACEAE,
+            [(5, "Nocardiopsis alkaliphila", "scientific name", "species")],
+            "Nocardiopsis",
+            [
+                (
+                    "lineage",
+                    "Nocardioides alkaliphila",
+                    "Nocardioides",
+                    "unknown",
+                    False,
+                ),
+                (
+                    "written",
+                    "Nocardiopsis alkaliphila",
+                    "Nocardiopsis",
+                    "scientific name",
+                    True,
+                ),
+            ],
+        ),
+        # The lineage's form is only a synonym of the binomial as written.
+        (
+            "Billgrantia bachuensis",
+            HALOMONAS,
+            NCBI,
+            "Billgrantia",
+            [
+                ("lineage", "Halomonas bachuensis", "Halomonas", "other name", False),
+                (
+                    "written",
+                    "Billgrantia bachuensis",
+                    "Billgrantia",
+                    "scientific name",
+                    True,
+                ),
+            ],
+        ),
+        # Both forms are scientific names, of different species: the lineage stays.
+        (
+            "Nocardiopsis alkaliphila",
+            NOCARDIOIDACEAE,
+            [
+                (5, "Nocardiopsis alkaliphila", "scientific name", "species"),
+                (6, "Nocardioides alkaliphila", "scientific name", "species"),
+            ],
+            "Nocardioides",
+            [
+                (
+                    "lineage",
+                    "Nocardioides alkaliphila",
+                    "Nocardioides",
+                    "scientific name",
+                    True,
+                ),
+                (
+                    "written",
+                    "Nocardiopsis alkaliphila",
+                    "Nocardiopsis",
+                    "scientific name",
+                    False,
+                ),
+            ],
+        ),
+        # The lineage's form is the current one: LTP writes the old Borrelia turdi
+        # under Borreliella.
+        (
+            "Borrelia turdi",
+            BORRELIA.replace(";Borrelia", ";Borreliella"),
+            NCBI,
+            "Borreliella",
+            [
+                (
+                    "lineage",
+                    "Borreliella turdi",
+                    "Borreliella",
+                    "scientific name",
+                    True,
+                ),
+                ("written", "Borrelia turdi", "Borrelia", "other name", False),
+            ],
+        ),
+    ],
+    ids=[
+        "unknown lineage form",
+        "synonym lineage form",
+        "both scientific",
+        "lineage current",
+    ],
+)
+def test_ltps_genus_follows_the_written_binomial_where_only_it_is_current(
+    con, tmp_path, species, lineage, ncbi, genus, rows
+):
+    """LTP gives a name two forms where its binomial's genus isn't its lineage's.
+    Where NCBI's scientific name is the binomial as written and not the lineage's
+    form, the lineage's genus is stale or misspelled, and the record takes the
+    binomial's genus wherever LTP supplies its genus. LTP's lineage string is kept as
+    written, and ltp_name_forms keeps both forms, NCBI's status of each and which is
+    current."""
+    load(con, tmp_path, [("A1", species, lineage)], ncbi=ncbi)
+    miintax.corrections.follow_current_names(con)
+    assert species_of(con, "A1")[0] == genus
+    stored = con.execute("SELECT lineage FROM ltp_lineage").fetchone()[0]
+    assert stored == f"{lineage};{species}"
+    assert forms(con) == [("A1", *row) for row in rows]
+
+
+def test_a_name_with_one_form_has_no_forms(con, tmp_path):
+    """A binomial whose genus is its lineage's has one form, and nothing changes."""
+    load(con, tmp_path, [("A1", "Yersinia rochesterensis", YERSINIA)])
+    miintax.corrections.follow_current_names(con)
+    assert species_of(con, "A1")[0] == "Yersinia"
+    assert forms(con) == []
+
+
+def test_a_build_keeps_ltp_name_forms(con, tmp_path):
+    """build() follows the current names, and keeps ltp_name_forms; the tiny build's
+    names have one form each."""
+    build(con, **write_build_inputs(tmp_path))
+    assert con.execute("SELECT count(*) FROM ltp_name_forms").fetchone() == (0,)
+
+
+NOCARDIOPSACEAE = (
+    "Bacteria;Actinomycetota;Actinomycetes;Streptosporangiales;Nocardiopsaceae;"
+    "Nocardiopsis"
+)
+
+
+def test_a_record_following_its_current_name_takes_its_genus_ranks_above(con, tmp_path):
+    """Where a record takes its binomial's genus, the ranks above the genus come with
+    it: LTP's other records of Nocardiopsis all put it in Streptosporangiales and
+    Nocardiopsaceae, so A1 doesn't stay in Nocardioides' order and family, where its
+    secondary line would give Nocardiopsis a second parent. LTP's lineage string is
+    kept as written."""
+    ncbi = [(5, "Nocardiopsis alkaliphila", "scientific name", "species")]
+    load(
+        con,
+        tmp_path,
+        [
+            ("A1", "Nocardiopsis alkaliphila", NOCARDIOIDACEAE),
+            ("A2", "Nocardiopsis dassonvillei", NOCARDIOPSACEAE),
+        ],
+        ncbi=ncbi,
+    )
+    miintax.corrections.follow_current_names(con)
+    got = con.execute(
+        "SELECT lin['order'], lin['family'], lin['genus'], lineage FROM ltp_lineage "
+        "WHERE id = 'A1'"
+    ).fetchone()
+    assert got == (
+        "Streptosporangiales",
+        "Nocardiopsaceae",
+        "Nocardiopsis",
+        f"{NOCARDIOIDACEAE};Nocardiopsis alkaliphila",
+    )

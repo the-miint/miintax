@@ -4,7 +4,7 @@ import importlib.metadata
 import logging
 import time
 
-from miintax.corrections import LTP_CORRECTIONS, correct_ltp
+from miintax.corrections import LTP_CORRECTIONS, correct_ltp, follow_current_names
 from miintax.db import installed_version
 from miintax.exact import exact_pass
 from miintax.output import build_outputs
@@ -46,7 +46,8 @@ def build(
 
     The arguments are checked before any input is read. Then build_info records the
     miintax, DuckDB and miint the build runs with; GTDB, LTP and the NCBI
-    names are loaded, LTP's records corrected and the tree loaded, the exact,
+    names are loaded, LTP's records corrected and their genera brought to their
+    current names, the tree loaded, the exact,
     polyphyletic and type-strain passes run, and
     the taxonomy tables and provenance are built and their invariants checked, into
     invariant_violations; write_outputs writes the files."""
@@ -67,6 +68,7 @@ def build(
         load_ltp_release(con, ltp_release, cache_dir=cache_dir)
     load_ncbi(con, taxdump)
     correct_ltp(con, ltp_corrections)
+    follow_current_names(con)
     load_tree(con, tree)
     exact_pass(con)
     phylo_pass(con)

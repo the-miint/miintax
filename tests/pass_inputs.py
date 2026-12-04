@@ -3,6 +3,7 @@ and tree of pltax's own tests, builders for the passes' input tables, and runner
 the passes."""
 
 from miintax.constants import LINEAGE_FIELDS, RANKS, TAGS
+from miintax.corrections import follow_current_names
 from miintax.exact import exact_pass
 from miintax.lineage import parse_lineages
 from miintax.phylo import phylo_pass
@@ -51,8 +52,9 @@ def lin(lineage):
 
 def tables(con, gtdb, ltp, ncbi=()):
     """Create the exact pass's inputs: gtdb_lineage and ltp_lineage from
-    (id, lineage string) pairs, parsed as pltax parsed them, and ncbi_names from
-    (taxid, name, name_class, rank) rows, with load_ncbi's column types."""
+    (id, lineage string) pairs, parsed as pltax parsed them, ncbi_names from
+    (taxid, name, name_class, rank) rows, with load_ncbi's column types, and
+    ltp_name_forms, as build() does after the corrections."""
     for table, rows in (("gtdb_lineage", gtdb), ("ltp_lineage", ltp)):
         con.execute(f"CREATE TABLE {table}_text (id VARCHAR, lineage VARCHAR)")
         con.executemany(f"INSERT INTO {table}_text VALUES (?, ?)", list(rows))
@@ -63,6 +65,7 @@ def tables(con, gtdb, ltp, ncbi=()):
     )
     if ncbi:
         con.executemany("INSERT INTO ncbi_names VALUES (?, ?, ?, ?)", list(ncbi))
+    follow_current_names(con)
 
 
 def run_passes(con, tmp_path, newick, gtdb, ltp, ncbi=()):

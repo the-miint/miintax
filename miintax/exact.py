@@ -9,13 +9,19 @@ an exact match before a synonym. Where pltax kept an arbitrary one of several
 candidates, this keeps the one whose GG2 string sorts first, and records how many
 there were as n_alternatives.
 
-Reads gtdb_lineage(id, lin), ltp_lineage(id, lin) and
+A record whose binomial names another genus than its lineage has two forms of its
+name (ltp_name_forms), and both are its taxa at species and genus. pltax matched only
+the epithet under the lineage's genus. Two genera found are an ambiguity, which the
+polyphyletic pass's genus check resolves by the tree.
+
+Reads gtdb_lineage(id, lin), ltp_lineage(id, lin), ltp_name_forms and
 ncbi_names(taxid, name, name_class, rank). Creates polyphyly, monophyletic, ltp_taxa,
 exact_candidates and exact_assignment, which are kept for inspection.
 """
 
 import logging
 
+from miintax.constants import GENUS, SPECIES
 from miintax.lineage import (
     RANK_LIST,
     build_polyphyly,
@@ -75,7 +81,9 @@ def _build_monophyletic(con):
 
 
 def _build_ltp_taxa(con):
-    """ltp_taxa(id, rank, taxon): each LTP record's taxon at each rank it has."""
+    """ltp_taxa(id, rank, taxon): each LTP record's taxon at each rank it has, and
+    where its name has two forms (ltp_name_forms), each form's species and genus: a
+    record can have two taxa at species and at genus."""
 
     def select(rank):
         return (
@@ -85,7 +93,11 @@ def _build_ltp_taxa(con):
 
     con.execute(
         f"""CREATE TABLE ltp_taxa AS
-        SELECT id, rank, taxon FROM ({each_rank(select)}) WHERE taxon IS NOT NULL"""
+        SELECT id, rank, taxon FROM ({each_rank(select)}) WHERE taxon IS NOT NULL
+        UNION
+        SELECT id, {literal(SPECIES)}, name FROM ltp_name_forms
+        UNION
+        SELECT id, {literal(GENUS)}, genus FROM ltp_name_forms"""
     )
 
 
