@@ -4,14 +4,14 @@ parquet. "Remote" here is a local directory laid out like the server, which Duck
 reads with the same SQL, or for GTDB, which miint downloads over HTTP only, the same
 directory served on the loopback interface. No test touches the network."""
 
-import functools
-import http.server
+import hashlib
 import json
-import threading
+import re
+from pathlib import Path
 
 import duckdb
 import pytest
-from input_files import write_metadata, write_tsv
+from input_files import recorded, write_metadata, write_tsv
 
 from miintax.db import connect
 from miintax.sources import (
@@ -56,33 +56,6 @@ def test_gtdb_base_is_gtdbs_release_server(con):
     assert GTDB_BASE == "https://data.gtdb.ecogenomic.org/releases"
     default = con.execute("SELECT current_setting('miint_gtdb_url')").fetchone()[0]
     assert default == GTDB_BASE
-
-
-class QuietHandler(http.server.SimpleHTTPRequestHandler):
-    """Serves files from a directory, without logging each request."""
-
-    def log_message(self, format, *args):
-        pass
-
-
-@pytest.fixture
-def serve():
-    """A function serving a directory over HTTP on the loopback interface and returning
-    (its URL, the server). miint downloads a GTDB release only over HTTP(S), so this
-    stands in for GTDB's server. Every server is shut down after the test."""
-    servers = []
-
-    def start(directory):
-        handler = functools.partial(QuietHandler, directory=str(directory))
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        servers.append(server)
-        return f"http://127.0.0.1:{server.server_port}", server
-
-    yield start
-    for server in servers:
-        server.shutdown()
-        server.server_close()
 
 
 # The release's metadata files, which miintax reads, and its qc_failed file, which it
@@ -137,6 +110,38 @@ def test_load_gtdb_release_reads_like_load_gtdb_and_caches(tmp_path, serve):
     server.shutdown()
     server.server_close()
     assert_reads_like_the_files(cache, base, local)
+
+
+INPUTS = (
+    "SELECT role, source, release, path, bytes, sha256 FROM build_inputs ORDER BY path"
+)
+
+
+def test_a_gtdb_release_records_each_file_it_read(tmp_path, serve):
+    """A GTDB release's inputs are the metadata files miint keeps in the cache, as
+    served: each with the release, the server it came from and its SHA-256, which is
+    the served file's. A build from the cache records the same."""
+    local = gtdb_server(tmp_path)
+    base, server = serve(local)
+    cache = tmp_path / "cache"
+    with connect() as con:
+        load_gtdb_release(con, 232, cache_dir=cache, base=base)
+        downloaded = rows(con, INPUTS)
+    expected = [
+        recorded("GTDB metadata", base, cache / "gtdb" / "232.0" / name, "232")
+        for name in sorted(GTDB_FILES)
+    ]
+    assert downloaded == expected
+    served = Path(local) / "release232" / "232.0"
+    assert [row[-1] for row in expected] == [
+        recorded("GTDB metadata", base, served / name)[-1]
+        for name in sorted(GTDB_FILES)
+    ]
+    server.shutdown()
+    server.server_close()
+    with connect() as con:
+        load_gtdb_release(con, 232, cache_dir=cache, base=base)
+        assert rows(con, INPUTS) == expected
 
 
 def test_load_gtdb_release_leaves_miints_settings_as_they_were(con, tmp_path, serve):
@@ -275,6 +280,65 @@ def test_load_ltp_release_reads_like_load_ltp_and_caches(tmp_path):
             "_unused1",
             "_unused2",
         ]
+
+
+def test_an_ltp_release_records_its_csvs_checksum(tmp_path):
+    """An LTP release's input is its csv as downloaded, which the cache doesn't keep:
+    its size and SHA-256 are computed when it is downloaded and kept in the cached
+    parquet, so a build from the cache records the same. The source is the listing
+    the release was looked up in, and the path the csv's URL."""
+    csv = b"A1\tBacillus subtilis\tBacteria;Bacillota\tx\t\n"
+    listing, downloads = ltp_server(tmp_path, csv=csv)
+    cache = tmp_path / "cache"
+    expected = [
+        (
+            "LTP",
+            listing,
+            "LTP_10_2024",
+            f"{downloads}/01_24_2",
+            len(csv),
+            hashlib.sha256(csv).hexdigest(),
+        )
+    ]
+    with connect() as con:
+        load_ltp_release(
+            con, "LTP_10_2024", cache_dir=cache, listing=listing, downloads=downloads
+        )
+        assert rows(con, INPUTS) == expected
+    Path(downloads, "01_24_2").rename(Path(downloads, "moved"))
+    with connect() as con:
+        load_ltp_release(
+            con, "LTP_10_2024", cache_dir=cache, listing=listing, downloads=downloads
+        )
+        assert rows(con, INPUTS) == expected
+
+
+def test_an_ltp_release_cached_without_its_checksum_is_refused(tmp_path):
+    """A release cached before miintax kept the csv's checksum can't say what was
+    read: it is refused, naming the file, which can be removed so that the next build
+    downloads the csv again. The file is left as it was."""
+    listing, downloads = ltp_server(tmp_path)
+    cached = tmp_path / "cache" / "ltp" / "LTP_10_2024.parquet"
+    cached.parent.mkdir(parents=True)
+    with connect() as con:
+        con.execute(
+            "COPY (SELECT 'A1' AS accession_ltp, 'Bacillus subtilis' AS "
+            "lineage_ltp_species, 'Bacteria' AS lineage_ltp, 'x' AS _unused1, "
+            f"NULL::VARCHAR AS _unused2) TO '{cached}' "
+            f"(FORMAT parquet, KV_METADATA {{miintax_source: '{listing}'}})"
+        )
+    before = cached.read_bytes()
+    with connect() as con, pytest.raises(ValueError) as failure:
+        load_ltp_release(
+            con,
+            "LTP_10_2024",
+            cache_dir=tmp_path / "cache",
+            listing=listing,
+            downloads=downloads,
+        )
+    assert re.search(re.escape(str(cached)), str(failure.value))
+    assert "remove it" in str(failure.value)
+    assert cached.read_bytes() == before
 
 
 def test_an_ltp_release_outside_cp1252_raises_naming_the_release(tmp_path):

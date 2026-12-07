@@ -7,6 +7,7 @@ import time
 from miintax.corrections import LTP_CORRECTIONS, correct_ltp, follow_current_names
 from miintax.db import installed_version
 from miintax.exact import exact_pass
+from miintax.ledger import build_ledger
 from miintax.output import build_outputs
 from miintax.phylo import phylo_pass
 from miintax.sources import (
@@ -40,7 +41,8 @@ def build(
     (gtdb_release), and LTP from its csv (ltp) or a release
     (ltp_release): exactly one of each. A release is downloaded once into cache_dir,
     by default the miintax cache. taxdump is a .tar.gz or an extracted directory;
-    without one, miint reads NCBI's current dump. tree is a Newick file.
+    without one, NCBI's current dump is downloaded into cache_dir, once a day. tree is
+    a Newick file.
     ltp_corrections is a file of corrections to LTP's records, by default miintax's
     own; an empty file corrects nothing.
 
@@ -48,9 +50,11 @@ def build(
     miintax, DuckDB and miint the build runs with; GTDB, LTP and the NCBI
     names are loaded, LTP's records corrected and their genera brought to their
     current names, the tree loaded, the exact,
-    polyphyletic and type-strain passes run, and
+    polyphyletic and type-strain passes run,
     the taxonomy tables and provenance are built and their invariants checked, into
-    invariant_violations; write_outputs writes the files."""
+    invariant_violations, and the ledger is built: a row per record read, and every
+    decision on it. Each loader records the files it read in build_inputs.
+    write_outputs writes the two files, and write_ledger then the ledger."""
     if bool(gtdb_metadata) == (gtdb_release is not None):
         raise ValueError("give exactly one of gtdb_metadata and gtdb_release")
     if (ltp is None) == (ltp_release is None):
@@ -66,7 +70,7 @@ def build(
         load_ltp(con, ltp)
     else:
         load_ltp_release(con, ltp_release, cache_dir=cache_dir)
-    load_ncbi(con, taxdump)
+    load_ncbi(con, taxdump, cache_dir=cache_dir)
     correct_ltp(con, ltp_corrections)
     follow_current_names(con)
     load_tree(con, tree)
@@ -74,6 +78,7 @@ def build(
     phylo_pass(con)
     type_strain_pass(con)
     build_outputs(con)
+    build_ledger(con)
     log.info("build: %.1f s", time.perf_counter() - start)
 
 

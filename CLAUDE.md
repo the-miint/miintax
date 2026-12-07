@@ -46,8 +46,10 @@ $PY -m pytest -n 0                               # the same, serially, for debug
 MIINT_EXTENSION=~/ResearchWork/software/duckdb-miint/build/release/extension/miint/miint.duckdb_extension \
   $PY -m pytest                                  # with a local miint build
 ~/miniconda3/envs/miintax/bin/ruff check . && ~/miniconda3/envs/miintax/bin/ruff format --check .
-# a build on the reference inputs, writing PREFIX.primary.tsv, PREFIX.secondary.tsv and
-# PREFIX.duckdb; put PREFIX outside the repository. Its outputs hold every invariant.
+# a build on the reference inputs, writing PREFIX.primary.tsv, PREFIX.secondary.tsv,
+# PREFIX.ledger.tsv.gz (every record and what was decided about it, with the inputs'
+# checksums) and PREFIX.duckdb; put PREFIX outside the repository. Its outputs hold
+# every invariant.
 M=~/miniconda3/envs/miintax/bin/miintax
 $M build \
   --gtdb-metadata ../gtdb-r232 --ltp LTP_10_2024.csv \
@@ -134,7 +136,9 @@ $M diff OLD NEW --details changes.tsv          # what changed between two output
   checks the sums.
 - **Release cache:** the release shortcuts cache downloads in `$MIINTAX_CACHE_DIR`, else
   `${XDG_CACHE_HOME:-~/.cache}/miintax`. miint keeps GTDB's files there as served, under
-  `gtdb/<release>/`; LTP's are cached as parquet under `ltp/`.
+  `gtdb/<release>/`; LTP's are cached as parquet under `ltp/`, with the csv's
+  checksum; NCBI's current taxdump, used without `--taxdump`, under
+  `ncbi/taxdump-YYYY-MM-DD.tar.gz`, once a day.
 - **No network in tests.** Tests point the shortcuts' base URLs at local directories.
   miint downloads a GTDB release only over HTTP(S), so the GTDB tests serve theirs on
   the loopback interface. The one exception is miint itself: the first run installs it
@@ -181,3 +185,9 @@ $M diff OLD NEW --details changes.tsv          # what changed between two output
   `encoding = 'latin-1'`, DuckDB refuses every byte from 0x80 to 0x9F.
 - Remote reads are much faster with `SET force_download = true`, which downloads whole
   files instead of making range requests.
+- `read_csv(..., comment = '#')` ends a row at a `#` anywhere in it, not only at the
+  start of a line (`see #3` reads as `see `). The ledger's writer refuses `#` in a
+  field for this reason.
+- `read_csv` types a yes/no column BOOLEAN, from as few as 3 rows. A cast in the query,
+  as in `SELECT COLUMNS(*)::VARCHAR FROM read_csv(...)`, is pushed into the reader,
+  which then reads text: a test that casts doesn't see the types `SELECT *` gives.

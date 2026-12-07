@@ -6,6 +6,22 @@ def literal(text):
     return "'" + str(text).replace("'", "''") + "'"
 
 
+def glob_escape(path):
+    """path as a glob that matches only itself: each glob character of a local path
+    ('[', '*', '?') becomes a class of itself ('[[]'). A URL is left as it is."""
+    path = str(path)
+    if "://" in path:
+        return path
+    return "".join(f"[{c}]" if c in "[*?" else c for c in path)
+
+
+def path_literal(path):
+    """A path as an SQL string literal that DuckDB's file readers, which take a glob,
+    read as the one file it names, so 'out[1].tsv' can't read 'out1.tsv' (glob_escape).
+    miint's taxdump and GTDB readers don't glob: give them literal()."""
+    return literal(glob_escape(path))
+
+
 def identifier(name):
     """A name as a quoted SQL identifier ("order" and "class" are reserved)."""
     return '"' + name.replace('"', '""') + '"'

@@ -271,6 +271,17 @@ def _headline(invariant, description, n, breakdown):
     )
 
 
+def headlines(con):
+    """The report's line for each invariant: whether it holds, or how often it is
+    violated."""
+    return [_headline(*row) for row in summary(con)]
+
+
+def violated(con):
+    """Whether invariant_violations has a row."""
+    return bool(_violated(con))
+
+
 def report(con):
     """The invariant report: a line per invariant saying whether it holds, and under
     each violated one up to EXAMPLES of its violations, I1's labels in rank order."""

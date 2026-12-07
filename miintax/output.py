@@ -65,7 +65,7 @@ from miintax.lineage import (
     unsuffixed,
     written_genus,
 )
-from miintax.sql import identifier, literal, sample
+from miintax.sql import identifier, literal, path_literal, sample
 
 log = logging.getLogger(__name__)
 
@@ -488,7 +488,7 @@ def read_outputs(con, prefix, table):
             con.execute(
                 f"""INSERT INTO {table}
                 SELECT {literal(name)}, id, lineage
-                FROM read_csv({literal(path)}, delim = '\t', header = false,
+                FROM read_csv({path_literal(path)}, delim = '\t', header = false,
                               quote = '', escape = '', auto_detect = false,
                               columns = {{'id': 'VARCHAR', 'lineage': 'VARCHAR'}})"""
             )

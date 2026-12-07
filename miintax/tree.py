@@ -2,17 +2,21 @@
 
 import logging
 
-from miintax.sql import literal, sample
+from miintax.sources import fetched, record_input
+from miintax.sql import path_literal, sample
 
 log = logging.getLogger(__name__)
 
 
 def load_tree(con, path):
-    """Create table tree (read_newick's schema) from a Newick file, and check it."""
-    con.execute(
-        "CREATE TABLE tree AS SELECT node_index, parent_index, name, branch_length, "
-        f"edge_id, is_tip FROM read_newick({literal(path)})"
-    )
+    """Create table tree (read_newick's schema) from a Newick file, check it, and
+    record the file in build_inputs. A URL is downloaded once (fetched)."""
+    with fetched(con, path) as copy:
+        con.execute(
+            "CREATE TABLE tree AS SELECT node_index, parent_index, name, "
+            f"branch_length, edge_id, is_tip FROM read_newick({path_literal(copy)})"
+        )
+        record_input(con, "tree", path, path, copy=copy)
     check_tree(con, "tree")
     nodes, tips = con.execute(
         "SELECT count(*), count(*) FILTER (is_tip) FROM tree"

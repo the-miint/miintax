@@ -1,9 +1,10 @@
 """The miintax command line: `miintax build`, `miintax check` and `miintax diff`.
 
 build: a usage error exits 2 before any input is read or the database is created. A
-build never reuses an output: an existing database or TSV is a usage error. miint is
-loaded before the database is created, so a miint that fails to load leaves nothing
-behind. A failure during the build exits 1, printing the reason; the database is kept
+build never reuses an output: an existing database, TSV or ledger is a usage error,
+and the ledger is written after the two TSVs, only with them. A ledger that can't be
+written fails the build before either TSV is written. miint is loaded before the
+database is created, so a miint that fails to load leaves nothing behind. A failure during the build exits 1, printing the reason; the database is kept
 as far as the build got, for inspection. Outputs that violate an invariant are a
 failure, unless --allow-violations.
 
@@ -25,6 +26,7 @@ from miintax.diff import SIDES, diff_outputs, read_side
 from miintax.diff import report as diff_report
 from miintax.invariants import InvariantViolations, check_invariants
 from miintax.invariants import report as invariant_report
+from miintax.ledger import check_ledger, write_ledger
 from miintax.output import read_outputs, write_outputs
 from miintax.pipeline import build
 from miintax.sql import literal
@@ -47,7 +49,9 @@ def _parser():
         description=(
             "Combine GTDB's genome taxonomy with LTP's type-strain taxonomy for the "
             "tips of the tree, and write PREFIX.primary.tsv and "
-            "PREFIX.secondary.tsv for tax2tree."
+            "PREFIX.secondary.tsv for tax2tree, and PREFIX.ledger.tsv.gz: every "
+            "record read, what was decided about it and why, and the inputs' "
+            "checksums."
         ),
     )
     gtdb = build_parser.add_argument_group(
@@ -96,7 +100,10 @@ def _parser():
         "--output",
         required=True,
         metavar="PREFIX",
-        help="write PREFIX.primary.tsv and PREFIX.secondary.tsv",
+        help=(
+            "write PREFIX.primary.tsv and PREFIX.secondary.tsv, and beside them "
+            "PREFIX.ledger.tsv.gz, every record read and what was decided about it"
+        ),
     )
     build_parser.add_argument(
         "--database",
@@ -188,8 +195,8 @@ def _check_build(build_parser, args):
     database = args.database or f"{args.output}.duckdb"
     if database != ":memory:" and os.path.lexists(database):
         build_parser.error(f"{database} exists: remove it or pass --database")
-    for name in ("primary", "secondary"):
-        path = f"{args.output}.{name}.tsv"
+    for name in ("primary.tsv", "secondary.tsv", "ledger.tsv.gz"):
+        path = f"{args.output}.{name}"
         if os.path.lexists(path):
             build_parser.error(f"{path} exists: remove it or choose another --output")
     return database
@@ -213,7 +220,11 @@ def _build(build_parser, args):
                 taxdump=args.taxdump,
                 ltp_corrections=args.ltp_corrections,
             )
+            # A ledger that can't be written must not leave the two files without
+            # one, which the next build would refuse to overwrite.
+            check_ledger(con, args.output)
             write_outputs(con, args.output, allow_violations=args.allow_violations)
+            write_ledger(con, args.output)
     except _FAILURES as error:
         print(f"miintax: error: {error}", file=sys.stderr)
         if database != ":memory:" and os.path.exists(database):

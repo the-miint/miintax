@@ -9,6 +9,8 @@ miintax check reports the invariants of any output's files, and miintax diff the
 changes between two outputs. Both exit as diff(1) does: 0 for none, 1 for some, and 2
 when they couldn't tell."""
 
+import gzip
+import hashlib
 import subprocess
 import sys
 
@@ -192,13 +194,13 @@ def test_an_os_error_during_the_build_exits_1(inputs, tmp_path, capsys, monkeypa
     assert "miintax: error: cannot write the cache" in capsys.readouterr().err
 
 
-def correction(original):
+def correction(original, evidence="a test"):
     """A corrections file line: AB000002's species, expected as original, is Bacillus
-    subtilis, which the tiny build's GTDB confirms."""
+    subtilis, which the tiny build's GTDB confirms, with evidence."""
     return (
         '{"accession": "AB000002", "kind": "spelling", '
         f'"original": "{original}", "corrected": "Bacillus subtilis", '
-        '"ncbi_taxid": 1423, "evidence": "a test"}\n'
+        f'"ncbi_taxid": 1423, "evidence": "{evidence}"}}\n'
     )
 
 
@@ -291,6 +293,96 @@ def test_allow_violations_writes_the_files(conflict, tmp_path):
     assert (tmp_path / "out.secondary.tsv").read_bytes() == CONFLICT_SECONDARY.encode()
 
 
+# --- the ledger ------------------------------------------------------------------------
+
+
+def ledger_header(path):
+    """The lines of the ledger's header block."""
+    with gzip.open(path, "rt", encoding="utf-8") as f:
+        return [line for line in f.read().splitlines() if line.startswith("# ")]
+
+
+def test_build_writes_the_ledger(inputs, tmp_path):
+    """miintax build writes PREFIX.ledger.tsv.gz beside the two files: a row per record
+    the build read, which DuckDB reads as the header block says, and the checksums of
+    the two files written with it."""
+    assert main(arguments(inputs, tmp_path / "out")) == 0
+    path = tmp_path / "out.ledger.tsv.gz"
+    with duckdb.connect() as con:
+        ids = con.execute(
+            f"SELECT id FROM read_csv('{path}', delim = '\t', comment = '#', "
+            "header = true)"
+        ).fetchall()
+    assert [id for (id,) in ids] == [
+        "AB000001",
+        "AB000002",
+        "G000000001",
+        "G000000003",
+        "G000000004",
+    ]
+    header = ledger_header(path)
+    for name in ("primary", "secondary"):
+        data = (tmp_path / f"out.{name}.tsv").read_bytes()
+        line = (
+            f"# output: out.{name}.tsv; bytes: {len(data)}; "
+            f"sha256: {hashlib.sha256(data).hexdigest()}"
+        )
+        assert line in header
+
+
+def test_a_ledger_that_cannot_be_written_leaves_no_file(inputs, tmp_path, capsys):
+    """The ledger refuses a field its readers would misread, here a correction's
+    evidence holding '#'. The build fails, naming the record, before it writes
+    anything: two files without their ledger would be an output the ledger can't
+    describe, and the next build would refuse that --output because they exist."""
+    path = tmp_path / "corrections.ndjson"
+    path.write_text(correction("Bacillus novus", evidence="see #3"))
+    argv = arguments(inputs, tmp_path / "out", "--ltp-corrections", str(path))
+    assert main(argv) == 1
+    assert "AB000002" in capsys.readouterr().err
+    for name in ("primary.tsv", "secondary.tsv", "ledger.tsv.gz"):
+        assert not (tmp_path / f"out.{name}").exists()
+
+
+def test_an_existing_ledger_is_refused(inputs, tmp_path, capsys):
+    """A build never overwrites an earlier run's ledger, as it never overwrites its
+    files, so a ledger always describes the files beside it."""
+    path = tmp_path / "out.ledger.tsv.gz"
+    path.write_bytes(b"earlier")
+    with pytest.raises(SystemExit) as exit:
+        main(arguments(inputs, tmp_path / "out", "--database", ":memory:"))
+    assert exit.value.code == 2
+    err = capsys.readouterr().err
+    assert f"{path} exists: remove it or choose another --output" in err
+    assert path.read_bytes() == b"earlier"
+
+
+def test_a_build_that_violates_an_invariant_writes_no_ledger(conflict, tmp_path):
+    """The ledger is written only with the two files, so a build that writes neither
+    writes no ledger."""
+    assert main(arguments(conflict, tmp_path / "out")) == 1
+    assert not (tmp_path / "out.ledger.tsv.gz").exists()
+
+
+def test_allow_violations_writes_a_ledger_that_says_so(conflict, tmp_path):
+    """With --allow-violations the ledger is written with the files, and says they are
+    for measuring a build, never for a release."""
+    assert main(arguments(conflict, tmp_path / "out", "--allow-violations")) == 0
+    header = ledger_header(tmp_path / "out.ledger.tsv.gz")
+    assert [line for line in header if line.startswith("# invariants:")] == [
+        "# invariants: violated; the output files were written with "
+        "--allow-violations, for measuring a build, never for a release"
+    ]
+
+
+def test_build_help_names_the_ledger(capsys):
+    """build --help says the build writes the ledger beside the two files."""
+    with pytest.raises(SystemExit) as exit:
+        main(["build", "--help"])
+    assert exit.value.code == 0
+    assert "PREFIX.ledger.tsv.gz" in capsys.readouterr().out
+
+
 # --- check -----------------------------------------------------------------------------
 
 
@@ -307,6 +399,20 @@ def test_check_exits_0_when_every_invariant_holds(inputs, tmp_path, capsys):
         "I4 no gaps between ranks: holds\n"
         "I6 every name is one tax2tree accepts: holds\n"
     )
+
+
+def test_check_reads_the_files_a_prefix_with_glob_characters_names(
+    inputs, tmp_path, capsys
+):
+    """DuckDB's readers take a glob, so 'out[1].primary.tsv' would read
+    'out1.primary.tsv' where one exists. miintax check reads PREFIX's own files: here
+    out[1]'s, which hold every invariant, beside out1's, which can't be read."""
+    prefix = tmp_path / "out[1]"
+    assert main(arguments(inputs, prefix)) == 0
+    for name in ("primary", "secondary"):
+        (tmp_path / f"out1.{name}.tsv").write_text("decoy\n")
+    capsys.readouterr()
+    assert main(["check", str(prefix), "--tree", inputs["tree"]]) == 0
 
 
 def test_check_exits_1_and_reports_each_violation(conflict, tmp_path, capsys):

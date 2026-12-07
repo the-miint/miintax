@@ -1,11 +1,13 @@
 """Reading and normalizing the GTDB, LTP and NCBI inputs: a faithful port of pltax's
 GTDB and LTP readers. Each test writes its own small input files."""
 
+import datetime
 import logging
+import tarfile
 
 import duckdb
 import pytest
-from input_files import write_dmp, write_ltp, write_metadata, write_tsv
+from input_files import recorded, write_dmp, write_ltp, write_metadata, write_tsv
 from reference import to_pltax
 
 import miintax.sources
@@ -343,6 +345,67 @@ def test_rows_without_an_id_are_kept_and_logged(con, tmp_path, caplog):
     assert "have no id" in caplog.text
 
 
+INPUTS = "SELECT role, source, release, path, bytes, sha256 FROM build_inputs"
+
+
+def test_load_gtdb_records_each_metadata_file_it_reads(con, tmp_path):
+    """build_inputs names each GTDB metadata file read, with its SHA-256, for the
+    ledger. Given files are recorded as given."""
+    metadata = gtdb_files(tmp_path)
+    load_gtdb(con, metadata)
+    assert sorted(rows(con, INPUTS)) == sorted(
+        recorded("GTDB metadata", path, path) for path in metadata
+    )
+
+
+def test_a_gtdb_directory_is_the_metadata_files_miint_reads_from_it(con, tmp_path):
+    """A directory given as GTDB's metadata is recorded as the metadata files miint
+    reads from it, each with the directory as its source: not the qc_failed file or
+    the checksums GTDB ships beside them, which aren't read."""
+    directory = tmp_path / "gtdb"
+    directory.mkdir()
+    gtdb_files(directory)
+    (directory / "SHA256SUMS").write_text("not read\n")
+    load_gtdb(con, [str(directory)])
+    assert sorted(rows(con, INPUTS)) == [
+        recorded("GTDB metadata", directory, directory / name)
+        for name in ("ar53_metadata_r232.tsv.gz", "bac120_metadata_r232.tsv.gz")
+    ]
+
+
+def test_a_gtdb_source_that_gives_no_genome_raises(con, tmp_path):
+    """GTDB's metadata files are never empty, so a source that gives no genome was
+    misread or isn't GTDB's. When miint read another file than the one named, the
+    build went on without a single GTDB genome and wrote a ledger of LTP records. The
+    build fails, naming the source, even beside another that gives genomes."""
+    full = write_metadata(
+        tmp_path / "bac120_metadata_r232.tsv", [("RS_GCF_000000001.1", BAC)]
+    )
+    empty = write_metadata(tmp_path / "ar53_metadata_r232.tsv", [])
+    with pytest.raises(ValueError, match="gave no genome") as error:
+        load_gtdb(con, [str(full), str(empty)])
+    message = str(error.value)
+    assert str(empty) in message
+    assert str(full) not in message
+
+
+def test_a_gtdb_directory_without_a_metadata_file_named_raises(
+    con, tmp_path, monkeypatch
+):
+    """miintax names the metadata files in a GTDB directory by miint's rule, which it
+    copies, since miint doesn't say which files it read. Should the copy fall behind,
+    so that miint reads a directory in which miintax names no file, the build fails,
+    naming the directory, rather than record no GTDB input. miint's read is stubbed
+    here: today it would refuse such a directory itself."""
+    directory = tmp_path / "gtdb"
+    directory.mkdir()
+    (directory / "bac120_metadata.tsv").write_text("")
+    monkeypatch.setattr(miintax.sources, "_load_gtdb", lambda con, inputs, what: None)
+    with pytest.raises(ValueError) as error:
+        load_gtdb(con, [str(directory)])
+    assert str(directory) in str(error.value)
+
+
 # --- LTP -------------------------------------------------------------------------------
 
 LTP_LINEAGE = "Bacteria;Bacillota;Bacilli;Bacillales;Bacillaceae;Bacillus"
@@ -352,6 +415,13 @@ def ltp_lineages(con, tmp_path, *records):
     """Load LTP records from a csv and return {id: normalized lineage string}."""
     load_ltp(con, write_ltp(tmp_path / "ltp.csv", records))
     return dict(rows(con, "SELECT id, lineage FROM ltp_lineage"))
+
+
+def test_load_ltp_records_the_file_it_reads(con, tmp_path):
+    """build_inputs names LTP's csv, with its SHA-256, for the ledger."""
+    path = write_ltp(tmp_path / "ltp.csv", [("A1", "Bacillus subtilis", LTP_LINEAGE)])
+    load_ltp(con, path)
+    assert rows(con, INPUTS) == [recorded("LTP", path, path)]
 
 
 def test_every_rank_of_an_ltp_lineage_is_trimmed(con, tmp_path):
@@ -544,12 +614,117 @@ def test_pltax_parquet_cache_reads_like_the_csv(tmp_path):
 # --- NCBI ------------------------------------------------------------------------------
 
 
-def test_ncbi_names_query_without_a_taxdump_uses_mints_download():
-    """With no taxdump, miint downloads the current dump and caches it itself. This
-    checks the generated SQL only, so no test touches the network."""
-    query = ncbi_names_query(None)
-    assert "read_ncbi_taxdump_names()" in query
-    assert "read_ncbi_taxdump()" in query
+def test_ncbis_current_taxdump_is_on_ncbis_ftp_server():
+    """With no taxdump, miintax downloads NCBI's current dump from NCBI's own server.
+    The tests point load_ncbi at a local file instead."""
+    assert (
+        miintax.sources.NCBI_TAXDUMP
+        == "https://ftp.ncbi.nlm.nih.gov/pub/taxonomy/taxdump.tar.gz"
+    )
+
+
+def test_ncbi_names_query_needs_a_taxdump():
+    """The NCBI names are always read from a file miintax names, never from miint's
+    own download, whose file miint doesn't expose: so the file read has a checksum."""
+    with pytest.raises(TypeError):
+        ncbi_names_query()
+
+
+def write_taxdump_archive(path, species):
+    """A taxdump .tar.gz at path, as NCBI serves it: names.dmp and nodes.dmp, holding
+    the root and each (taxid, name) of species, a species."""
+    directory = path.parent / f"{path.name}.files"
+    directory.mkdir(exist_ok=True)
+    node = ["", "0", "0", "11", "0", "0", "0", "0", "0", ""]
+    write_dmp(
+        directory / "nodes.dmp",
+        [["1", "1", "no rank", *node]]
+        + [[str(taxid), "1", "species", *node] for taxid, _ in species],
+    )
+    write_dmp(
+        directory / "names.dmp",
+        [["1", "root", "", "scientific name"]]
+        + [[str(taxid), name, "", "scientific name"] for taxid, name in species],
+    )
+    with tarfile.open(path, "w:gz") as archive:
+        for name in ("names.dmp", "nodes.dmp"):
+            archive.add(directory / name, arcname=name)
+    return path
+
+
+@pytest.fixture
+def today(monkeypatch):
+    """Make the UTC date load_ncbi files NCBI's current dump under 2026-12-04, and
+    return a function that sets it to another day of that month."""
+
+    def set_day(day):
+        monkeypatch.setattr(
+            miintax.sources, "utc_today", lambda: datetime.date(2026, 12, day)
+        )
+
+    set_day(4)
+    return set_day
+
+
+def species_names(con):
+    return rows(
+        con,
+        "SELECT taxid, name FROM ncbi_names WHERE rank = 'species' ORDER BY taxid",
+    )
+
+
+def test_without_a_taxdump_ncbis_current_dump_is_cached_under_the_days_date(
+    tmp_path, today
+):
+    """With no taxdump, load_ncbi downloads NCBI's current dump, as served, into the
+    cache as ncbi/taxdump-YYYY-MM-DD.tar.gz, the UTC date, and reads that file. So the
+    build records it, with its checksum, like any other input: its source is NCBI's
+    URL and its release the day it was downloaded."""
+    served = write_taxdump_archive(tmp_path / "served.tar.gz", [(5, "Alpha beta")])
+    cache = tmp_path / "cache"
+    cached = cache / "ncbi" / "taxdump-2026-12-04.tar.gz"
+    with connect() as con:
+        load_ncbi(con, None, cache_dir=cache, url=str(served))
+        assert cached.read_bytes() == served.read_bytes()
+        assert species_names(con) == [(5, "Alpha beta")]
+        got = rows(
+            con, "SELECT role, source, release, path, bytes, sha256 FROM build_inputs"
+        )
+        assert got == [recorded("NCBI taxdump", served, cached, "2026-12-04")]
+
+
+def test_a_days_dump_is_downloaded_once(tmp_path, today):
+    """A dump already cached that day is reused: a second build the same day reads the
+    same names, though NCBI's dump has changed since. The next day's build downloads
+    the new dump into a file of its own, and the first day's is kept."""
+    served = write_taxdump_archive(tmp_path / "served.tar.gz", [(5, "Alpha beta")])
+    cache = tmp_path / "cache"
+    with connect() as con:
+        load_ncbi(con, None, cache_dir=cache, url=str(served))
+    write_taxdump_archive(served, [(6, "Gamma delta")])
+    with connect() as con:
+        load_ncbi(con, None, cache_dir=cache, url=str(served))
+        assert species_names(con) == [(5, "Alpha beta")]
+    today(5)
+    with connect() as con:
+        load_ncbi(con, None, cache_dir=cache, url=str(served))
+        assert species_names(con) == [(6, "Gamma delta")]
+    assert sorted(path.name for path in (cache / "ncbi").iterdir()) == [
+        "taxdump-2026-12-04.tar.gz",
+        "taxdump-2026-12-05.tar.gz",
+    ]
+
+
+def test_a_failed_download_of_ncbis_dump_leaves_nothing_in_the_cache(
+    con, tmp_path, today
+):
+    """A download that fails says which URL failed, and leaves no file that a later
+    build that day would trust."""
+    gone = tmp_path / "gone.tar.gz"
+    cache = tmp_path / "cache"
+    with pytest.raises(ValueError, match="gone.tar.gz"):
+        load_ncbi(con, None, cache_dir=cache, url=str(gone))
+    assert not list(cache.glob("ncbi/*"))
 
 
 def test_ncbi_names_query_with_a_taxdump():

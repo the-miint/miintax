@@ -13,7 +13,9 @@ parity  Marked @pytest.mark.parity. Needs MIINTAX_PARITY_DIR: the pltax referenc
 """
 
 import functools
+import http.server
 import os
+import threading
 
 import pytest
 from reference import ParityReference
@@ -66,6 +68,41 @@ def con():
     """An in-memory connection from miintax.db.connect, with miint loaded."""
     with connect() as connection:
         yield connection
+
+
+class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    """Serves files from a directory, without logging each request, and keeps each
+    request's method and path in its server's requests."""
+
+    def send_head(self):
+        self.server.requests.append((self.command, self.path))
+        return super().send_head()
+
+    def log_message(self, format, *args):
+        pass
+
+
+@pytest.fixture
+def serve():
+    """A function serving a directory over HTTP on the loopback interface and returning
+    (its URL, the server); the server's requests lists each request it answered, as
+    (method, path). miint downloads a GTDB release only over HTTP(S), and an input
+    given as a URL is read over HTTP, so this stands in for a remote server. Every
+    server is shut down after the test."""
+    servers = []
+
+    def start(directory):
+        handler = functools.partial(QuietHandler, directory=str(directory))
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        server.requests = []
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        servers.append(server)
+        return f"http://127.0.0.1:{server.server_port}", server
+
+    yield start
+    for server in servers:
+        server.shutdown()
+        server.server_close()
 
 
 @functools.cache

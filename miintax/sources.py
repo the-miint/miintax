@@ -1,13 +1,24 @@
 """Reading the inputs: GTDB metadata, LTP and NCBI names, by path or URL, plus release
-shortcuts that download GTDB's and LTP's files once into a cache.
+shortcuts that download GTDB's and LTP's files once into a cache, and NCBI's current
+taxdump, downloaded once a day into the same cache.
 
 A faithful port of pltax's GTDB and LTP readers. Every read goes through DuckDB. miint
 reads GTDB's files, and downloads and caches a GTDB release; LTP's are read by DuckDB,
 httpfs handling URLs, and cached as parquet.
+
+Each loader records the files it read in build_inputs(role, source, release, path,
+bytes, sha256), so a build can say exactly what it was made from: the role, the source
+it was given (a path, a URL, a release's server or listing), the release where there is
+one, the file read (absolute) or, for an LTP release, whose csv isn't kept, the csv's
+URL, and the size and SHA-256 of those bytes, computed by DuckDB.
 """
 
+import contextlib
+import datetime
 import logging
 import os
+import tempfile
+import urllib.parse
 from pathlib import Path
 
 import duckdb
@@ -23,16 +34,33 @@ from miintax.lineage import (
     unreadable,
     unsplit_names,
 )
-from miintax.sql import duplicates, identifier, literal, sample
+from miintax.sql import (
+    duplicates,
+    glob_escape,
+    identifier,
+    literal,
+    path_literal,
+    sample,
+)
 
 log = logging.getLogger(__name__)
 
 GTDB_BASE = "https://data.gtdb.ecogenomic.org/releases"
 # LTP's release API: the listing, and each file at <listing>/<file id>.
 LTP_RELEASES = "https://biocom.uib.es/opucheck-backend/api/releases"
+# NCBI's current taxdump.
+NCBI_TAXDUMP = "https://ftp.ncbi.nlm.nih.gov/pub/taxonomy/taxdump.tar.gz"
 
-# The parquet metadata key recording where a cached file was read from.
+# The parquet metadata key recording where a cached file was read from, and those
+# recording the LTP csv a release's cache was written from: its URL, size and SHA-256.
 _SOURCE_KEY = "miintax_source"
+_CSV_KEYS = ("miintax_csv_url", "miintax_csv_bytes", "miintax_csv_sha256")
+
+# The roles of a build's inputs, in the order a ledger lists them.
+ROLES = ("GTDB metadata", "LTP", "NCBI taxdump", "tree", "LTP corrections")
+
+# The metadata files miint reads from a GTDB directory, by name.
+_GTDB_METADATA = r"^(bac120|ar53|ar122)_metadata_r[0-9]+\.tsv(\.gz)?$"
 
 # GTDB's G-id is 'G' plus the nine digits of the assembly accession.
 _G_DIGITS = r"_([0-9]{9})\."
@@ -63,6 +91,79 @@ def _create(con, table, query, what):
 def g_accession(x):
     """SQL for the G-id of GTDB accession x, NULL when x has no nine-digit number."""
     return f"nullif('G' || regexp_extract({x}, {literal(_G_DIGITS)}, 1), 'G')"
+
+
+# --- the inputs read --------------------------------------------------------------------
+
+
+def _is_url(path):
+    return "://" in str(path)
+
+
+def _local(path):
+    """path as read: a URL as it is, a local path with '~' expanded, made absolute."""
+    path = str(path)
+    return path if _is_url(path) else os.path.abspath(os.path.expanduser(path))
+
+
+def _add_input(con, role, source, release, path, size, sha256):
+    """Add one row to build_inputs, creating it if this is the build's first input."""
+    if role not in ROLES:
+        raise ValueError(f"unknown input role {role!r}")
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS build_inputs (role VARCHAR, source VARCHAR, "
+        "release VARCHAR, path VARCHAR, bytes BIGINT, sha256 VARCHAR)"
+    )
+    con.execute(
+        "INSERT INTO build_inputs VALUES (?, ?, ?, ?, ?, ?)",
+        [role, str(source), release, path, size, sha256],
+    )
+
+
+def checksum(con, path):
+    """(size, SHA-256) of the file at path, read by DuckDB. Raise ValueError if path
+    names no file, or another file than itself: read_blob gives no row for a missing
+    file, and path is escaped so its glob can match only itself."""
+    try:
+        found = con.execute(
+            "SELECT filename, octet_length(content), sha256(content) "
+            f"FROM read_blob({path_literal(path)})"
+        ).fetchall()
+    except duckdb.Error as error:
+        raise ValueError(f"cannot read {path} for its checksum: {error}") from error
+    if [name for name, _, _ in found] != [str(path)]:
+        raise ValueError(
+            f"cannot read {path} for its checksum: it names "
+            f"{[name for name, _, _ in found]}"
+        )
+    return found[0][1:]
+
+
+def record_input(con, role, source, path, release=None, copy=None):
+    """Record in build_inputs that the build read the file at path, as role, given
+    source: its absolute path (a URL as it is), its size and its SHA-256. For a URL
+    the build read through fetched, copy is the downloaded copy it read, which is
+    checksummed in its place."""
+    path = _local(path)
+    size, sha256 = checksum(con, path if copy is None else copy)
+    _add_input(con, role, source, release, path, size, sha256)
+
+
+@contextlib.contextmanager
+def fetched(con, source):
+    """The path to read source from, while the context lasts: a local path as it is,
+    or a URL's file downloaded once, so the build reads and checksums the same bytes
+    and fetches a large file once. The copy keeps the URL's file name, from which
+    miint tells a GTDB file's domain and compression, in a temporary directory that is
+    removed afterwards."""
+    if not _is_url(source):
+        yield source
+        return
+    name = urllib.parse.urlsplit(str(source)).path.rstrip("/").rpartition("/")[2]
+    with tempfile.TemporaryDirectory(prefix="miintax-") as directory:
+        copy = Path(directory) / (name or "download")
+        _download(con, str(source), copy)
+        yield str(copy)
 
 
 # --- one input -------------------------------------------------------------------------
@@ -135,16 +236,70 @@ def load_gtdb(con, metadata):
     nothing and give an LTP record's name no label to agree with; they stay in
     gtdb_raw, and their number is logged. A G-id on more than one row of gtdb_lineage
     (the RS_ and GB_ versions of an assembly) raises ValueError, naming the ids. Rows
-    without a G-id are kept, and logged."""
+    without a G-id are kept, and logged. An input that gives no genome raises
+    ValueError, naming it: GTDB's metadata files are never empty."""
     names = ", ".join(str(source) for source in metadata)
-    _load_gtdb(
-        con,
-        [
-            (f"read_gtdb_metadata(source := {literal(source)})", str(source))
+    with contextlib.ExitStack() as stack:
+        copies = [
+            stack.enter_context(_unglobbed(stack.enter_context(fetched(con, source))))
             for source in metadata
-        ],
-        f"GTDB ({names})",
-    )
+        ]
+        _load_gtdb(
+            con,
+            [
+                (f"read_gtdb_metadata(source := {literal(copy)})", str(source))
+                for source, copy in zip(metadata, copies, strict=True)
+            ],
+            f"GTDB ({names})",
+        )
+        for source, copy in zip(metadata, copies, strict=True):
+            if _is_url(source):
+                record_input(con, "GTDB metadata", source, source, copy=copy)
+                continue
+            for path in _gtdb_files(con, source):
+                record_input(con, "GTDB metadata", source, path)
+
+
+@contextlib.contextmanager
+def _unglobbed(path):
+    """path, or while the context lasts a link to it named without glob characters.
+    miint's GTDB reader checks that a source exists as it is named, but reads it with
+    read_csv, which takes a glob, so 'in[1]/x.tsv' would read 'in1/x.tsv' where one
+    exists, and an escaped path fails its check. A file's link keeps its name, from
+    which miint tells its domain; a directory's is 'gtdb'."""
+    if _is_url(path) or glob_escape(path) == str(path):
+        yield path
+        return
+    with tempfile.TemporaryDirectory(prefix="miintax-") as directory:
+        name = "gtdb" if os.path.isdir(path) else Path(path).name
+        link = Path(directory) / name
+        link.symlink_to(os.path.abspath(path))
+        yield str(link)
+
+
+def _gtdb_files(con, source):
+    """The files miint reads for a local GTDB metadata source: the file itself, or in
+    a directory the metadata files, named as GTDB names them, sorted by name. Raise
+    ValueError, naming it, for a directory in which none is named: miint refuses one,
+    so its rule and this copy of it would differ."""
+    path = _local(source)
+    if not os.path.isdir(path):
+        return [path]
+    pattern = literal(glob_escape(os.path.join(path, "")) + "*")
+    files = [
+        row[0]
+        for row in con.execute(
+            f"SELECT file FROM glob({pattern}) "
+            f"WHERE regexp_matches(parse_filename(file), {literal(_GTDB_METADATA)}) "
+            "ORDER BY file"
+        ).fetchall()
+    ]
+    if not files:
+        raise ValueError(
+            f"no GTDB metadata file is named in {path}, which miint read: miintax "
+            "names them by miint's rule, which must have changed"
+        )
+    return files
 
 
 def _load_gtdb(con, inputs, what):
@@ -152,8 +307,24 @@ def _load_gtdb(con, inputs, what):
     them all in an error."""
     if not inputs:
         raise ValueError("no GTDB inputs")
-    parts = [_gtdb_input(con, reader, name) for reader, name in inputs]
+    # Each input's rows are numbered while they're read, to count them without a
+    # second read.
+    parts = [
+        f"SELECT *, {i} AS gtdb_input FROM ({_gtdb_input(con, reader, name)})"
+        for i, (reader, name) in enumerate(inputs)
+    ]
     _create(con, "gtdb_raw", " UNION ALL ".join(parts), what)
+    # GTDB's metadata files are never empty: an input without a genome was misread.
+    given = {
+        i for (i,) in con.execute("SELECT DISTINCT gtdb_input FROM gtdb_raw").fetchall()
+    }
+    empty = [name for i, (_, name) in enumerate(inputs) if i not in given]
+    if empty:
+        raise ValueError(
+            f"GTDB metadata {', '.join(empty)} gave no genome, which GTDB's files "
+            "always have: it was misread, or it isn't GTDB's metadata"
+        )
+    con.execute("ALTER TABLE gtdb_raw DROP COLUMN gtdb_input")
 
     outside = sample(con, "SELECT accession FROM gtdb_raw WHERE subset IS NULL")
     if outside:
@@ -220,7 +391,7 @@ def _ltp_csv(source):
     undefined fails, as it did in pltax."""
     columns = ", ".join(f"{literal(c)}: 'VARCHAR'" for c in LTP_COLUMNS)
     return (
-        f"SELECT * FROM read_csv({literal(source)}, delim = '\t', header = false, "
+        f"SELECT * FROM read_csv({path_literal(source)}, delim = '\t', header = false, "
         f"quote = '\"', escape = '\"', encoding = 'windows-1252', auto_detect = false, "
         f"columns = {{{columns}}})"
     )
@@ -263,17 +434,27 @@ def build_ltp_lineage(con, records, target="ltp_lineage"):
 def load_ltp(con, source):
     """Create ltp_raw(accession, species, lineage) from LTP's csv, or from a parquet in
     pltax's LTP cache layout, as read, and ltp_lineage(id, lineage, lin) from its
-    records, normalized."""
+    records, normalized; and record the file in build_inputs. A URL is downloaded
+    once (fetched)."""
+    with fetched(con, source) as copy:
+        _load_ltp(con, copy, name=source)
+        record_input(con, "LTP", source, source, copy=copy)
+
+
+def _load_ltp(con, source, name=None):
+    """load_ltp without recording the file: an LTP release records its csv. name, if
+    given, names the input in errors in place of source."""
     if str(source).endswith(".parquet"):
-        rows = f"read_parquet({literal(source)})"
+        rows = f"read_parquet({path_literal(source)})"
     else:
         rows = f"({_ltp_csv(source)})"
+    name = source if name is None else name
     _create(
         con,
         "ltp_raw",
         "SELECT accession_ltp AS accession, lineage_ltp_species AS species, "
         f"lineage_ltp AS lineage FROM {rows}",
-        f"{source} as LTP",
+        f"{name} as LTP",
     )
     # Decoding cp1252 never gives U+0080-U+009F, so these mean a parquet input was
     # not decoded as cp1252.
@@ -284,7 +465,7 @@ def load_ltp(con, source):
     )
     if outside:
         raise ValueError(
-            f"{source} has control characters U+0080-U+009F, which cp1252 never "
+            f"{name} has control characters U+0080-U+009F, which cp1252 never "
             f"decodes to: "
             f"{outside}"
         )
@@ -297,13 +478,13 @@ def load_ltp(con, source):
 # --- NCBI ------------------------------------------------------------------------------
 
 
-def ncbi_names_query(taxdump=None):
-    """SQL for every NCBI name (all classes) with its node's rank. A rank is read as
-    the lineage column miint's lineage_rank gives it, so 'superkingdom', which
-    taxdumps before 2025 have, and 'domain' both read as 'domain'; a rank outside the
-    lineage columns ('no rank', 'clade', ...) stays as NCBI writes it. With no taxdump,
-    miint downloads the current dump and caches it."""
-    source = "" if taxdump is None else literal(taxdump)
+def ncbi_names_query(taxdump):
+    """SQL for every NCBI name (all classes) with its node's rank, from taxdump, a
+    .tar.gz or an extracted directory. A rank is read as the lineage column miint's
+    lineage_rank gives it, so 'superkingdom', which taxdumps before 2025 have, and
+    'domain' both read as 'domain'; a rank outside the lineage columns ('no rank',
+    'clade', ...) stays as NCBI writes it."""
+    source = literal(taxdump)
     return (
         "SELECT n.taxid, n.name, n.name_class, "
         "coalesce(lineage_rank(t.rank), t.rank) AS rank "
@@ -312,8 +493,65 @@ def ncbi_names_query(taxdump=None):
     )
 
 
-def load_ncbi(con, taxdump=None):
-    """Create ncbi_names(taxid, name, name_class, rank). Needs miint."""
+def utc_today():
+    """Today's date, in UTC: the day NCBI's current taxdump is filed under."""
+    return datetime.datetime.now(datetime.UTC).date()
+
+
+def _download(con, url, path):
+    """Write the file at url to path, as served, through '<path>.part', so path never
+    holds a partial file. Raise ValueError, naming url, if it can't be read."""
+    try:
+        found = con.execute(
+            f"SELECT content FROM read_blob({path_literal(url)})"
+        ).fetchall()
+    except duckdb.Error as error:
+        raise ValueError(f"cannot download {url}: {error}") from error
+    if len(found) != 1:
+        raise ValueError(f"cannot download {url}: it names {len(found)} files")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(path.name + ".part")
+    partial.write_bytes(found[0][0])
+    partial.replace(path)
+    log.info("downloaded %s to %s", url, path)
+
+
+def _taxdump_files(taxdump):
+    """The files miint reads for taxdump: a .tar.gz itself, or in a directory its
+    names.dmp and nodes.dmp."""
+    path = _local(taxdump)
+    if os.path.isdir(path):
+        return [os.path.join(path, name) for name in ("names.dmp", "nodes.dmp")]
+    return [path]
+
+
+def load_ncbi(con, taxdump=None, cache_dir=None, url=NCBI_TAXDUMP):
+    """Create ncbi_names(taxid, name, name_class, rank) from taxdump, and record its
+    files in build_inputs. Needs miint.
+
+    With no taxdump, NCBI's current dump is downloaded from url, as served, into the
+    cache (cache_root) as ncbi/taxdump-YYYY-MM-DD.tar.gz, under today's UTC date, and
+    read from there; a day's dump already cached is reused. Its source is url and its
+    release the date. A taxdump given as a URL is downloaded once (fetched)."""
+    if taxdump is None:
+        day = utc_today().isoformat()
+        path = cache_root(cache_dir) / "ncbi" / f"taxdump-{day}.tar.gz"
+        if not path.is_file():
+            _download(con, url, path)
+        _load_ncbi(con, str(path))
+        record_input(con, "NCBI taxdump", url, str(path), day)
+        return
+    with fetched(con, taxdump) as copy:
+        _load_ncbi(con, copy)
+        if _is_url(taxdump):
+            record_input(con, "NCBI taxdump", taxdump, taxdump, copy=copy)
+            return
+        for path in _taxdump_files(taxdump):
+            record_input(con, "NCBI taxdump", taxdump, path)
+
+
+def _load_ncbi(con, taxdump):
+    """Create ncbi_names from taxdump, a local .tar.gz or directory."""
     con.execute(f"CREATE TABLE ncbi_names AS {ncbi_names_query(taxdump)}")
     n = con.execute("SELECT count(*) FROM ncbi_names").fetchone()[0]
     log.info("ncbi_names: %d rows", n)
@@ -330,7 +568,7 @@ def ltp_release_url(con, release, listing=LTP_RELEASES, downloads=LTP_RELEASES):
     query = f"""
         WITH listed AS (
             SELECT r.id::VARCHAR AS id, r.files AS files
-            FROM (SELECT unnest(releases) AS r FROM read_json({literal(listing)}))
+            FROM (SELECT unnest(releases) AS r FROM read_json({path_literal(listing)}))
         ),
         release_files AS (
             SELECT f.id::VARCHAR AS file_id, f.name
@@ -386,16 +624,7 @@ def _cached(con, path, query, source=None):
     path = Path(path)
     if path.is_file():
         if source is not None:
-            written = con.execute(
-                f"SELECT decode(value) FROM parquet_kv_metadata({literal(path)}) "
-                f"WHERE decode(key) = {literal(_SOURCE_KEY)}"
-            ).fetchall()
-            written = written[0][0] if written else None
-            if written != source:
-                raise ValueError(
-                    f"{path} was written from {written}, not {source}; "
-                    "use another cache directory"
-                )
+            _check_source(con, path, source)
         return path
     if callable(query):
         query = query()
@@ -417,10 +646,30 @@ def _cached(con, path, query, source=None):
     return path
 
 
+def _kv_metadata(con, path):
+    """The key-value metadata of the parquet file at path, as a dict of text."""
+    return dict(
+        con.execute(
+            f"SELECT decode(key), decode(value) FROM parquet_kv_metadata({path_literal(path)})"
+        ).fetchall()
+    )
+
+
+def _check_source(con, path, source):
+    """Raise ValueError unless the cached parquet at path was written from source."""
+    written = _kv_metadata(con, path).get(_SOURCE_KEY)
+    if written != source:
+        raise ValueError(
+            f"{path} was written from {written}, not {source}; "
+            "use another cache directory"
+        )
+
+
 def cache_table(con, query, path, source=None):
     """SQL reading the parquet cache at path, written from query if it doesn't exist.
     See _cached for source."""
-    return f"SELECT * FROM read_parquet({literal(_cached(con, path, query, source))})"
+    cached = _cached(con, path, query, source)
+    return f"SELECT * FROM read_parquet({path_literal(cached)})"
 
 
 def load_gtdb_release(con, release, cache_dir=None, base=GTDB_BASE):
@@ -447,21 +696,82 @@ def load_gtdb_release(con, release, cache_dir=None, base=GTDB_BASE):
     finally:
         for name, value in previous.items():
             con.execute(f"SET {name} = {literal(value)}")
+    for path in _gtdb_release_files(settings["miint_gtdb_cache_dir"], release):
+        record_input(con, "GTDB metadata", base, path, str(release))
+
+
+def _gtdb_release_files(cache, release):
+    """The metadata files of GTDB release release that miint keeps in cache, as it
+    names them: under '<major>.<minor>' (a release without a minor number is '.0'),
+    the bacterial file, then the archaeal, each '<prefix>_r<major>.tsv.gz'. miint
+    doesn't expose the paths it read, so these follow its cache layout."""
+    major, _, minor = str(release).partition(".")
+    directory = Path(cache) / f"{major}.{minor or '0'}"
+    return [
+        directory / f"{prefix}_metadata_r{major}.tsv.gz"
+        for prefix in ("bac120", "ar53")
+    ]
 
 
 def load_ltp_release(
     con, release, cache_dir=None, listing=LTP_RELEASES, downloads=LTP_RELEASES
 ):
     """load_ltp on an LTP release's csv, read once into the cache in pltax's LTP
-    parquet layout."""
+    parquet layout, and recorded in build_inputs as the csv downloaded: the parquet
+    keeps the listing it was looked up in, and the csv's URL, size and SHA-256.
+
+    A cached release written from another listing, or before miintax kept the csv's
+    checksum, is refused, naming the file."""
     path = cache_root(cache_dir) / "ltp" / f"{release}.parquet"
-    try:
-        _cached(
-            con,
-            path,
-            lambda: _ltp_csv(ltp_release_url(con, release, listing, downloads)),
-            source=listing,
+    if path.is_file():
+        _check_source(con, path, listing)
+        metadata = _kv_metadata(con, path)
+        if not all(key in metadata for key in _CSV_KEYS):
+            raise ValueError(
+                f"{path} was cached before miintax kept the checksum of LTP's csv, so "
+                "a build from it can't say what it read: remove it, and the next "
+                "build downloads the csv again"
+            )
+    else:
+        try:
+            _cache_ltp_release(
+                con, path, ltp_release_url(con, release, listing, downloads), listing
+            )
+        except duckdb.Error as error:
+            raise ValueError(f"cannot read LTP release {release}: {error}") from error
+        metadata = _kv_metadata(con, path)
+    _load_ltp(con, path)
+    url, size, sha256 = (metadata[key] for key in _CSV_KEYS)
+    _add_input(con, "LTP", listing, release, url, int(size), sha256)
+
+
+def _cache_ltp_release(con, path, url, listing):
+    """Download LTP's csv from url once, and write it to path as parquet, keeping the
+    listing and the csv's URL, size and SHA-256 in its metadata. The csv goes to
+    '<path>.csv.part' and the parquet to '<path>.part', which is renamed into place,
+    so path never holds a partial file; the csv is removed afterwards."""
+    found = con.execute(
+        "SELECT content, octet_length(content), sha256(content) "
+        f"FROM read_blob({path_literal(url)})"
+    ).fetchall()
+    if len(found) != 1:
+        raise ValueError(
+            f"cannot download LTP's csv {url}: it names {len(found)} files"
         )
-    except duckdb.Error as error:
-        raise ValueError(f"cannot read LTP release {release}: {error}") from error
-    load_ltp(con, path)
+    content, size, sha256 = found[0]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    csv = path.with_name(path.name + ".csv.part")
+    partial = path.with_name(path.name + ".part")
+    metadata = dict(zip(_CSV_KEYS, (url, str(size), sha256), strict=True))
+    metadata[_SOURCE_KEY] = listing
+    pairs = ", ".join(f"{key}: {literal(value)}" for key, value in metadata.items())
+    csv.write_bytes(content)
+    try:
+        con.execute(
+            f"COPY ({_ltp_csv(csv)}) TO {literal(partial)} "
+            f"(FORMAT parquet, KV_METADATA {{{pairs}}})"
+        )
+    finally:
+        csv.unlink()
+    partial.replace(path)
+    log.info("cached %s", path)

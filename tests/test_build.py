@@ -4,11 +4,17 @@ csv, a taxdump and a tree, as the reference build reads them.
 """
 
 import importlib.metadata
+import shutil
+import tarfile
+from collections import Counter
+from pathlib import Path
 
 import pytest
-from input_files import BUILD_PRIMARY, BUILD_SECONDARY, write_build_inputs
+from input_files import BUILD_PRIMARY, BUILD_SECONDARY, recorded, write_build_inputs
 
+import miintax.corrections
 import miintax.pipeline
+import miintax.sources
 from miintax.output import write_outputs
 from miintax.pipeline import build
 from miintax.sources import load_gtdb, load_ltp
@@ -170,3 +176,169 @@ def test_build_needs_one_source_of_each(con, tmp_path, change, message):
     with pytest.raises(ValueError, match=message):
         build(con, **inputs)
     assert "gtdb_raw" not in tables_of(con)
+
+
+# --- the inputs and the ledger ---------------------------------------------------------
+
+
+def test_a_build_records_its_inputs_with_their_checksums(con, tmp_path):
+    """build_inputs names each file a build read, by role, with the source it was
+    given, its size and its SHA-256, so the ledger can say exactly what a build was
+    made from. A taxdump directory is the two files miint reads from it; without a
+    corrections file, miintax's own is an input too."""
+    inputs = write_build_inputs(tmp_path)
+    build(con, **inputs)
+    got = con.execute(
+        "SELECT role, source, release, path, bytes, sha256 FROM build_inputs"
+    ).fetchall()
+    taxdump = inputs["taxdump"]
+    corrections = miintax.corrections.LTP_CORRECTIONS
+    assert sorted(got) == sorted(
+        [
+            recorded(
+                "GTDB metadata", inputs["gtdb_metadata"][0], inputs["gtdb_metadata"][0]
+            ),
+            recorded("LTP", inputs["ltp"], inputs["ltp"]),
+            recorded("NCBI taxdump", taxdump, f"{taxdump}/names.dmp"),
+            recorded("NCBI taxdump", taxdump, f"{taxdump}/nodes.dmp"),
+            recorded("tree", inputs["tree"], inputs["tree"]),
+            recorded("LTP corrections", corrections, corrections),
+        ]
+    )
+
+
+def test_a_given_corrections_file_is_an_input(con, tmp_path):
+    """A build with another corrections file than miintax's own says so: that file is
+    the build's corrections input."""
+    path = tmp_path / "corrections.ndjson"
+    path.write_text("")
+    build(con, **write_build_inputs(tmp_path), ltp_corrections=str(path))
+    got = con.execute(
+        "SELECT role, source, release, path, bytes, sha256 FROM build_inputs "
+        "WHERE role = 'LTP corrections'"
+    ).fetchall()
+    assert got == [recorded("LTP corrections", str(path), path)]
+
+
+def test_a_build_keeps_its_ledger(con, tmp_path):
+    """build() ends with the ledger table, one row per record it read, which the
+    database keeps for inspection: the tiny build's two LTP records and three GTDB
+    genomes, the genome with only a domain included."""
+    build(con, **write_build_inputs(tmp_path))
+    got = con.execute("SELECT source, id FROM ledger ORDER BY source, id").fetchall()
+    assert got == [
+        ("GTDB", "G000000001"),
+        ("GTDB", "G000000003"),
+        ("GTDB", "G000000004"),
+        ("LTP", "AB000001"),
+        ("LTP", "AB000002"),
+    ]
+
+
+def test_without_a_taxdump_a_build_reads_ncbis_current_dump_through_the_cache(
+    con, tmp_path, monkeypatch
+):
+    """With no taxdump, build() has load_ncbi download NCBI's current dump into the
+    cache directory, so the file read can be checksummed like any other."""
+    inputs = write_build_inputs(tmp_path)
+    path = inputs.pop("taxdump")
+    calls = []
+
+    def load_ncbi(con, taxdump=None, cache_dir=None):
+        calls.append((taxdump, cache_dir))
+        miintax.sources.load_ncbi(con, path)
+
+    monkeypatch.setattr(miintax.pipeline, "load_ncbi", load_ncbi)
+    cache = str(tmp_path / "cache")
+    build(con, **inputs, cache_dir=cache)
+    assert calls == [(None, cache)]
+
+
+INPUTS = "SELECT role, source, release, path, bytes, sha256 FROM build_inputs"
+
+# The tiny build's ledger: its two LTP records and its three GTDB genomes.
+TINY_IDS = ["AB000001", "AB000002", "G000000001", "G000000003", "G000000004"]
+
+
+def test_inputs_given_as_urls_are_each_downloaded_once(con, tmp_path, serve):
+    """An input given as a URL is downloaded once, and the build reads and checksums
+    that copy. A second download for the checksum could get other bytes than the build
+    read, if the file changed on the server in between, and would fetch a large GTDB
+    file twice. Each served file gets one GET, and build_inputs records the URL with
+    the served file's size and SHA-256."""
+    inputs = write_build_inputs(tmp_path)
+    with tarfile.open(tmp_path / "taxdump.tar.gz", "w:gz") as archive:
+        for name in ("names.dmp", "nodes.dmp"):
+            archive.add(Path(inputs["taxdump"]) / name, arcname=name)
+    shutil.copy(miintax.corrections.LTP_CORRECTIONS, tmp_path / "corrections.ndjson")
+    base, server = serve(tmp_path)
+    files = {
+        "GTDB metadata": "bac120_metadata_r232.tsv",
+        "LTP": "ltp.csv",
+        "NCBI taxdump": "taxdump.tar.gz",
+        "tree": "tree.nwk",
+        "LTP corrections": "corrections.ndjson",
+    }
+    url = {role: f"{base}/{name}" for role, name in files.items()}
+    build(
+        con,
+        gtdb_metadata=[url["GTDB metadata"]],
+        ltp=url["LTP"],
+        taxdump=url["NCBI taxdump"],
+        tree=url["tree"],
+        ltp_corrections=url["LTP corrections"],
+    )
+    expected = []
+    for role, name in files.items():
+        local = recorded(role, url[role], tmp_path / name)
+        expected.append((*local[:3], url[role], *local[4:]))
+    assert sorted(con.execute(INPUTS).fetchall()) == sorted(expected)
+    gets = Counter(path for method, path in server.requests if method == "GET")
+    assert gets == {f"/{name}": 1 for name in files.values()}
+    ids = con.execute("SELECT id FROM ledger ORDER BY id").fetchall()
+    assert [id for (id,) in ids] == TINY_IDS
+
+
+@pytest.mark.parametrize("gtdb", ["file", "directory"])
+def test_input_paths_with_glob_characters_name_those_files(con, tmp_path, gtdb):
+    """DuckDB's readers take a glob, and read a path as it is named only when the glob
+    matches nothing, so 'in[1]/ltp.csv' would read 'in1/ltp.csv' where one exists. A
+    build reads, and records, the files named: here the inputs are in 'in[1]', and
+    'in1' beside it holds other files under the same names, for each input and for a
+    GTDB source given as a file or as its directory."""
+    real = tmp_path / "in[1]"
+    real.mkdir()
+    inputs = write_build_inputs(real)
+    corrections = real / "corrections.ndjson"
+    shutil.copy(miintax.corrections.LTP_CORRECTIONS, corrections)
+    taxdump = Path(inputs["taxdump"])
+    named = [
+        Path(inputs["gtdb_metadata"][0]),
+        Path(inputs["ltp"]),
+        taxdump / "names.dmp",
+        taxdump / "nodes.dmp",
+        Path(inputs["tree"]),
+        corrections,
+    ]
+    for path in named:
+        decoy = tmp_path / "in1" / path.relative_to(real)
+        decoy.parent.mkdir(parents=True, exist_ok=True)
+        decoy.write_text("decoy\n")
+    source = str(real) if gtdb == "directory" else inputs["gtdb_metadata"][0]
+    build(
+        con,
+        **inputs | {"gtdb_metadata": [source]},
+        ltp_corrections=str(corrections),
+    )
+    assert sorted(con.execute(INPUTS).fetchall()) == sorted(
+        [
+            recorded("GTDB metadata", source, named[0]),
+            recorded("LTP", inputs["ltp"], named[1]),
+            recorded("NCBI taxdump", inputs["taxdump"], named[2]),
+            recorded("NCBI taxdump", inputs["taxdump"], named[3]),
+            recorded("tree", inputs["tree"], named[4]),
+            recorded("LTP corrections", str(corrections), corrections),
+        ]
+    )
+    ids = con.execute("SELECT id FROM ledger ORDER BY id").fetchall()
+    assert [id for (id,) in ids] == TINY_IDS

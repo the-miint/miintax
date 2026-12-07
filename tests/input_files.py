@@ -1,8 +1,12 @@
 """Writers for small input files in the formats miintax reads: GTDB's TSVs, LTP's csv
 and a taxdump's .dmp files, whole sets of them for a build, and the lineages of an
-output's lines, which miintax check and diff read."""
+output's lines, which miintax check and diff read; and the build_inputs row a build
+records for a file it read."""
 
 import gzip
+import hashlib
+import json
+import os
 
 from miintax.constants import RANKS, TAGS
 
@@ -54,6 +58,22 @@ def write_ltp(path, records, encoding="cp1252"):
     return str(path)
 
 
+def recorded(role, source, path, release=None):
+    """The build_inputs row for a file a build read: its role, the source given, the
+    release, the file's absolute path, its size and its SHA-256, as sha256sum gives
+    it."""
+    with open(path, "rb") as f:
+        data = f.read()
+    return (
+        role,
+        str(source),
+        release,
+        os.path.abspath(path),
+        len(data),
+        hashlib.sha256(data).hexdigest(),
+    )
+
+
 def write_dmp(path, records):
     """A taxdump .dmp file: fields separated by '\\t|\\t', lines ending '\\t|'."""
     path.write_text("".join("\t|\t".join(r) + "\t|\n" for r in records))
@@ -78,6 +98,80 @@ BUILD_SECONDARY = (
     "AB000002\td__Bacteria; p__Bacillota; c__Bacilli; o__Bacillales; "
     "f__Bacillaceae; g__Bacillus; s__Bacillus novus\n"
 )
+
+
+def genome(n):
+    """GTDB's accession of genome n, and the tree's id for it: RS_GCF_<n, nine
+    digits>.1 and G<n, nine digits>."""
+    return f"RS_GCF_{n:09d}.1", f"G{n:09d}"
+
+
+def gtdb_taxonomy(lineage):
+    """GTDB's taxonomy string for untagged labels separated by ';', domain down: every
+    rank tagged, the ranks past the last label empty, as GTDB writes them."""
+    labels = lineage.split(";")
+    padded = [*labels, *[""] * (len(RANKS) - len(labels))]
+    return ";".join(
+        TAGS[rank] + label for rank, label in zip(RANKS, padded, strict=True)
+    )
+
+
+def write_inputs(directory, gtdb, ltp, ncbi, newick, corrections=()):
+    """Write a build's inputs into directory, and return them as build()'s keyword
+    arguments:
+    - gtdb, (n, lineage, ncbi_species_taxid, type designation) rows: genome n's
+      metadata (see genome), its lineage untagged (see gtdb_taxonomy); a genome with
+      no taxid gets the root's, 1, and one with no designation is not type material,
+      so neither links a record to a type strain;
+    - ltp, (accession, species, lineage) rows: LTP's csv;
+    - ncbi, (taxid, name, name_class, rank) rows: a taxdump directory, each taxid a
+      child of the root, with the root's own names;
+    - newick: the tree;
+    - corrections: dicts, one correction each, written one per line; none gives an
+      empty file, which corrects nothing."""
+    metadata = write_tsv(
+        directory / "bac120_metadata_r232.tsv",
+        METADATA_COLUMNS,
+        [
+            [
+                genome(n)[0],
+                gtdb_taxonomy(lineage),
+                str(taxid or 1),
+                designation or "not type material",
+            ]
+            for n, lineage, taxid, designation in gtdb
+        ],
+    )
+    path = directory / "ltp.csv"
+    taxdump = directory / "taxdump"
+    taxdump.mkdir()
+    node = ["", "0", "0", "11", "0", "0", "0", "0", "0", ""]
+    ranks = {1: "no rank"} | {taxid: rank for taxid, _, _, rank in ncbi}
+    write_dmp(
+        taxdump / "nodes.dmp",
+        [[str(taxid), "1", rank, *node] for taxid, rank in ranks.items()],
+    )
+    write_dmp(
+        taxdump / "names.dmp",
+        [
+            ["1", "root", "", "scientific name"],
+            *[
+                [str(taxid), name, "", name_class]
+                for taxid, name, name_class, _ in ncbi
+            ],
+        ],
+    )
+    tree = directory / "tree.nwk"
+    tree.write_text(newick + "\n")
+    fixes = directory / "corrections.ndjson"
+    fixes.write_text("".join(json.dumps(c) + "\n" for c in corrections))
+    return {
+        "gtdb_metadata": [str(metadata)],
+        "ltp": write_ltp(path, ltp),
+        "taxdump": str(taxdump),
+        "tree": str(tree),
+        "ltp_corrections": str(fixes),
+    }
 
 
 def write_build_inputs(directory):

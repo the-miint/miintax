@@ -41,8 +41,8 @@ from miintax.lineage import (
     written_genus,
     written_species,
 )
-from miintax.sources import build_ltp_lineage, ltp_records
-from miintax.sql import literal
+from miintax.sources import build_ltp_lineage, fetched, ltp_records, record_input
+from miintax.sql import literal, path_literal
 
 log = logging.getLogger(__name__)
 
@@ -122,15 +122,17 @@ def _problem(j):
     END"""
 
 
-def _read(con, path):
+def _read(con, path, name=None):
     """Create ltp_correction_records(line, accession, kind, original, corrected,
     ncbi_taxid, evidence) from the corrections file at path, raising ValueError, naming
-    the lines, unless every line is a well-formed correction and no accession has two."""
-    where = f"LTP corrections {path}"
+    the lines, unless every line is a well-formed correction and no accession has two.
+    name, if given, names the file in errors in place of path."""
+    where = f"LTP corrections {path if name is None else name}"
     try:
-        # read_text gives no row for a missing file, and one per file a glob matches.
+        # read_text gives no row for a missing file; path is escaped, so its glob
+        # matches only itself.
         named = con.execute(
-            f"SELECT count(*) FROM read_text({literal(str(path))})"
+            f"SELECT count(*) FROM read_text({path_literal(path)})"
         ).fetchone()[0]
     except duckdb.Error as error:
         raise ValueError(f"cannot read {where}: {error}") from error
@@ -141,7 +143,7 @@ def _read(con, path):
             f"""CREATE TEMP TABLE ltp_correction_lines AS
             WITH text AS (
                 SELECT string_split(content, chr(10)) AS lines
-                FROM read_text({literal(str(path))})
+                FROM read_text({path_literal(path)})
             ),
             numbered AS (
                 SELECT {trim("unnest(lines)")} AS text,
@@ -325,13 +327,21 @@ def correct_ltp(con, path=LTP_CORRECTIONS):
     Needs ltp_raw, ltp_lineage, ncbi_names and gtdb_lineage. Creates
     ltp_corrections(accession, kind, original, corrected, found, ncbi, gtdb, outcome):
     each correction, the value LTP has, whether NCBI and GTDB confirm it (NULL for a
-    lineage fix), and its outcome. Raises ValueError for a malformed file or a stale
-    correction, naming them; ltp_corrections stays, for inspection."""
-    try:
-        _read(con, path)
-        _judge(con)
-    finally:
-        con.execute("DROP TABLE IF EXISTS ltp_correction_records")
+    lineage fix), and its outcome; and ltp_correction_evidence(accession, evidence),
+    why each was made. Raises ValueError for a malformed file or a stale correction,
+    naming them; ltp_corrections stays, for inspection. The file is recorded in
+    build_inputs."""
+    with fetched(con, path) as copy:
+        try:
+            _read(con, copy, name=path)
+            _judge(con)
+            con.execute(
+                "CREATE TABLE ltp_correction_evidence AS "
+                "SELECT accession, evidence FROM ltp_correction_records ORDER BY line"
+            )
+        finally:
+            con.execute("DROP TABLE IF EXISTS ltp_correction_records")
+        record_input(con, "LTP corrections", path, path, copy=copy)
     _report(con, path)
     _apply(con)
     counts = dict(

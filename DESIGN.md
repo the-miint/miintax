@@ -727,10 +727,12 @@ STRUCT(domain, phylum, class, "order", family, genus, species, strain)  -- all V
 | `gtdb_raw` | accession, gtdb_taxonomy, subset (`bacteria`/`archaea`; `failed` for qc_failed rows until M10), ncbi_species_taxid (BIGINT), gtdb_type_designation_ncbi_taxa (M9): the metadata as read | M3 |
 | `ltp_raw` | accession, species, lineage: LTP's csv as read | M3 |
 | `build_info` | item (`miintax`/`duckdb`/`miint`), version: what the build ran with | M14 |
+| `build_inputs` | role (`GTDB metadata`/`LTP`/`NCBI taxdump`/`tree`/`LTP corrections`), source, release, path, bytes, sha256: each file the build read, recorded by the loader that read it: the source given, the release where there is one, the file's absolute path, its size and SHA-256 (DuckDB's `read_blob`). A taxdump directory is its `names.dmp` and `nodes.dmp`, a GTDB directory its metadata files; an LTP release's path is its csv's URL, the csv not being kept | M16 |
 | `ncbi_names` | taxid, name, name_class, rank; `superkingdom` read as `domain` (M13), through miint's `lineage_rank` (M14) | M3 |
 | `tree` | node_index, parent_index, name, branch_length, edge_id, is_tip (the `read_newick` schema) | M3 |
 | `gtdb_lineage` | id (`G#########`), accession, subset, ncbi_species_taxid, gtdb_type_designation_ncbi_taxa (M9), lineage, lin; without the records whose lineage, as GTDB wrote it, has no label below the domain (M10). A lineage `parse_lineage` can't read, or a name `gtdb_label` can't split, fails the build, counting them and naming each by accession (M14) | M3 |
 | `ltp_lineage` | id, lineage, lin: each LTP record's lineage with its species appended, its whitespace normalized and its correction applied (M13) | M3 |
+| `ltp_correction_evidence` | accession, evidence: why each correction in the corrections file was made | M16 |
 | `ltp_corrections` | accession, kind (`spelling`/`renaming`/`lineage`), original, corrected, found, ncbi, gtdb, outcome (`applied`/`already corrected`/`not in input`/`no evidence`/`stale`): each correction, the value LTP has, whether NCBI and GTDB confirm it (NULL for a lineage fix) and its outcome | M13 |
 | `ltp_name_forms` | id, form (`written`/`lineage`), name, genus, ncbi_status (`scientific name`/`other name`/`unknown`), current: for each LTP record whose binomial names another genus than its lineage, both forms of its name, as matched (the genus's base name and the epithet's first word), NCBI's status of each and which is current. Where it is the binomial as written, `ltp_lineage`'s lin has taken its genus | M15 |
 | `polyphyly` | rank, taxon, is_poly | M4 |
@@ -755,6 +757,7 @@ STRUCT(domain, phylum, class, "order", family, genus, species, strain)  -- all V
 | `secondary_fill` | id, lin, anchor, piece, in_pieces, left_out: each LTP record whose final lineage lacks a rank, its line completed from LTP and anchored to GTDB, the anchor's rank (NULL without one), whether the anchor is the one piece of a genus GTDB has only in pieces that the final lineage allows, whether the genus is filled from LTP and GTDB has it only in pieces, and whether the line is left out. `WHERE in_pieces AND NOT piece` lists the lines that keep LTP's plain genus | M11 |
 | `secondary_names` | id, written, line_genus, source (`LTP`/`NCBI`/`GTDB`/`none`), name: for each `secondary_fill` row with a species, LTP's binomial, the base name of the line's genus, and the published name in that genus its species takes, if any; `none` leaves the line out | M15 |
 | `taxonomy_primary`, `taxonomy_secondary` | id, domain, phylum, class, "order", family, genus, species, strain, lineage: the records written to the two TSVs | M6 |
+| `ledger` | the ledger's columns (§4.5): one row per record read, every LTP record and every GTDB genome (those with only a domain from `gtdb_raw`), LTP's first, each in id order; NULL where a column doesn't apply, never `''` | M16 |
 | `provenance` | id, source (`ltp`/`gtdb`), method, rank, n_alternatives, matched_gtdb_id: one row per distinct id in `taxonomy_primary`; NULLs for GTDB records | M6 |
 | `lines` | file (`primary`/`secondary`), id, lineage: the lines of the two TSVs, a view of the taxonomy tables | M8 |
 | `line_taxa` | file, id, lineage, domain … strain: each line's rank columns, which I1, I2, I4 and I6 check; a view of the taxonomy tables | M14 |
@@ -788,6 +791,29 @@ with the most general rank that changed and each side's provenance for the id.
 - **Provenance** for every record (§4.6), in the database only (Q8, decided in M6).
 - **The database** is kept, by default at `<prefix>.duckdb`. It holds every stage, the
   taxonomy tables and provenance. No parquet is written (Q8).
+- **The ledger** (M16): `<prefix>.ledger.tsv.gz`, which `write_ledger` writes from the
+  `ledger` table after `write_outputs` has written the two files, and only then: it
+  records their SHA-256, and fails, naming the file, without them. UTF-8,
+  tab-separated, gzipped, readable with `zcat` and with DuckDB's
+  `read_csv(FILE, delim = '\t', comment = '#', header = true)`.
+  - A header block of lines starting `# ` says what the file is: the build and when it
+    was written (UTC), the software (`build_info`), each input (`build_inputs`: role,
+    source, release, path, bytes, SHA-256), each file written with it and its SHA-256,
+    the invariants (and, written with `--allow-violations`, that the files are for
+    measuring, never a release), the rows, the format, and each column and each value
+    of the coded columns, with what an empty field means.
+  - Then a header row and one row per record, LTP's records first, then GTDB's genomes,
+    each in id order. The columns: `id`, `source`, `accession`, `name`,
+    `input_lineage`, `in_tree`, `primary`, `secondary`, `method`, `rank`,
+    `n_alternatives`, `decision`, `correction`, `name_forms`, `ncbi_taxa`,
+    `type_genomes`, `type_strain`, `name_match`, `nearest_genome`, `placement`,
+    `checks`, `consensus`, `secondary_name`, `used_by`; `miintax/ledger.py` describes
+    each, and the header block carries the descriptions.
+  - `decision` says what the build did to the record, and why, in sentences from fixed
+    templates (fixed by `tests/test_ledger.py`), in the order the build decides.
+  - A field holding several values separates them with `; `. No field holds a tab, a
+    line break, `#` (DuckDB's reader ends a row there) or `"`; the write fails, naming
+    the records, if one would.
 - **Invariants** (M8, Q10): the build checks I1–I4 and I6 before writing: I3 on its
   lines, the others on its taxonomy tables' rank columns, with miint's
   `taxonomy_violations` (M14). I6 (M14): every name is one tax2tree accepts, none
@@ -830,9 +856,9 @@ with the most general rank that changed and each side's provenance for the id.
   | `--ltp` | |
   | `--ltp-release LTP_MM_YYYY` | instead of `--ltp`: that LTP release's csv, downloaded once |
   | `--ltp-corrections PATH` | corrections to LTP's records, one JSON object per line; default miintax's own, `miintax/data/ltp-corrections.ndjson`; an empty file corrects nothing; a missing file exits 2 (M13) |
-  | `--taxdump` | a `.tar.gz` or an extracted directory; omitted, miint's current dump |
+  | `--taxdump` | a `.tar.gz` or an extracted directory; omitted, NCBI's current dump, downloaded into the miintax cache once a day (M16) |
   | `--tree` | Newick only (Q6); required |
-  | `--output PREFIX` | required; a file prefix, not a directory; its directory must exist; an existing `PREFIX.primary.tsv` or `PREFIX.secondary.tsv` is refused |
+  | `--output PREFIX` | required; a file prefix, not a directory; its directory must exist; an existing `PREFIX.primary.tsv`, `PREFIX.secondary.tsv` or `PREFIX.ledger.tsv.gz` (M16) is refused |
   | `--database PATH` | default `PREFIX.duckdb`; `:memory:` keeps nothing; an existing file is refused |
   | `--miint-extension PATH` | |
   | `--allow-violations` | write the TSVs even if an invariant is violated (M8, §4.5) |
@@ -845,7 +871,8 @@ with the most general rank that changed and each side's provenance for the id.
   it is. Both TSVs are checked before either is written.
 
   A build whose outputs violate an invariant writes no TSV and exits 1, unless
-  `--allow-violations` is given (§4.5).
+  `--allow-violations` is given (§4.5). After the two files, a build writes the ledger,
+  `PREFIX.ledger.tsv.gz` (M16), and an existing one is refused as the TSVs are.
 
   A release shortcut (`--gtdb-release R`, `--ltp-release LTP_MM_YYYY`) downloads its
   files once into the miintax cache (`$MIINTAX_CACHE_DIR`, else
@@ -856,7 +883,13 @@ with the most general rank that changed and each side's provenance for the id.
     miint trusts a complete cached file, so a cache shared between two GTDB mirrors is
     not refused; miintax's own cache did refuse it until M5b.
   - **LTP:** read through httpfs once and cached as parquet under `ltp/`. Its download
-    URL is looked up in its release API (M3 plan).
+    URL is looked up in its release API (M3 plan). The csv is downloaded once, and its
+    URL, size and SHA-256 are kept in the parquet's metadata (M16); a release cached
+    before M16, without them, is refused, naming the file, which can be removed.
+  - **NCBI** (M16): with no `--taxdump`, NCBI's current dump is downloaded, as served,
+    to `ncbi/taxdump-YYYY-MM-DD.tar.gz` under the UTC date, and read from there; that
+    day's later builds reuse it. miint's own download is never used: miint doesn't
+    expose its file, so the build couldn't record its checksum.
 - **`miintax check PREFIX --tree NEWICK [--details PATH]`** (M8) checks I1–I4 and I6
   on `PREFIX.primary.tsv`, `PREFIX.secondary.tsv` and the tree, so any output can be
   checked, pltax's included. It reads the lines with `parse_lineage` (M14): a line it
@@ -879,7 +912,7 @@ with the most general rank that changed and each side's provenance for the id.
   read with `read_parquet`. Anything else is LTP's csv: no header, tab-separated, `"` as
   quote and escape, cp1252. The dialect is never guessed.
 - **No state relative to the current directory and no side effects at import.** NCBI data
-  is read through miint, which keeps its own cache.
+  is read through miint, from a taxdump given or the dump miintax caches.
 - **LTP encoding.** LTP is read as cp1252 (`encoding = 'windows-1252'`, through DuckDB's
   `encodings` extension), exactly as pltax decoded it.
   - A byte cp1252 leaves undefined fails, as it did in pltax.
@@ -6125,8 +6158,14 @@ the parity tier wasn't run, and F8 changes it (below).
 
 ### M16: A public ledger
 
-*Status: proposed (2026-12-03), at the user's request. Its open questions wait for the
-user. Plan: required.*
+*Status: done (2026-12-07); reviewed and approved. Plan: required, approved on
+2026-12-04 with the one expected value it changes. Q23–Q25 were answered on
+2026-12-04 (below), the plan's Q26 and Q27 the same day, and Q28–Q32 during red, green
+and refactor. The review changed two expected values with the user's permission:
+AB000041's and AB000042's decisions, in the consensus's short form. The measurements
+ran on teedee, whose copy of the reference inputs is in
+`~/dev/miintax-measurement-data/`; the last reference build is `builds/m16-review2`.
+The phase commits are on `m16-phases-backup`.*
 
 - **Goal:** with every build, a ledger that can be shared publicly: what was done to
   each record and why, self-describing, with its evidence and exact accessions (the
@@ -6136,13 +6175,564 @@ user. Plan: required.*
   the database; the evidence (type genomes, nearest genomes, NCBI names, corrections,
   genus checks, secondary names) is spread over its tables; `miintax diff --details`
   says what changed between two builds, not why.
-- **Open questions:**
-  - Q23: the format: one TSV with a described header, JSON Lines with a schema, or a
-    Frictionless data package (a `datapackage.json` describing each file's columns)?
-  - Q24: the unit: a row per record (its final lineage and every decision on it) or a
-    row per decision?
-  - Q25: the contents: every LTP record, or only those miintax changes from LTP's own
-    lineage? GTDB's records, which keep GTDB's lineage? The inputs' versions and sums?
+- **Decided (2026-12-04), the user:**
+  - Q23, the format: TSV, with no Frictionless `datapackage.json` beside it; the
+    TSV describes itself. The user: "lets just make our ledger not suck."
+  - Q24, the unit: a row per record, its final lineage and every decision on it.
+  - Q25, the contents: every record, LTP's and GTDB's genomes alike; the inputs'
+    versions; and their checksums.
+
+#### M16 plan
+
+*Measured on 2026-12-04, on teedee, with a prototype (`m16-prototype/ledger_proto.py
+BUILD.duckdb OUT.tsv`) that builds a ledger from a build's tables, here
+`builds/m15-review`'s.*
+
+##### What the prototype shows
+
+- **Every record:** 921,627 rows, 20,286 LTP records and 901,341 GTDB genomes, of which
+  17,623 and 11,177 are tree tips. Built and written in 0.5 s.
+- **Size:** 228 MB as text, 19.5 MB gzipped. The GTDB genomes outside the tree, a line
+  each, make most of it.
+- **Every decision is in the build's tables already:** the corrections, the name forms,
+  NCBI taxa, type genomes and the type-strain outcome, the name match, the nearest
+  genome, the placement, the checks, the consensus parent and the secondary name. A
+  row joins them by id. What a build doesn't record yet is its inputs: their sources,
+  releases, sizes and checksums.
+- **Checksums are cheap:** DuckDB's `sha256(content) FROM read_blob(path)` hashes every
+  reference input, 386 MB, in 0.7 s, and agrees with `sha256sum` and GTDB's
+  `SHA256SUMS`.
+- **The prototype's decision column is too terse to be useful.** AB331730 says "GTDB
+  lineage of its type strain genome": it doesn't say that its two type genomes agree
+  only to genus, or that no species is published for it in *Spirillospora*, which is
+  why it has no secondary line. The plan's decision column says what happened, step
+  by step, as the templates below do.
+
+##### The file
+
+`<prefix>.ledger.tsv.gz` (Q26), written by `write_outputs` beside the two TSVs, and only
+when they are written. UTF-8, tab-separated, gzipped. Readable with `zcat`, and with
+DuckDB as `read_csv(path, delim = '\t', comment = '#', header = true)` (checked on
+DuckDB 2.0).
+
+**The header block,** lines starting with `# `, says what the file is, so it can be
+read alone:
+- what the file is, in a sentence; the build's prefix and when it was written (UTC);
+- the software: miintax's, DuckDB's and miint's versions (`build_info`);
+- each input: its role (GTDB metadata, LTP, NCBI taxdump, tree, LTP corrections), its
+  source (a path, a URL or a release), its release where known, its size in bytes and
+  its SHA-256;
+- each output file written with it: its name, size and SHA-256;
+- the invariants: "all hold", or, written with `--allow-violations`, each violated
+  invariant and its count;
+- the rows: how many, of LTP and of GTDB;
+- each column: its name and meaning, and how an empty field reads;
+- each value of the coded columns (`method`, `type_strain`, the check and consensus
+  outcomes, `secondary_name`'s sources): what it means.
+
+Then one header row, then one row per record: LTP's records first, then GTDB's
+genomes, each by id.
+
+**The columns.** A field holding several values separates them with `; `. An empty
+field means the column doesn't apply to the record, which the header block says per
+column. No field may hold a tab or a line break; the write fails, naming the ids, if
+one would.
+
+| Column | LTP records | GTDB genomes |
+|---|---|---|
+| `id` | the record's accession, as the tree names it | the tree's name for the genome (G#########) |
+| `source` | `LTP` | `GTDB` |
+| `accession` | the 16S sequence's accession | GTDB's genome accession (RS_GCF_…, GB_GCA_…) |
+| `name` | the species as LTP writes it | GTDB's species |
+| `input_lineage` | LTP's lineage as written, before corrections | GTDB's taxonomy string |
+| `in_tree` | `yes` or `no` | `yes` or `no` |
+| `primary` | the primary file's lineage, or empty | the same |
+| `secondary` | the secondary file's lineage, or empty | empty |
+| `method`, `rank`, `n_alternatives` | provenance's | empty |
+| `decision` | what happened and why, in sentences (below) | in the tree and written with its own lineage, or not in the tree |
+| `correction` | an applied correction: kind, original → corrected, evidence | empty |
+| `name_forms` | each form of a name with two (written, lineage), NCBI's status, which is current | empty |
+| `ncbi_taxa` | the NCBI taxa its name finds: taxid, name, name class | empty |
+| `type_genomes` | its type genomes' accessions | empty |
+| `type_strain` | the type-strain outcome, and the rank where the tree conflicts | empty |
+| `name_match` | the exact pass's match: method, rank, taxon, and k of n where ambiguous | empty |
+| `nearest_genome` | accession, genus, species, distance, ties | empty |
+| `placement` | the placed rank, the piece, the genome beside it | empty |
+| `checks` | each genus or species check: the taxon, the outcome, the rank kept | empty |
+| `consensus` | the consensus parent's outcome and rank | empty |
+| `secondary_name` | the secondary species' source (LTP, GTDB, NCBI, none) and name | empty |
+| `used_by` | empty | the LTP records it is a type genome of, and the nearest genome of |
+
+**The decision column** reads as a few sentences, built from fixed templates in the
+order the build decides. Its exact words are fixed by the tests. For example:
+- a correction: "LTP's Staphylococcus urealyticus is corrected to Staphylococcus
+  ureilyticus.";
+- a followed name: "LTP files it under Nocardioides; its name as written, Nocardiopsis
+  alkaliphila, is NCBI's scientific name, so it takes Nocardiopsis.";
+- a type strain: "GTDB has 2 genomes of its type strain (RS_GCF_039529475.1,
+  RS_GCF_041463695.1), linked through NCBI taxid 454156, Actinomadura chokoriensis;
+  they agree to genus, which it takes.";
+- a name match and its check: "Its species isn't in GTDB; its genus, Sulfolobus, is.
+  Its nearest genome, RS_GCF_000011205.1, is in Sulfurisphaera, so it keeps only the
+  family they share.";
+- a placement, the consensus parent, a synonym chosen by the tree, an unassigned
+  record: one template each;
+- the lines: "Written to the primary file to family; its secondary line completes it
+  from LTP, with LTP's species." / "No species is published for it in Spirillospora,
+  so it has no secondary line." / "Not a tip of the tree, so not written."
+
+##### The inputs
+
+`build()` records `build_inputs(role, source, release, path, bytes, sha256)`: each input
+read, with the file actually read. For a local file, its path and its bytes' SHA-256,
+from DuckDB's `read_blob`. For the release shortcuts:
+- GTDB: miint keeps the release's files as served in miintax's cache; they are hashed
+  there.
+- LTP: the release's csv is cached as parquet. The csv's SHA-256 is computed when it is
+  downloaded and kept in the parquet's metadata, beside its URL, which the cache
+  already keeps.
+- NCBI, with no taxdump given: miint would read its current dump from a cache whose
+  path it doesn't expose (no setting, no function). So miintax downloads the current
+  dump itself, once a day, into its cache as `ncbi/taxdump-YYYY-MM-DD.tar.gz` (the
+  UTC date), as served, and gives miint that path (Q27). A day's dump already cached
+  is reused. Its URL is a module constant, which the tests point at a local file, as
+  the other shortcuts' are.
+
+The corrections file is an input too, so a build with another corrections file says
+so.
+
+##### The implementation
+
+- **`miintax/ledger.py`,** new: `build_ledger(con)` creates the table `ledger`, one row
+  per record, from the build's tables (as the prototype joins them), and its header
+  lines; `write_ledger(con, path, outputs)` writes them. It writes the lines as
+  `write_tsv` does, one text column with DuckDB's `COPY`, gzipped, after checking that
+  no field holds a tab or a line break.
+- **`sources.py`, `pipeline.py`:** `build_inputs`, filled by each loader; with no
+  taxdump, `load_ncbi` caches NCBI's current dump and reads that file (Q27), so
+  `ncbi_names_query` always takes a path.
+- **`output.py`:** `write_outputs` writes the ledger after the two files, with their
+  checksums, and only when it writes them; with `allow_violations` the header block
+  lists the violations.
+- **`cli.py`:** `miintax build`'s help names the ledger.
+- **Docs:** DESIGN §4.4 (`ledger`, `build_inputs`) and §4.5 (the ledger's contract);
+  CLAUDE.md's build command.
+
+##### Tests
+
+- **Red, in a new `tests/test_ledger.py`,** on the passes' fixtures:
+  - every record has one row: each LTP record and each GTDB genome, tips or not;
+  - the columns, in order, and the header block's lines: the software, each input
+    with its SHA-256 (checked against Python's `hashlib`), each output's, the rows,
+    each column and each coded value described;
+  - one test per decision path: a correction; a followed name; a type strain used, a
+    name going deeper, a tree contradicting the type genome; an exact species; a genus
+    fallback the tree agrees with, and one it cuts; a synonym the tree chooses; a
+    placement; the consensus parent extending, replacing and leaving a cut; an
+    unassigned record; a secondary line named from LTP, GTDB and NCBI, and one left
+    out; a record off the tree; a GTDB genome in the tree, used by records, and one
+    off it;
+  - the file reads back with DuckDB's `read_csv(..., comment = '#')`, row for row;
+  - a field with a tab fails the write, naming the id;
+  - the ledger is written only with the two files: not while an invariant is violated,
+    and with `allow_violations`, saying so.
+- **In `tests/test_build.py` and `tests/test_cli.py`:** a build records its inputs
+  with their checksums, the release shortcuts theirs, and `miintax build` writes the
+  ledger.
+- **In `tests/test_sources.py`:** with no taxdump, the current dump is downloaded once
+  into the cache under the day's date, reused that day, and read from there.
+- **Expected values:** one changes, with the user's permission:
+  `test_ncbi_names_query_without_a_taxdump_uses_mints_download` pins miint's own
+  download of the current dump, which Q27 replaces; it becomes the cache tests above.
+  No other changes. Measured: a pytest plugin
+  (`m16-prototype/m16_plugin.py`) makes `build()` create `build_inputs` and
+  `write_outputs` write a ledger file, and every tier passes with it (522 tests): the
+  tests that check no file is written look for the two TSVs or `out.*` when nothing is
+  written, and the ledger is written only with them.
+
+##### Exit
+
+A reference build writes the ledger; it has a row for every record; its header's
+checksums equal `sha256sum`'s; its primary and secondary columns equal the two files;
+and every tier passes.
+
+##### Decided (2026-12-04), the user
+
+- **Q26, compression:** gzipped, `<prefix>.ledger.tsv.gz` (19.5 MB on the reference
+  inputs, against 228 MB as text). `zcat`, `zgrep`, DuckDB and pandas read it directly.
+- **Q27, NCBI's current dump:** with no `--taxdump`, miintax downloads the current dump
+  into its own cache, dated, and gives miint that path, so every input has a
+  checksum.
+
+#### M16 red
+
+*2026-12-04. Three questions came up while writing the tests; the user answered them
+the same day.*
+
+##### Decided (2026-12-04), the user
+
+- **Q28, who writes the ledger:** the ledger reads tables only `build()` creates
+  (`ltp_raw`, `gtdb_raw`, `ltp_corrections`, `build_inputs`, `gtdb_lineage`'s
+  accession), and three tests in `test_output.py` call `write_outputs` on the passes'
+  tables alone. So `build()` ends with `build_ledger`, the `ledger` table, kept in the
+  database; `write_outputs` still writes only the two files; the CLI then calls
+  `write_ledger(con, prefix)`, which hashes the two files and fails, naming the
+  missing one, without them. The ledger can't be written without its files, no test
+  changes, and there is no path that skips the ledger. This replaces the plan's
+  "`write_outputs` writes the ledger".
+- **Q29, genomes with only a domain:** they have rows, from `gtdb_raw`, whose decision
+  says they are neither written nor searched: Q25 says every record. None are in the
+  reference inputs; the tiny build has one.
+- **Q30, an LTP release cached before M16:** its parquet has no csv checksum, so it is
+  refused, naming the file, as a cache written from another listing is: removing it
+  makes the next build download the csv again.
+
+##### The tests
+
+- **`tests/test_ledger.py`** runs three small builds from input files (written by the
+  new `input_files.write_inputs`), each once per module, not the passes' fixtures,
+  which lack `build()`'s tables: the names build (an exact species, a genus fallback
+  the tree agrees with and one it cuts, an unassigned record, a record off the tree,
+  a correction, a followed name, GTDB genomes in the tree, off it, and with only a
+  domain); the split build (a placement, a synonym the tree chooses, the consensus
+  parent extending, replacing and leaving a cut, with a name of two forms not
+  followed); the type-strain build (type strains used, with the secondary species
+  named from GTDB, from NCBI and not at all; a name going deeper; a tree contradicting
+  the type genome). Most path tests compare the whole row, so they fix every column's
+  format; the decision's words are fixed there. A scratch run checked that each record
+  takes its path in the build's own tables.
+- **The header block** is fixed line for line up to the rows: what the file is, the
+  build and when it was written (UTC), the software, each input
+  (`# input: ROLE; source: …[; release: …]; path: …; bytes: …; sha256: …`, in the
+  order GTDB metadata, LTP, NCBI taxdump, tree, LTP corrections), each output, the
+  invariants (a summary line, then one per invariant, as `miintax check` words them),
+  the rows, and three lines on the format and how to read it. Then one line per column,
+  in order, each saying what an empty field means (`# column NAME: … Empty: ….`), and
+  one per value of the coded columns (`# value COLUMN = VALUE: ….`).
+- **`build_inputs`** is filled by each loader, `load_tree` and `correct_ltp`
+  included. A local file's source is the path given and its path the file's absolute
+  path; a taxdump directory is the two files miint reads from it, and a GTDB directory
+  its metadata files. A GTDB release's source is the server's base URL, its path the
+  cached file. An LTP release's source is the listing it was looked up in, and its
+  path the csv's URL, since the csv isn't kept: its size and SHA-256 are the csv's,
+  kept in the parquet's metadata. NCBI's current dump: `load_ncbi(con, taxdump=None,
+  cache_dir=None, url=NCBI_TAXDUMP)`, filed under `utc_today()`; its source is the URL
+  and its release the date. `ncbi_names_query` takes a path, always.
+- **Expected values:** the one approved change. `test_ncbi_names_query_without_a_taxdump_uses_mints_download`
+  is gone; in its place are `test_ncbis_current_taxdump_is_on_ncbis_ftp_server`,
+  `test_ncbi_names_query_needs_a_taxdump` and the cache tests. No other existing line
+  of a test changed.
+- **The red run:** 16 failed and 4 errors (`test_ledger.py` can't import
+  `miintax.ledger`; three fixtures can't patch the missing `utc_today`), 500 passed,
+  22 parity tests skipped. Run against a stand-in `miintax.ledger`, every test in
+  `test_ledger.py` fails on the missing `ledger` table or `write_ledger`, so its builds
+  and helpers run. `test_a_build_that_violates_an_invariant_writes_no_ledger` passes
+  already, as it must: it guards green.
+
+##### Departures from the plan, besides Q28–Q30
+
+- **No field may hold `#` or `"` either.** DuckDB's reader, as the header block gives
+  it, ends a row at a `#` (checked: `see #3` reads as `see `) and reads `"` as a
+  quote. The prototype's ledger and the corrections file hold neither.
+- **The CLI refuses an existing `PREFIX.ledger.tsv.gz`**, as it refuses the two files,
+  so a ledger always describes the files beside it.
+- **`secondary_name` is empty for a record off the tree,** which has no secondary line
+  to name; `secondary_names` has rows for such records.
+- **The decision's templates,** as the tests fix them. One sentence or more per stage,
+  in the order the build decides: the correction; the name's two forms (followed or
+  not); the placement, or else the name match and the genus or species check; the
+  consensus parent; the type strain; the lines. A name match says which ranks below it
+  GTDB lacks ("Its species and genus aren't in GTDB; its family, X, is."); a match on
+  the other form of a two-form name says so. A placement supersedes the name match in
+  the decision; `name_match` still records it.
+
+#### M16 green
+
+*2026-12-06, on teedee.* Every test passes: 553 in the unit tier, in 11.6 s in
+parallel, and the 22 parity tests.
+
+##### The reference build
+
+`builds/m16-green`, from the reference inputs:
+- **Rows:** 921,627, one per record: 20,286 LTP records and 901,341 GTDB genomes, as
+  many as `ltp_raw` and `gtdb_raw` hold. No decision is empty.
+- **Checksums:** every input's SHA-256 in the header equals `sha256sum`'s, and the GTDB
+  files' equal GTDB's `SHA256SUMS`; so do the two output files'.
+- **The lineage columns** equal the two files: 28,800 primary and 2,553 secondary
+  lines.
+- **The two files** are byte for byte M15's (`builds/m15-review`): the ledger changes
+  no output.
+- **Size and time:** 19 MB gzipped. `build()`, `build_ledger` included, took 16.5 s;
+  `write_ledger` 3.2 s.
+- **The decisions,** sampled one per combination of method, rank and outcomes (103
+  combinations), read as the templates intend. Two problems, Q31 and Q32 below.
+
+##### Questions for the user
+
+- **Q31, `in_tree` reads as a BOOLEAN.** DuckDB's reader, as the header gives it,
+  types a yes/no column BOOLEAN (checked: from 3 rows up), so `SELECT *` gives `true`
+  and `false`. `test_the_file_reads_back_with_duckdb_row_for_row` passes only because
+  its `COLUMNS(*)::VARCHAR` is pushed into the reader, which then reads text. Options:
+  (a) keep `yes`/`no`, say in the header's reading line that DuckDB reads `in_tree` as
+  a BOOLEAN, and make the test compare the columns as typed; (b) write `true`/`false`.
+  Either changes expected values in `test_ledger.py`.
+- **Q32, a split taxon called absent.** "Its species and genus aren't in GTDB" uses
+  the header's sense of "in GTDB", a taxon GTDB has whole. But it reads as wrong where
+  GTDB has the taxon split, as for *Pseudomonas* or *Serratia*: 725 decisions on the
+  reference build say so of a genus GTDB splits, and 601 of such a species, of the
+  4,357 that list absent ranks. Proposed: name those ranks apart, as in "GTDB splits
+  its genus, Serratia, and its species and family aren't in GTDB; its order,
+  Enterobacterales, is." This changes the decisions of AB000041 and AB000042 in
+  `test_ledger.py`.
+
+##### Decided (2026-12-06), the user
+
+- **Q31:** (a). `in_tree` stays `yes`/`no`; the header's reading line says DuckDB reads
+  it as a BOOLEAN, `yes` as true, and `n_alternatives` as a BIGINT, and the readback
+  test compares the columns as typed.
+- **Q32:** yes. A rank below a match whose taxon GTDB splits is named as split.
+
+##### Deviations from the plan, besides those of "M16 red"
+
+- **`ltp_correction_evidence`,** a new table: the ledger gives each correction's
+  evidence, which `ltp_corrections` doesn't keep, and a test fixes that table's
+  columns.
+- **Shared helpers:** `sources.record_input`, `checksum` and `ROLES`;
+  `invariants.headlines` and `violated`, so the header words the invariants as
+  `miintax check` does.
+- **An LTP release's csv** is downloaded once with `read_blob`, which also gives its
+  size and SHA-256; it is written beside the cache, read into the parquet, and
+  removed, so the checksum is of the bytes parsed.
+- **`write_ledger`** writes to `<path>.part` and renames it into place, as the caches
+  do.
+
+##### Found, recorded for later
+
+- **miint doesn't say which files it read.** For a GTDB directory, miintax picks the
+  metadata files by miint's naming rule, and for a release it names the cached files
+  by miint's cache layout (`<major>.<minor>/<prefix>_metadata_r<major>.tsv.gz`). A
+  change to either in miint would be caught only by the tests. A miint function giving
+  the files a source or release resolves to would remove the copy: a request for the
+  miint team, if the user wants one.
+
+##### Mutation checks
+
+Each mutation below, applied alone, fails the tests named:
+- `#` allowed in a field: the `#` case of
+  `test_a_field_the_reader_would_misread_fails_the_write`;
+- `load_tree` not recording the tree: `test_a_build_records_its_inputs_with_their_checksums`
+  and `test_the_header_block_says_what_the_file_is`;
+- an LTP release recording the parquet's path, not the csv's URL:
+  `test_an_ltp_release_records_its_csvs_checksum`;
+- NCBI's dump downloaded at every build: `test_a_days_dump_is_downloaded_once`;
+- the genomes with only a domain left out: six tests in `test_ledger.py`,
+  `test_build.py` and `test_cli.py`.
+
+#### M16 refactor
+
+*2026-12-06, on teedee.* Every test passes: 554 in the unit tier, in 12.0 s in
+parallel, and the 22 parity tests.
+
+- **Q31:** the header's reading line, and `test_the_file_reads_back_with_duckdb_row_for_row`,
+  which now checks DuckDB's types (`in_tree` BOOLEAN, `n_alternatives` BIGINT, the
+  rest text) and compares the rows as read, `yes` as true.
+- **Q32:** the name match's sentence classifies each rank below the match (and, for an
+  NCBI synonym, the match's own rank) by the record's own taxon: split, where
+  `polyphyly` has it split, named; otherwise not in GTDB. "GTDB splits its genus,
+  Ruminococcus, and its species and family aren't in GTDB; its order, Oscillospirales,
+  is." With nothing absent, the match's clause says "is in GTDB". The approved
+  changes: AB000041's and AB000042's decisions; a new test,
+  `test_a_split_rank_is_named_as_split`, pins the form with only a split rank, on a
+  new record of the split build, AB000022, off the tree. On the reference build,
+  1,615 decisions now name a split rank.
+- **Cleanups:** the split and absent lists come from small helpers (`_below`,
+  `_split_taxa`, `_absent_ranks`); the unused Python `_english` is gone; the decision
+  column's description says what "splits" means; the CLI's docstring and description
+  name the ledger; `record_input` says a URL is read again for its checksum.
+- **The reference build,** `builds/m16-refactor`: the two files are still byte for
+  byte M15's; 921,627 rows. Timed alone, with `--database :memory:`
+  (`builds/m16-retime`), `build()` took 10.4 s, `build_ledger` included, and
+  `write_ledger` 3.1 s.
+- **Left as it is, for the user:** a record of a split genus that the consensus parent
+  reaches now reads "GTDB splits its genus, Serratia" twice, in the match's sentence
+  and the consensus's. The consensus sentence could open "All the genomes of its
+  genus are in …" instead; that would change the decisions of AB000041, AB000042 and
+  AB000043.
+
+#### M16 review
+
+`/code-review medium` on `main..miintax` (`4f66fcf`, 2026-12-07) reported 8 findings,
+4 of them important. Each was checked against the code; against miint's source
+(`GtdbFiles.cpp`, `read_gtdb.cpp`) where it turns on what miint reads; by a test in
+DuckDB where it turns on DuckDB's reading; and on the reference build
+(`builds/m16-refactor`) where it bears on the outputs. Five are real (F1–F5), two
+aren't as reported (F6, F7), and one is for later (F8). None of the fixes changes the
+reference build's files or its ledger: its inputs are local files, its paths hold no
+glob character, and no field holds a character the ledger refuses. No existing
+expected value is to change for them.
+
+The user approved the dispositions on 2026-12-07. F2 downloads with DuckDB (httpfs,
+through `read_blob`, as `_download` does now), not another library, and miint reads
+the local copy. The same day the user chose to reword the consensus sentence (under
+"M16 refactor"). The wording proposed there, "All the genomes of its genus are in
+…" for every consensus sentence, would lose information. Of the reference build's 198
+consensus decisions, 27 name the split genus only in the consensus sentence, because
+their first sentence is a placement at a higher split rank (AB365482: "GTDB splits
+its class, Bacilli; …"). The proposal now waiting for the user: the short form only
+where the match or placement sentence has already said that GTDB splits the genus
+(171 on the reference build), and the long form otherwise (the 27). This changes the
+expected decisions of AB000041, AB000042 and AB000043, which the user allowed.
+
+**To fix:**
+- **F1. A ledger that can't be written leaves the two files without one.**
+  `write_ledger` refuses a field holding a tab, a line break, `#` or `"` only after
+  `write_outputs` has written the two files. The build exits 1 and leaves
+  `PREFIX.primary.tsv` and `PREFIX.secondary.tsv` without a ledger, and the next build
+  refuses that `--output` because the files exist. Fix: the field check becomes its
+  own function, which the CLI runs before writing the two files; `write_ledger` still
+  runs it.
+- **F2. A URL input's checksum is of a second download.** `record_input` reads a URL
+  again, after the loader has read it. If the file changes between the two reads, the
+  ledger records bytes the build didn't use, and a large GTDB file is downloaded
+  twice. (M3 recorded the double read of a GTDB URL as a known limitation, before any
+  checksum depended on it.) Fix: a context manager in `sources.py` yields a local
+  path as it is. For a URL, it downloads the file once with `_download` into a
+  temporary directory, keeping the URL's file name (miint tells a GTDB file's domain
+  and compression from its name), and removes the directory when the load ends. The
+  five loaders (a GTDB metadata file, LTP's csv, the tree, the taxdump, the
+  corrections) read and checksum that copy, and record the URL. The release shortcuts
+  are unchanged: they already read each file once, into the cache.
+- **F3. A path with a glob character can name another file** (reported as a nit).
+  DuckDB's readers take a glob, and try the path literally only when the glob matches
+  nothing. Tested: when `out[1].primary.tsv` sits beside `out1.primary.tsv`,
+  `read_blob`, `read_csv`, `read_text` and miint's `read_newick` all read
+  `out1.primary.tsv`. So with `--output out[1]` and such a file beside it, the ledger
+  silently records the other file's checksum. For an input, the loader and the
+  checksum read the same wrong file, while the ledger records the path given; that
+  reading has been wrong since M3. Fix: one helper escapes `[`, `*` and `?` as `[[]`,
+  `[*]` and `[?]`, which DuckDB's glob reads as the character itself (tested). It is
+  used wherever miintax gives DuckDB or miint a local path to read: `checksum`,
+  `_gtdb_files`, LTP's csv and its cache, the corrections, the tree, the taxdump, and
+  `miintax check`'s reading of the outputs. `checksum` also checks that the file it
+  read is the one named. Review red tests each reader. A reader that doesn't glob,
+  which miint's GTDB or taxdump readers may not, is left alone; its test shows which.
+- **F4. Rank and tag names in new SQL:** `a.lin['genus']`, `a.lin['species']`,
+  `', g__'` and `', s__'` in the `nearest_genome` column. Fix: take them from
+  `miintax.constants`. The text is unchanged.
+- **F5. A GTDB directory that gives no file would record no input.** `_gtdb_files`
+  keeps the names that match miint's rule for a release's metadata files. This can't
+  happen today: miint raises "no GTDB metadata file" for a directory without one, and
+  its rule (`ParseReleaseFileName`, with `IsDigits`) accepts exactly what miintax's
+  pattern does. But the rule is a copy, and if the two diverged the input would be
+  dropped silently. Fix: a guard; `_gtdb_files` raises, naming the directory, when it
+  gives no file.
+
+**Not bugs:**
+- **F6. "A release named differently fails after it has loaded"**
+  (`_gtdb_release_files`). miint names every release's files the same way, in
+  `ReleaseFileName` and `CachedPath`: `bac120_metadata_r<N>.tsv.gz` and
+  `ar53_metadata_r<N>.tsv.gz`, under `<major>.<minor>`. So release 202 (`ar122`) or
+  95 fails inside miint, with its hint that releases before 214.1 ship archives,
+  before miintax records anything. If miint's layout changed, `checksum` would fail
+  loudly ("names 0 files"). That miint doesn't say which files it read is already
+  under "Found, recorded for later".
+- **F7. "The name-match sentence vanishes when `_lacking_clause()` is NULL."** It is
+  never NULL where it's used. For a match above species, each rank below it is either
+  split or not (`EXISTS` is never NULL), so it goes to `m_split` or to `m_absent`. A
+  synonym's list also includes its own rank. On the reference build, 1,863 of the
+  20,282 exact and synonym matches have no match sentence, and each has a placement,
+  a correction or a name-forms sentence in its place, in the decision's order.
+
+**Later:**
+- **F8. Two builds filling one cache entry at once can break each other.** The
+  cache's temporary names are fixed: LTP's `<path>.part` since M3, and now
+  `<path>.csv.part` and NCBI's `<path>.part`. Since the csv is removed afterwards, one
+  build can delete the other's csv while it is being read. The cache has always
+  assumed one writer at a time. Unique temporary names would fix this, but a failed
+  run's `.part` would then stay behind instead of being overwritten by the next
+  attempt.
+
+**Review red (2026-12-07):** 7 new tests, each failing for its finding, and AB000041's
+and AB000042's decisions in the consensus's short form. AB000043 keeps the long form,
+since no sentence before its consensus says that GTDB splits Ruminococcus; its
+docstring now says so.
+- F1: `test_a_ledger_that_cannot_be_written_leaves_no_file` (`test_cli.py`). A
+  correction's evidence holds `#`; today `out.primary.tsv` is left behind.
+- F2: `test_inputs_given_as_urls_are_each_downloaded_once` (`test_build.py`). The
+  five inputs are served on the loopback interface. Today the GETs per file are GTDB
+  5, the taxdump 3, LTP, the tree and the corrections 2 each.
+- F3: `test_input_paths_with_glob_characters_name_those_files`, GTDB as a file and
+  as a directory (`test_build.py`); `test_a_prefix_with_glob_characters_records_its_own_files`
+  (`test_ledger.py`); `test_check_reads_the_files_a_prefix_with_glob_characters_names`
+  (`test_cli.py`). Each has a decoy `in1/` or `out1.*` beside `in[1]/` or `out[1]`.
+  Today LTP's reader reads `in1/ltp.csv`, the ledger records `out1.primary.tsv`'s
+  checksum, and `check` exits 2. miint's GTDB reader read the file as named, so it
+  doesn't glob; green probes each of the others.
+- F5: `test_a_gtdb_directory_without_a_metadata_file_named_raises` (`test_sources.py`),
+  with miint's read stubbed. Today nothing is raised.
+- The loopback server (`serve`) moved from `test_releases.py` to `conftest.py`, and
+  now keeps each request's method and path.
+- The other 552 unit tests pass. The parity tier is unaffected: no code changed.
+
+**Review green (2026-12-07):** the fixes as listed, and the consensus's short form.
+- F1: `check_ledger(con, prefix)` is the field check. The CLI runs it before
+  `write_outputs`, and `write_ledger` still runs it.
+- F2: `fetched(con, source)` in `sources.py`, used by `load_gtdb` (for a URL source),
+  `load_ltp`, `load_ncbi` (for a given taxdump), `load_tree` and `correct_ltp`.
+  `record_input` takes the copy, which it checksums in the URL's place. LTP's and the
+  corrections' errors name the URL, not the copy. `_download` now logs "downloaded
+  URL to PATH"; it said "cached", which is wrong for a temporary copy.
+- F3: `glob_escape` and `path_literal` in `sql.py`. Every DuckDB reader miintax calls
+  gets `path_literal`: `read_blob` (checksums, downloads), `read_csv` (LTP, `check`),
+  `read_parquet` and `parquet_kv_metadata` (LTP's parquet and its cache), `read_json`
+  (LTP's listing), `read_text` (the corrections), `glob` (a GTDB directory), and
+  miint's `read_newick`, which globs (probed). miint's taxdump reader reads a path
+  as named: an escaped path is "not found", and a decoy beside it isn't read. So it
+  keeps `literal()`. `checksum` also checks that `read_blob` read the file named.
+- **miint's GTDB reader, found by review red's test,** is a third case. It checks
+  that a source exists as named (`FileExists`, `DirectoryExists`), then reads it with
+  `read_csv(<path>)`, which globs (`read_gtdb.cpp`). So it read the decoy, for a file
+  and for a directory, and an escaped path fails its check. A GTDB source whose path
+  holds a glob character now reaches miint as a symbolic link named without one, in a
+  temporary directory (`_unglobbed`). The bug is miint's: a REQUEST to duckdb-miint
+  if the user wants one. Then `_unglobbed` can go.
+- F4: the tags and ranks come from `miintax.constants`; the text is unchanged.
+- F5: `_gtdb_files` raises, naming the directory.
+- Consensus: the short form where the decision has no placement (`p_id IS NULL`) and
+  `m_split` lists the record's genus; the long form otherwise.
+- **Deviation:** red's two build tests iterated the connection, `con.execute(...)`
+  without `fetchall()`, a TypeError. Fixed; no expected value changed.
+- **Found, for the user:** with miint reading the decoy, a header and no rows, the
+  build went on with no GTDB genome at all (`gtdb_raw` empty) and wrote a ledger of
+  LTP records. Nothing fails a build whose GTDB source gives no genome. A guard
+  would; no expected value would change.
+- **Mutation checks,** each applied alone and caught by the test named: no
+  `check_ledger` before writing (F1's); the tree read from the URL, not the copy (F2's);
+  the GTDB path not linked (F3's build test, both cases); `checksum` unescaped (the
+  prefix test); `check`'s reader unescaped (`check`'s test); no guard (F5's); the short
+  form wherever there's no placement (AB000043); the short form never (AB000041).
+- **Reference build** (`builds/m16-review`, 15.4 s for the whole CLI build): both
+  files byte for byte `m16-refactor`'s. The ledger's 921,627 rows differ only in
+  `decision`, in 171 rows, each exactly the short form; 27 consensus decisions keep
+  the long form. The header block is the same but for the prefix, the time and the
+  output files' names; every input's checksum is unchanged.
+- **Tests:** every tier passes: 561 unit tests, in 13.2 s twice running (12 s at
+  refactor; the 7 new tests add about a second), and the 22 parity tests.
+
+**F9, decided by the user (2026-12-07).** A GTDB source that gives no genome fails
+the build, naming it. The guard is per input (each `--gtdb-metadata`, or a release),
+since GTDB's metadata files are never empty; a directory or release is one input.
+The user declined a REQUEST to duckdb-miint for its GTDB path bug, so `_unglobbed`
+stays.
+- Red: `test_a_gtdb_source_that_gives_no_genome_raises` (`test_sources.py`): one
+  file with a genome and one with only its header. Today nothing is raised. The other
+  561 unit tests pass.
+- Green: `_load_gtdb` numbers each input's rows (`gtdb_input`) as they are read,
+  raises ValueError naming each input that gave none, and drops the column, so
+  nothing is read twice. Every tier passes (562 unit tests, 22 parity). The
+  reference build (`builds/m16-review2`) has the same files and ledger as
+  `m16-review`, and the same `gtdb_raw`, columns and 901,341 rows. On a quiet
+  machine the unit tier takes 13.3 s, twice running.
 
 ## 7. Making Claude effective
 
@@ -6196,6 +6786,16 @@ user. Plan: required.*
 | Q20 | M15 | **Decided (2026-12-03):** by the same criterion, a genus-level synonym is used only where the tree agrees, and of several, only the one it agrees with. |
 | Q21 | M15 | **Decided (2026-12-03):** the secondary file stays, with species: it is tax2tree's `--secondary-taxonomy`, which backfills a tip's ranks below what its decoration reaches. Whether M15 changes its rule depends on the measurements on M14's output. |
 | Q22 | M15 | **Decided (2026-12-03):** the reference inputs are copied to teedee, so M15's prototypes run there. |
+| Q23 | M16 | **Decided (2026-12-04):** the ledger is a TSV that describes itself, with no Frictionless `datapackage.json` beside it. |
+| Q24 | M16 | **Decided (2026-12-04):** a row per record: its final lineage and every decision on it. |
+| Q25 | M16 | **Decided (2026-12-04):** every record, LTP's and GTDB's genomes alike, with the inputs' versions and checksums. |
+| Q26 | M16 | **Decided (2026-12-04):** gzipped, `<prefix>.ledger.tsv.gz`. |
+| Q27 | M16 | **Decided (2026-12-04):** with no `--taxdump`, NCBI's current dump is downloaded into miintax's cache, dated, so it has a checksum. |
+| Q28 | M16 | **Decided (2026-12-04):** `build()` ends with the `ledger` table; the CLI writes it with `write_ledger`, only beside the two files. |
+| Q29 | M16 | **Decided (2026-12-04):** genomes with only a domain have rows, saying they are neither written nor searched. |
+| Q30 | M16 | **Decided (2026-12-04):** an LTP release cached without its csv's checksum is refused, naming the file. |
+| Q31 | M16 | **Decided (2026-12-06):** `in_tree` stays `yes`/`no`; the header says DuckDB reads it as a BOOLEAN and `n_alternatives` as a BIGINT. |
+| Q32 | M16 | **Decided (2026-12-06):** a rank below a match whose taxon GTDB splits is named as split. |
 
 ## Appendix A: pltax semantics (the specification for M2–M6)
 
