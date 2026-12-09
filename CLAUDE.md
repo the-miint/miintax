@@ -116,6 +116,11 @@ $M diff OLD NEW --details changes.tsv          # what changed between two output
   its evidence, and is checked against the NCBI names and GTDB at every build; one
   that no longer matches LTP fails the build (DESIGN.md M13). A new correction needs
   the same audit.
+- **Overrides:** `miintax build --overrides FILE` gives tips of the tree curated
+  lineages, such as chloroplasts and mitochondria, one JSON line per tip, each stating
+  the lineage it replaces and its evidence, and checked against the taxonomy and the
+  tree (DESIGN.md M17). The file is an input, never repository data: its ids are one
+  tree's tips.
 - **Parity reference:**
   `/Users/dtmcdonald/ResearchWork/2023/2023.07.31-new-gg2-taxonomy/miintax-parity/`
   on when. On teedee, a copy with every input, in the same layout, is in

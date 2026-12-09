@@ -21,7 +21,7 @@ columns with miint's parse_lineage.
 import logging
 
 from miintax.constants import LINEAGE_FIELDS, RANKS, TAGS
-from miintax.lineage import RANK_LIST, at_rank, unreadable
+from miintax.lineage import RANK_LIST, TAG_LIST, at_rank, unreadable
 from miintax.sql import identifier, literal, sample
 
 log = logging.getLogger(__name__)
@@ -42,7 +42,6 @@ _OVER_IDS = {"duplicate_id": "I2"}
 # The violations the report shows of each invariant.
 EXAMPLES = 5
 
-_TAG_LIST = "[" + ", ".join(literal(TAGS[rank]) for rank in RANKS) + "]"
 # A well-formed lineage: each rank's tag, in order, then its label, which holds no
 # ';', separated by '; '.
 _LINEAGE = "^" + "; ".join(f"{TAGS[rank]}[^;]*" for rank in RANKS) + "$"
@@ -216,7 +215,7 @@ def check_invariants(con, taxa=None):
 
 def _tag_order(column):
     """SQL: the rank number, domain 1, of the label in column, from its tag."""
-    return f"list_position({_TAG_LIST}, split_part({column}, '__', 1) || '__')"
+    return f"list_position({TAG_LIST}, split_part({column}, '__', 1) || '__')"
 
 
 def summary(con):

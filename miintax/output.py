@@ -1,7 +1,8 @@
 """The outputs: the taxonomy tables, provenance, and the two files tax2tree reads.
 
 taxonomy_primary holds every tree tip that is an LTP record or a GTDB genome: an LTP
-record with its final lineage, a genome with its own. taxonomy_secondary holds the LTP
+record with its final lineage, a genome with its own; and every tip an override gives a
+lineage, with that lineage, in place of any other. taxonomy_secondary holds the LTP
 records whose final lineage stops above species, completed from LTP's own lineage, as
 one taxonomy with the primary file's:
 - each missing rank is filled with the base name from LTP's own lineage, without a
@@ -23,11 +24,15 @@ one taxonomy with the primary file's:
   epithet; else NCBI's scientific name or synonym there for the record's taxon. With
   none, the line is left out, rather than coin a binomial from LTP's epithet and the
   line's genus;
-- only the lines this completes are kept.
+- only the lines this completes are kept;
+- an overridden record has no line: the line completed the lineage the override
+  replaced.
 Both tables are restricted to tree tips, and have miint's lineage columns (domain to
 species as bare names, GTDB suffixes kept, the species as a binomial; strain always
 NULL), plus id and the GG2 lineage string. provenance says how each primary record got
-its lineage. gtdb_labels, secondary_fill and secondary_names are kept for inspection.
+its lineage, by method 'override' for an overridden tip, whose source is 'ltp', 'gtdb'
+or, for a tip no input has a record of, 'tree'. gtdb_labels, secondary_fill and
+secondary_names are kept for inspection.
 
 The files are <prefix>.primary.tsv and <prefix>.secondary.tsv: one 'id<TAB>lineage'
 line per row, no header, sorted by lineage and then by id. This is the format pltax
@@ -65,6 +70,7 @@ from miintax.lineage import (
     unsuffixed,
     written_genus,
 )
+from miintax.overrides import check_override_clades, judge_overrides
 from miintax.sql import identifier, literal, path_literal, sample
 
 log = logging.getLogger(__name__)
@@ -300,7 +306,9 @@ def _name_secondary_species(con):
 def build_outputs(con):
     """Create taxonomy_primary, taxonomy_secondary and provenance from ltp_assignment,
     gtdb_lineage, ltp_lineage, ltp_name_taxa, ncbi_names and tree, with gtdb_labels,
-    secondary_fill and secondary_names; then check them (check_outputs)."""
+    secondary_fill and secondary_names; apply the overrides in override_records,
+    checked against the tables before and after (overrides.py), with override_tips
+    and override_clades; then check the tables (check_outputs)."""
     con.execute(
         f"""CREATE TABLE taxonomy_primary AS
         WITH records AS (
@@ -318,16 +326,40 @@ def build_outputs(con):
         SELECT id, {_taxonomy("lin")} FROM secondary_fill
         WHERE NOT left_out AND NOT ({_any_rank_null("lin")}) AND id IN ({_TIPS})"""
     )
+    judge_overrides(con)
+    _apply_overrides(con)
+    check_override_clades(con)
     con.execute(
         """CREATE TABLE provenance AS
+        WITH kept AS (
+            SELECT id FROM taxonomy_primary
+            WHERE id NOT IN (SELECT id FROM override_tips)
+        )
         SELECT id, 'ltp' AS source, method, rank, n_alternatives, matched_gtdb_id
-        FROM ltp_assignment WHERE id IN (SELECT id FROM taxonomy_primary)
+        FROM ltp_assignment WHERE id IN (SELECT id FROM kept)
         UNION ALL
         SELECT id, 'gtdb', NULL, NULL, NULL, NULL
-        FROM gtdb_lineage WHERE id IN (SELECT id FROM taxonomy_primary)"""
+        FROM gtdb_lineage WHERE id IN (SELECT id FROM kept)
+        UNION ALL
+        SELECT id, source, 'override', rank, NULL, NULL FROM override_tips"""
     )
     _log_outputs(con)
     check_outputs(con)
+
+
+def _apply_overrides(con):
+    """Give each tip in override_tips its override's lineage in taxonomy_primary, in
+    place of any other, and take it out of taxonomy_secondary."""
+    con.execute(
+        "DELETE FROM taxonomy_primary WHERE id IN (SELECT id FROM override_tips)"
+    )
+    con.execute(
+        f"""INSERT INTO taxonomy_primary
+        SELECT id, {_taxonomy("lin")} FROM override_tips ORDER BY line"""
+    )
+    con.execute(
+        "DELETE FROM taxonomy_secondary WHERE id IN (SELECT id FROM override_tips)"
+    )
 
 
 def check_outputs(con):

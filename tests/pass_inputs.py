@@ -6,6 +6,7 @@ from miintax.constants import LINEAGE_FIELDS, RANKS, TAGS
 from miintax.corrections import follow_current_names
 from miintax.exact import exact_pass
 from miintax.lineage import parse_lineages
+from miintax.overrides import read_overrides
 from miintax.phylo import phylo_pass
 from miintax.tree import load_tree
 from miintax.typestrain import type_strain_pass
@@ -70,12 +71,14 @@ def tables(con, gtdb, ltp, ncbi=()):
 
 def run_passes(con, tmp_path, newick, gtdb, ltp, ncbi=()):
     """Create the passes' input tables from gtdb, ltp and ncbi (see tables), run the
-    exact pass, load newick as the tree and run the polyphyletic pass."""
+    exact pass, load newick as the tree, read no overrides, as build() does without
+    a file, and run the polyphyletic pass."""
     tables(con, gtdb, ltp, ncbi)
     exact_pass(con)
     path = tmp_path / "tree.nwk"
     path.write_text(newick + "\n")
     load_tree(con, str(path))
+    read_overrides(con)
     phylo_pass(con)
 
 

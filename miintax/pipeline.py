@@ -9,6 +9,7 @@ from miintax.db import installed_version
 from miintax.exact import exact_pass
 from miintax.ledger import build_ledger
 from miintax.output import build_outputs
+from miintax.overrides import read_overrides
 from miintax.phylo import phylo_pass
 from miintax.sources import (
     load_gtdb,
@@ -34,6 +35,7 @@ def build(
     taxdump=None,
     cache_dir=None,
     ltp_corrections=LTP_CORRECTIONS,
+    overrides=None,
 ):
     """Build the taxonomy on con from the inputs, keeping every stage's table.
 
@@ -44,14 +46,16 @@ def build(
     without one, NCBI's current dump is downloaded into cache_dir, once a day. tree is
     a Newick file.
     ltp_corrections is a file of corrections to LTP's records, by default miintax's
-    own; an empty file corrects nothing.
+    own; an empty file corrects nothing. overrides is a file of curated lineages for
+    tree tips, one line per tip; without one, the build overrides nothing.
 
     The arguments are checked before any input is read. Then build_info records the
     miintax, DuckDB and miint the build runs with; GTDB, LTP and the NCBI
     names are loaded, LTP's records corrected and their genera brought to their
-    current names, the tree loaded, the exact,
+    current names, the tree and the overrides loaded, the exact,
     polyphyletic and type-strain passes run,
-    the taxonomy tables and provenance are built and their invariants checked, into
+    the taxonomy tables and provenance are built, the overrides applied last, and
+    their invariants checked, into
     invariant_violations, and the ledger is built: a row per record read, and every
     decision on it. Each loader records the files it read in build_inputs.
     write_outputs writes the two files, and write_ledger then the ledger."""
@@ -74,6 +78,7 @@ def build(
     correct_ltp(con, ltp_corrections)
     follow_current_names(con)
     load_tree(con, tree)
+    read_overrides(con, overrides)
     exact_pass(con)
     phylo_pass(con)
     type_strain_pass(con)

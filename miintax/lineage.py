@@ -23,6 +23,8 @@ from miintax.sql import identifier, literal, sample
 
 # The ranks as an SQL list, most general first: list_position gives specificity.
 RANK_LIST = "[" + ", ".join(literal(rank) for rank in RANKS) + "]"
+# The ranks' tags, in the same order.
+TAG_LIST = "[" + ", ".join(literal(TAGS[rank]) for rank in RANKS) + "]"
 
 # miint's shared lineage schema, the type parse_lineage returns.
 LINEAGE_TYPE = (

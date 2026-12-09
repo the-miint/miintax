@@ -1,13 +1,16 @@
 """The ledger: one row per record a build read, every LTP record and every GTDB genome,
-with its lineage in the two files and what was decided about it and why.
+and per tip of the tree an override gives a lineage, with its lineage in the two files
+and what was decided about it and why.
 
 build_ledger creates the table ledger from the build's tables, one row per record, LTP's
-records first and then GTDB's genomes, each in id order. Its decision column says, in
+records first, then GTDB's genomes, then the tips no input has a record of, each in id
+order. Its decision column says, in
 sentences, what the build did to the record, in the order it decides: the correction
 applied to LTP's record; the two forms of its name, where its binomial names another
 genus than its lineage; its placement by the tree in a piece of a split label, or else
 its name match and the tree's check of it; the consensus parent; its type strain; and
-the lines written. The other columns give the evidence, with exact accessions.
+the lines written, or else the override that gives its line. The other columns give the
+evidence, with exact accessions.
 
 write_ledger writes it to <prefix>.ledger.tsv.gz, gzipped and tab-separated, after a
 header block of lines starting '# ' that make the file self-describing: what it is, the
@@ -20,7 +23,14 @@ import datetime
 import logging
 import os
 
-from miintax.constants import GENUS, RANKS, SCIENTIFIC, SPECIES, TAGS
+from miintax.constants import (
+    GENUS,
+    LEDGER_UNWRITABLE,
+    RANKS,
+    SCIENTIFIC,
+    SPECIES,
+    TAGS,
+)
 from miintax.invariants import counted, headlines, violated
 from miintax.lineage import at_rank, field, remove_tag, taxon_value
 from miintax.output import FILES
@@ -42,18 +52,18 @@ COLUMNS = (
         "accession",
         "an LTP record's 16S sequence accession, its id; a GTDB genome's assembly "
         "accession, as GTDB writes it, RS_GCF_ or GB_GCA_ and the assembly.",
-        "never.",
+        "for a tip from the tree, which no input has a record of.",
     ),
     (
         "name",
         "the species as the input writes it: LTP's, before any correction, or GTDB's.",
-        "when the input names no species.",
+        "when the input names no species, and for a tip from the tree.",
     ),
     (
         "input_lineage",
         "the lineage as the input writes it: LTP's, before any correction and without "
         "the species, or GTDB's taxonomy string.",
-        "when LTP gives none.",
+        "when LTP gives none, and for a tip from the tree.",
     ),
     (
         "in_tree",
@@ -74,19 +84,22 @@ COLUMNS = (
     ),
     (
         "method",
-        "how an LTP record got its lineage (see its values below).",
-        "for a GTDB genome, and for an LTP record without a lineage.",
+        "how the record got its lineage (see its values below): an LTP record, by "
+        "a pass; any tip, by an override.",
+        "for a GTDB genome without an override, and for an LTP record without a "
+        "lineage.",
     ),
     (
         "rank",
-        "the rank the method assigned the LTP record to.",
+        "the rank the method assigned the record to; for an override, its "
+        "lineage's deepest.",
         "as for method.",
     ),
     (
         "n_alternatives",
         "how many lineages the method chose among; for a type strain, how many "
         "distinct lineages its type genomes have.",
-        "as for method.",
+        "as for method, and for an override.",
     ),
     (
         "decision",
@@ -180,6 +193,12 @@ NAMES = tuple(name for name, _, _ in COLUMNS)
 CODES = (
     ("source", "LTP", "an LTP record."),
     ("source", "GTDB", "a GTDB genome."),
+    (
+        "source",
+        "tree",
+        "a tip of the tree that is neither an LTP record nor a GTDB genome, which an "
+        "override gives a lineage.",
+    ),
     ("in_tree", "yes", "a tip of the tree."),
     ("in_tree", "no", "not a tip of the tree, so written to neither file."),
     ("method", "type_strain", "the lineage its type genomes share."),
@@ -196,6 +215,12 @@ CODES = (
         "split label.",
     ),
     ("method", "consensus", "the ranks every GTDB genome of its split genus shares."),
+    (
+        "method",
+        "override",
+        "the lineage a line of the overrides file gives it, in place of any other; an "
+        "overridden LTP record has no secondary line.",
+    ),
     ("type_strain", "used", "the record takes its type genomes' lineage."),
     (
         "type_strain",
@@ -286,6 +311,12 @@ DESCRIPTION = (
     "# miintax ledger: one row per LTP record and GTDB genome a build read, with its "
     "lineage in the build's output files and what was decided about it, and why."
 )
+# The description of a ledger with rows for tips no input has a record of.
+_WITH_TREE = (
+    "# miintax ledger: one row per LTP record and GTDB genome a build read, and per "
+    "tip of the tree an override gives a lineage, with its lineage in the build's "
+    "output files and what was decided about it, and why."
+)
 FORMAT = (
     "# format: UTF-8, tab-separated, gzipped: these lines, each starting with '# ', "
     "then a header row, then one row per record.",
@@ -299,11 +330,6 @@ VIOLATED = (
     "# invariants: violated; the output files were written with --allow-violations, "
     "for measuring a build, never for a release"
 )
-
-# A field holding one of these would be misread: a tab or a line break splits a row,
-# and DuckDB's reader, as the header block gives it, ends a row at '#' and reads '"'
-# as a quote.
-_UNWRITABLE = r'[\t\n\r#"]'
 
 # The most specific rank of the record's final lineage, lin.
 _DEEPEST = (
@@ -528,6 +554,18 @@ def _lines_sentence():
         END"""
 
 
+def _override_sentence(line, replaced, evidence):
+    """The override that gives the record its line: SQL on its line in the overrides
+    file, the line it replaces in the primary file (NULL for none) and its evidence."""
+    return (
+        f"'Written to the primary file by line ' || {line} || ' of the overrides file'"
+        f" || coalesce(', in place of ' || {replaced}, '') || ': ' || {evidence}"
+    )
+
+
+_OVERRIDE = _override_sentence("o_line", "o_replaced", "o_evidence")
+
+
 def _decision():
     """The decision: its sentences, in the order the build decides."""
     return f"""concat_ws(' ',
@@ -539,7 +577,7 @@ def _decision():
         CASE WHEN p_id IS NULL AND k_id IS NOT NULL THEN {_check_sentence()} END,
         CASE WHEN c_outcome IS NOT NULL THEN {_consensus_sentence()} END,
         CASE WHEN t_id IS NOT NULL THEN {_type_strain_sentence()} END,
-        {_lines_sentence()})"""
+        CASE WHEN o_line IS NOT NULL THEN {_OVERRIDE} ELSE {_lines_sentence()} END)"""
 
 
 def _ltp_rows():
@@ -680,6 +718,11 @@ def _ltp_rows():
         SELECT id, source AS sn_source, name AS sn_name, line_genus
         FROM secondary_names
     ),
+    overridden AS (
+        SELECT id, line AS o_line, rank AS o_rank, replaced_line AS o_replaced,
+               evidence AS o_evidence
+        FROM override_tips
+    ),
     records AS (
         SELECT r.accession AS id, r.species AS name, r.lineage AS input_lineage,
                r.accession IN (SELECT id FROM tips) AS tip, a.lin, a.method, a.rank,
@@ -701,13 +744,16 @@ def _ltp_rows():
         LEFT JOIN strains USING (id)
         LEFT JOIN filled USING (id)
         LEFT JOIN named USING (id)
+        LEFT JOIN overridden USING (id)
         LEFT JOIN (SELECT id, lineage AS secondary FROM taxonomy_secondary) USING (id)
         LEFT JOIN (SELECT id, lineage AS primary_line FROM taxonomy_primary) USING (id)
     )
     SELECT id, 'LTP' AS source, id AS accession, name, input_lineage,
            CASE WHEN tip THEN 'yes' ELSE 'no' END AS in_tree,
            primary_line AS {identifier("primary")}, secondary,
-           method, rank, n_alternatives,
+           CASE WHEN o_line IS NULL THEN method ELSE 'override' END AS method,
+           CASE WHEN o_line IS NULL THEN rank ELSE o_rank END AS rank,
+           CASE WHEN o_line IS NULL THEN n_alternatives END AS n_alternatives,
            {_decision()} AS decision,
            kind || ': ' || original || ' → ' || corrected || ' (' || evidence || ')'
                AS correction,
@@ -723,8 +769,9 @@ def _ltp_rows():
            k_at || ' ' || k_taxon || ': ' || k_outcome || ', '
                || coalesce('kept to ' || k_rank, 'nothing kept') AS checks,
            c_outcome || ': ' || c_rank || ' ' || c_label AS consensus,
-           CASE WHEN tip THEN CASE sn_source WHEN 'none' THEN 'none'
-                                  ELSE sn_source || ': ' || sn_name END
+           CASE WHEN tip AND o_line IS NULL
+                THEN CASE sn_source WHEN 'none' THEN 'none'
+                          ELSE sn_source || ': ' || sn_name END
            END AS secondary_name,
            NULL::VARCHAR AS used_by
     FROM joined"""
@@ -760,9 +807,14 @@ def _gtdb_rows():
            x.gtdb_taxonomy AS input_lineage,
            CASE WHEN x.id IN (SELECT id FROM tips) THEN 'yes' ELSE 'no' END AS in_tree,
            p.lineage AS {identifier("primary")}, NULL::VARCHAR AS secondary,
-           NULL::VARCHAR AS method, NULL::VARCHAR AS rank,
-           NULL::BIGINT AS n_alternatives,
-           CASE WHEN NOT x.searched
+           CASE WHEN o.id IS NOT NULL THEN 'override' END AS method,
+           o.rank, NULL::BIGINT AS n_alternatives,
+           CASE WHEN o.id IS NOT NULL
+                THEN CASE WHEN NOT x.searched
+                          THEN 'GTDB gives it only a domain, so it isn''t searched. '
+                          ELSE '' END
+                     || {_override_sentence("o.line", "o.replaced_line", "o.evidence")}
+                WHEN NOT x.searched
                 THEN 'GTDB gives it only a domain, so it is neither written nor '
                      || 'searched.'
                 WHEN p.id IS NOT NULL
@@ -773,12 +825,35 @@ def _gtdb_rows():
            nullif(concat_ws('; ', t.text, n.text), '') AS used_by
     FROM genomes x
     LEFT JOIN taxonomy_primary p ON p.id = x.id
+    LEFT JOIN override_tips o ON o.id = x.id
     LEFT JOIN type_of t ON t.id = x.id
     LEFT JOIN nearest_of n ON n.id = x.id"""
 
 
-# The order of the rows, in the table and the file.
-_ORDER = "source = 'GTDB', id, accession"
+def _tree_rows():
+    """SQL for the rows of the tips no input has a record of, each given its line by
+    an override, with NAMES' columns in order."""
+    empty = ", ".join(
+        f"NULL::VARCHAR AS {identifier(name)}"
+        for name in NAMES[NAMES.index("correction") :]
+    )
+    return f"""
+    SELECT o.id, 'tree' AS source, NULL::VARCHAR AS accession, NULL::VARCHAR AS name,
+           NULL::VARCHAR AS input_lineage, 'yes' AS in_tree,
+           p.lineage AS {identifier("primary")}, NULL::VARCHAR AS secondary,
+           'override' AS method, o.rank, NULL::BIGINT AS n_alternatives,
+           {_override_sentence("o.line", "o.replaced_line", "o.evidence")} AS decision,
+           {empty}
+    FROM override_tips o JOIN taxonomy_primary p ON p.id = o.id
+    WHERE o.source = 'tree'"""
+
+
+# Each source, in the order of the rows, in the table and the file.
+_SOURCES = ("LTP", "GTDB", "tree")
+_ORDER = (
+    "list_position([" + ", ".join(literal(s) for s in _SOURCES) + "], source), id, "
+    "accession"
+)
 
 
 def build_ledger(con):
@@ -793,13 +868,16 @@ def build_ledger(con):
     )
     con.execute(
         f"""CREATE TABLE ledger AS
-        SELECT {columns} FROM (({_ltp_rows()}) UNION ALL ({_gtdb_rows()}))
+        SELECT {columns} FROM (
+            ({_ltp_rows()}) UNION ALL ({_gtdb_rows()}) UNION ALL ({_tree_rows()}))
         ORDER BY {_ORDER}"""
     )
-    for source, n in con.execute(
-        "SELECT source, count(*) FROM ledger GROUP BY source ORDER BY source DESC"
-    ).fetchall():
-        log.info("ledger: %d %s records", n, source)
+    counts = dict(
+        con.execute("SELECT source, count(*) FROM ledger GROUP BY source").fetchall()
+    )
+    for source in _SOURCES:
+        if source in counts:
+            log.info("ledger: %d %s records", counts[source], source)
 
 
 def _header(con, prefix, outputs):
@@ -819,10 +897,10 @@ def _header(con, prefix, outputs):
     counts = dict(
         con.execute("SELECT source, count(*) FROM ledger GROUP BY source").fetchall()
     )
-    ltp, gtdb = counts.get("LTP", 0), counts.get("GTDB", 0)
+    ltp, gtdb, tree = (counts.get(source, 0) for source in _SOURCES)
     written = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     return [
-        DESCRIPTION,
+        DESCRIPTION if not tree else _WITH_TREE,
         f"# build: {prefix}",
         f"# written: {written}",
         f"# software: miintax {versions['miintax']}; DuckDB {versions['duckdb']}; "
@@ -834,8 +912,10 @@ def _header(con, prefix, outputs):
         ],
         VIOLATED if violated(con) else "# invariants: all hold",
         *[f"# invariant: {line}" for line in headlines(con)],
-        f"# rows: {ltp + gtdb:,}: {counted(ltp, 'LTP record')}, then "
-        f"{counted(gtdb, 'GTDB genome')}, each in id order",
+        f"# rows: {ltp + gtdb + tree:,}: {counted(ltp, 'LTP record')}, then "
+        f"{counted(gtdb, 'GTDB genome')}"
+        + (f", then {counted(tree, 'tip')} from the tree" if tree else "")
+        + ", each in id order",
         *FORMAT,
         *[
             f"# column {name}: {meaning} Empty: {empty}"
@@ -852,7 +932,7 @@ def check_ledger(con, prefix):
     ledger describes, so a ledger that can't be written leaves no file."""
     unreadable = " OR ".join(
         f"coalesce(regexp_matches({identifier(name)}::VARCHAR, "
-        f"{literal(_UNWRITABLE)}), false)"
+        f"{literal(LEDGER_UNWRITABLE)}), false)"
         for name in NAMES
     )
     bad = sample(con, f"SELECT id FROM ledger WHERE {unreadable} ORDER BY id")

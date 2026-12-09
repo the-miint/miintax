@@ -63,6 +63,7 @@ COLUMNS = [
 CODES = {
     ("source", "LTP"),
     ("source", "GTDB"),
+    ("source", "tree"),
     ("in_tree", "yes"),
     ("in_tree", "no"),
     ("method", "type_strain"),
@@ -70,6 +71,7 @@ CODES = {
     ("method", "ncbi_synonym"),
     ("method", "phylogenetic"),
     ("method", "consensus"),
+    ("method", "override"),
     ("type_strain", "used"),
     ("type_strain", "name_deeper"),
     ("type_strain", "contradicted"),

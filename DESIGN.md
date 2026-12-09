@@ -670,6 +670,8 @@ miintax/
                   and miint columns, taxon values, cutting a lineage below a rank, polyphyly
   sources.py      read and normalize GTDB, LTP and NCBI names; release shortcuts and cache
   corrections.py  LTP's per-record corrections, checked against the inputs (M13)
+  overrides.py    curated lineages for tree tips, checked against the taxonomy and the
+                  tree; applied last, by output.py (M17)
   exact.py        exact pass and NCBI-synonym pass
   tree.py         loading and checking the tree table
   phylo.py        polyphyletic pass, on miint's nearest-genome search; name_assignment
@@ -728,7 +730,7 @@ STRUCT(domain, phylum, class, "order", family, genus, species, strain)  -- all V
 | `gtdb_raw` | accession, gtdb_taxonomy, subset (`bacteria`/`archaea`; `failed` for qc_failed rows until M10), ncbi_species_taxid (BIGINT), gtdb_type_designation_ncbi_taxa (M9): the metadata as read | M3 |
 | `ltp_raw` | accession, species, lineage: LTP's csv as read | M3 |
 | `build_info` | item (`miintax`/`duckdb`/`miint`), version: what the build ran with | M14 |
-| `build_inputs` | role (`GTDB metadata`/`LTP`/`NCBI taxdump`/`tree`/`LTP corrections`), source, release, path, bytes, sha256: each file the build read, recorded by the loader that read it: the source given, the release where there is one, the file's absolute path, its size and SHA-256 (DuckDB's `read_blob`). A taxdump directory is its `names.dmp` and `nodes.dmp`, a GTDB directory its metadata files; an LTP release's path is its csv's URL, the csv not being kept | M16 |
+| `build_inputs` | role (`GTDB metadata`/`LTP`/`NCBI taxdump`/`tree`/`LTP corrections`/`overrides`), source, release, path, bytes, sha256: each file the build read, recorded by the loader that read it: the source given, the release where there is one, the file's absolute path, its size and SHA-256 (DuckDB's `read_blob`). A taxdump directory is its `names.dmp` and `nodes.dmp`, a GTDB directory its metadata files; an LTP release's path is its csv's URL, the csv not being kept | M16 |
 | `ncbi_names` | taxid, name, name_class, rank; `superkingdom` read as `domain` (M13), through miint's `lineage_rank` (M14) | M3 |
 | `tree` | node_index, parent_index, name, branch_length, edge_id, is_tip (the `read_newick` schema) | M3 |
 | `gtdb_lineage` | id (`G#########`), accession, subset, ncbi_species_taxid, gtdb_type_designation_ncbi_taxa (M9), lineage, lin; without the records whose lineage, as GTDB wrote it, has no label below the domain (M10). A lineage `parse_lineage` can't read, or a name `gtdb_label` can't split, fails the build, counting them and naming each by accession (M14) | M3 |
@@ -757,9 +759,12 @@ STRUCT(domain, phylum, class, "order", family, genus, species, strain)  -- all V
 | `gtdb_labels` | rank, label, lin: each label GTDB uses at each rank, as a GG2 line writes it without the tag, and its GTDB lineage cut below it | M11 |
 | `secondary_fill` | id, lin, anchor, piece, in_pieces, left_out: each LTP record whose final lineage lacks a rank, its line completed from LTP and anchored to GTDB, the anchor's rank (NULL without one), whether the anchor is the one piece of a genus GTDB has only in pieces that the final lineage allows, whether the genus is filled from LTP and GTDB has it only in pieces, and whether the line is left out. `WHERE in_pieces AND NOT piece` lists the lines that keep LTP's plain genus | M11 |
 | `secondary_names` | id, written, line_genus, source (`LTP`/`NCBI`/`GTDB`/`none`), name: for each `secondary_fill` row with a species, LTP's binomial, the base name of the line's genus, and the published name in that genus its species takes, if any; `none` leaves the line out | M15 |
-| `taxonomy_primary`, `taxonomy_secondary` | id, domain, phylum, class, "order", family, genus, species, strain, lineage: the records written to the two TSVs | M6 |
-| `ledger` | the ledger's columns (§4.5): one row per record read, every LTP record and every GTDB genome (those with only a domain from `gtdb_raw`), LTP's first, each in id order; NULL where a column doesn't apply, never `''` | M16 |
-| `provenance` | id, source (`ltp`/`gtdb`), method, rank, n_alternatives, matched_gtdb_id: one row per distinct id in `taxonomy_primary`; NULLs for GTDB records | M6 |
+| `override_records` | line, tip, lineage, replaces, evidence, lin, replaced_lin, source (`ltp`/`gtdb`/`tree`): each line of the overrides file, its lineages read with `parse_lineage`, and which input has its tip; empty without a file | M17 |
+| `override_tips` | id, line, lin, source, evidence, rank, replaced_line, new_ranks: each override, its deepest rank, the line it replaces in the primary file (NULL for none) and the ranks whose names it brings into the primary file | M17 |
+| `override_clades` | rank, name, lines, n_tips, lca_index, intruders: each name the overrides bring into the primary file, at any rank, its tips' smallest clade, and the tips in it with a lineage without the name, another name or none at its rank (empty, or the build fails) | M17 |
+| `taxonomy_primary`, `taxonomy_secondary` | id, domain, phylum, class, "order", family, genus, species, strain, lineage: the records written to the two TSVs; from M17, the overrides applied | M6 |
+| `ledger` | the ledger's columns (§4.5): one row per record read, every LTP record, every GTDB genome (those with only a domain from `gtdb_raw`) and, from M17, each tip of the tree an override gives a lineage that no input has a record of, in that order, each in id order; NULL where a column doesn't apply, never `''` | M16 |
+| `provenance` | id, source (`ltp`/`gtdb`/`tree`), method, rank, n_alternatives, matched_gtdb_id: one row per distinct id in `taxonomy_primary`; NULLs for GTDB records; method `override` and the deepest rank for an overridden tip (M17) | M6 |
 | `lines` | file (`primary`/`secondary`), id, lineage: the lines of the two TSVs, a view of the taxonomy tables | M8 |
 | `line_taxa` | file, id, lineage, domain … strain: each line's rank columns, which I1, I2, I4 and I6 check; a view of the taxonomy tables | M14 |
 | `invariant_violations` | invariant, file, id, label, detail, all VARCHAR: one row per violation of I1–I4 (M8) and I6 (M14); empty when every invariant holds | M8 |
@@ -6737,9 +6742,13 @@ stays.
 
 ### M17: Overrides
 
-*Status: planned. Plan: required, approved on 2026-12-09 with the one expected value
-it changes, `CODES` in `tests/test_ledger.py`. Q33–Q36 were answered on 2026-12-09
-(below), and the plan's Q37–Q39 the same day.*
+*Status: done (2026-12-09); reviewed and approved. Plan: required, approved on
+2026-12-09 with the one expected value it changes, `CODES` in `tests/test_ledger.py`.
+Q33–Q36 were answered on 2026-12-09 (below), and the plan's Q37–Q39 the same day. The
+code review's 8 findings, their dispositions and fixes are under "M17 review": the
+user chose F4's scope and kept F3's rule, and no fix changed an expected value. The
+measurements ran on teedee; the last reference build is `builds/m17-review-green`.
+The phase commits are on `m17-phases-backup`.*
 
 - **Goal:** curated lineages for tree tips that neither GTDB nor LTP names well,
   chloroplasts and mitochondria first, through one general mechanism with no special
@@ -6872,6 +6881,215 @@ overrides gives their tips. That measurement is not part of M17's exit.
 - **Q39, what `replaces` states:** the lineage the build would write without the
   override, not the input's. So a change to the passes, not only to GTDB or LTP,
   also fails an override of an LTP record, and its curator looks again.
+
+#### M17 red
+
+`tests/test_overrides.py` (32 tests) on a small build: a Bacillus clade (G000000001,
+AB000001, AB000002), a Rickettsia genome (G000000002), a genome with only a domain
+(G000000003), and three tips with no record (X1, X2, X3), which the overrides put in a
+new `o__Mitochondria` under Alphaproteobacteria. In `tests/test_cli.py`, three for
+`--overrides`: it applies the file, a missing file exits 2, a stale override exits 1
+naming the tip. In `tests/test_ledger.py`, the approved change: `CODES` gains
+`source` `tree` and `method` `override`.
+
+Every new test fails for its intended reason: `build()` has no `overrides` argument
+(TypeError), the CLI doesn't know `--overrides` (exit 2, and not the message the
+missing-file test asks for), and the ledger's header lacks the two codes. The other
+561 unit tests pass.
+
+Settled by the tests, where the plan left it open:
+- **The decision sentence:** "Written to the primary file by line N of the
+  overrides file[, in place of LINEAGE]: EVIDENCE", the replaced lineage as the
+  primary file writes it. An LTP record keeps its sentences up to the lines, which
+  this replaces; a genome with only a domain keeps "GTDB gives it only a domain, so
+  it isn't searched."; a genome in the tree has only this sentence.
+- **`rank`** for an override is its lineage's deepest rank, in the ledger and in
+  `provenance`; `n_alternatives` is empty.
+- **`provenance`'s source** for a tip with no record is `tree`, as in the ledger.
+- **The ledger's order:** LTP's records, GTDB's genomes, then the tips from the tree.
+- **The errors** name the line and the tip: `line N: tip T: …`, or for a tip on two
+  lines, `tip T is on lines 1 and 2`. The tree check names the new name and a tip
+  that contradicts it.
+
+Departure from the plan's prediction: the ledger's header also changes the
+descriptions of `accession` (empty for a tip from the tree), `method` and `rank`
+(which now cover overrides). They are read from `miintax/ledger.py`, so no expected
+value changes for them, but a reference ledger's header differs in those lines too.
+
+#### M17 green
+
+`miintax/overrides.py`: `read_overrides` (after `load_tree`; without a file, an empty
+`override_records`), `judge_overrides` (checks 3 and 4, on the taxonomy tables as the
+build made them) and `check_override_clades` (check 5, after the overrides apply).
+`output.build_outputs` applies them, takes overridden records out of the secondary
+file and gives them method `override` in `provenance`. The ledger has the rows, codes
+and sentences of the red phase. `miintax build --overrides`; `overrides` is an input
+role.
+
+Verified:
+- Every tier passes: 619 tests, 597 unit and 22 parity. ruff passes.
+- The reference build without overrides (`builds/m17-green`) writes
+  `m16-review2`'s two files byte for byte. Its ledger's rows are the same; its
+  header differs in the build, the time and the output names, the LTP source as
+  given, the three column descriptions and the two codes.
+- On the reference inputs, with overrides (in the scratchpad, not kept): a cherry of
+  two read tips, and a clade of 1,396 read tips, as `o__Chloroplast` under
+  Cyanobacteriia, are written, in builds of 9.9 s and 9.6 s; the two sets together
+  fail the tree check, whose clade then holds 1,312 tips with a lineage.
+- The unit tier takes 14.1–14.7 s on a quiet machine.
+
+Deviations from the plan:
+- **No `tree_lca`.** It takes pairs of tips; a name's clade is the deepest ancestor
+  all its tips share, from `tree_ancestors`, which miintax already requires. So
+  `MIINT_FUNCTIONS` and R4 are unchanged.
+- **One more check:** a lineage whose species the primary file would write otherwise
+  (in another genus, or with more than one word of epithet) fails, so an override's
+  lineage is exactly its line.
+- **Names tax2tree refuses** are mostly refused by `parse_lineage` itself (a second
+  rank prefix); miint's `taxonomy_violations` on the overrides' lineages finds the
+  gaps and any other such name. The strain is left out of that check, so a strain
+  isn't reported as a gap above it too.
+- **`build_outputs` needs `override_records`.** `tests/pass_inputs.py`'s
+  `run_passes` reads no overrides after loading the tree, as `build()` does without
+  a file. No expected value changes.
+- **The ledger's description and rows lines** name the tips from the tree only when
+  there are some, so a ledger without overrides keeps the header
+  `tests/test_ledger.py` pins.
+- **The three `--overrides` CLI tests moved** from `tests/test_cli.py` to
+  `tests/test_overrides.py`, unchanged. `test_cli.py` is the unit tier's longest file
+  (12.5 s serially), and a file's tests share a worker: with them, the tier took
+  15.3–15.7 s, over its budget.
+- **Long lists in errors** give five lines or tips and how many more.
+
+Found, for later: when a new name's tips don't form a clade, the error names tips
+that contradict the name, not which of the override's own tips lie outside its main
+clade. With a large set split by a few outliers, the curator must find them. Once the
+organelle lists exist, a report of the outliers may be worth adding.
+
+#### M17 refactor
+
+- `override_tips` and `override_clades` are each created once, with their final
+  columns, from temporary tables: no columns dropped afterwards, no update.
+- The stale checks are one `CASE` whose NULL means none, as the reading checks are.
+- `lineage.TAG_LIST`, beside `RANK_LIST`, replaces the copies in `invariants.py` and
+  `overrides.py`; `override_records` takes its struct type from `LINEAGE_TYPE`;
+  `overrides.SOURCES`, unused, is gone.
+- Lines the milestone added are within 88 columns.
+- DESIGN.md's package layout and data model list `overrides.py` and the three
+  tables; CLAUDE.md's data notes say what the overrides file is.
+
+Every tier passes (619). The reference build without overrides again writes
+`m16-review2`'s files byte for byte, and the ledger of `builds/m17-green`. The smoke
+builds give the same results: the 1,396-tip clade in 10.1 s, and the split set fails
+the tree check.
+
+#### M17 review
+
+`/code-review medium` on `main..miintax` (`ba2987d`, 2026-12-09) reported 8 findings,
+4 of them important. Each was checked against the code, and F1–F4 by builds of
+`tests/test_overrides.py`'s fixture. Five are real (F1, F2, F4, F6, F8), two aren't
+as reported (F3, F5), and one is for later (F7). No fix changes an existing expected
+value, nor a build without `--overrides`.
+
+The user approved the dispositions on 2026-12-09, and chose F4's scope (every name new
+to the primary file is checked against the tree) and F3's rule (a line that stops
+above the name's rank contradicts it, as planned).
+
+**To fix:**
+- **F1. A lineage that names no taxon passes every check.** `parse_lineage` reads
+  `d__`, or `d__; p__; c__`, as a struct with every rank NULL: no gap, no strain, and
+  it survives `format_gg2`. The fixture's X1 with the lineage `d__` is written as
+  `d__; p__; c__; o__; f__; g__; s__`, with a NULL rank in `provenance`, and no
+  invariant objects. Fix: the reading checks refuse a lineage, or a `replaces`, that
+  names no taxon.
+- **F2. A lineage holding `#` or `"` passes the overrides' checks.** Only the evidence
+  is checked for the characters the ledger can't hold, and miint's
+  `taxonomy_violations` doesn't report them. Such an override (`p__Foo#1`) fails only
+  at `check_ledger`, whose error names the tip but not the overrides file. (The
+  finding also said a primary file may already have been written; it isn't: the CLI
+  runs `check_ledger` before writing any file, since M16's F1.) Fix: the reading
+  checks refuse those characters in the lineage and in `replaces`, naming the line.
+- **F4. A name only the secondary file has gets no tree check.** `new_name` asks
+  whether the deepest name is in either file. But the secondary file is tax2tree's
+  `--secondary-taxonomy`, which only backfills tips: a name only it has has no seed,
+  and the override makes the first. The fixture's `s__Bacillus novus`, which only
+  AB000002's secondary line has, put on X1 and X2 in two clades with genomes between
+  them, is written; `s__Bacillus foo` on the same tips fails the tree check. Fix
+  (the user's choice): every name an override brings into the primary file, at any
+  rank, is checked against the tree, so a parent only the secondary file has
+  (`g__Fooella` above a new species) is checked too. An override still introduces
+  at most one name new to both files, its deepest. `override_tips.new_name` becomes
+  `new_ranks`, the ranks of the override's names that the primary file lacks.
+- **F6. Five test docstrings cite DESIGN.md's markers** (Q34, Q35, Q36, Q39, "M16's")
+  in `tests/test_overrides.py`. Fix: say the thing.
+- **F8. `overrides.py` keeps a copy of the ledger's unwritable characters.** If the
+  ledger's set grew, an override could pass its checks and fail at the end. Importing
+  it from `ledger.py` would be circular (`ledger` imports `output`, which imports
+  `overrides`). Fix: it moves to `constants.py`, which both import.
+
+**Not bugs as reported:**
+- **F3. "A tip whose line stops above the new name's rank contradicts it."** As
+  planned: the clade must hold no tip with a lineage "without that name at its rank",
+  and a line that stops above the rank lacks it. The fixture's AB000002, the type
+  strain of Bacillus novus, whose primary line stops at `g__Bacillus`, inside the
+  clade of a new `s__Bacillus foo` fails the build, and should: the curator looks at
+  it. The user kept this rule. A test now pins it, and the docstrings say it.
+- **F5. "One new name under two parents is checked as one clade."** tax2tree treats a
+  name as one name whatever its parents, so the clade check groups by name. I1
+  reports the homonym, as planned (`test_one_new_name_under_two_parents_violates_i1`).
+  If the two tips lie in different clades, the clade check fails first, and its
+  message is right.
+
+**Later:**
+- **F7. The CLI's `--overrides` refuses a URL that `build()` accepts.** As planned,
+  and as `--ltp-corrections` does: both files are read through `fetched`, but the CLI
+  checks both with `os.path.isfile`, for a usage error rather than a traceback.
+  Accepting a URL in both would skip that check for a URL.
+
+**Review red (2026-12-09):** 8 new tests in `tests/test_overrides.py`, 7 of them
+failing for their finding; the other 598 unit tests pass.
+- F1: `FAILURES` gains "a lineage that names no taxon" (`d__`, which builds today) and
+  "a replaces that names no taxon" (today the stale check's "replaces must be null").
+- F2: "a # in the lineage" and 'a " in the lineage' (both build today: `build()`
+  doesn't run `check_ledger`), and "a # in replaces" (today the stale check's
+  "replaces states …").
+- F4: `test_a_name_only_the_secondary_file_has_is_checked_against_the_tree`
+  (`s__Bacillus novus` on two clades) and
+  `test_a_parent_only_the_secondary_file_has_is_checked_against_the_tree` (a new
+  AB000003, *Fooella bar*, whose genus only the secondary file has, above a new
+  species on each clade). Both build today.
+- F3: `test_a_line_that_stops_above_a_new_names_rank_contradicts_it` pins the rule
+  the user kept, and passes.
+- `inputs()` takes an LTP list, and the "two clades" tree is the constant `SPLIT`. No
+  expected value changes.
+- The unit tier took 14.8 s, under a load average of 7.8.
+
+**Review green (2026-12-09):** the fixes as listed.
+- F1: the reading checks refuse a lineage or a `replaces` with no rank named ("names
+  no taxon").
+- F2: `_shape` checks the lineage, `replaces` and the evidence for the ledger's
+  characters, naming the line.
+- F4: `judge_overrides`'s `_known` records whether the primary file has each prefix,
+  and `override_tips.new_ranks` lists the ranks, domain down, whose names the primary
+  file lacks under the same names above. `check_override_clades` checks a clade for
+  each name at each of those ranks. The rule against coining a name above the deepest
+  still reads both files.
+- F6: the five docstrings say what the markers stood for. F3: the module's and
+  `check_override_clades`'s docstrings say that a line stopping above the rank lacks
+  the name.
+- F8: `constants.LEDGER_UNWRITABLE`, which `ledger.py` and `overrides.py` import.
+- DESIGN.md's data model gives `override_tips` and `override_clades` as they now are.
+
+Verified:
+- Every tier passes: 627 tests, 605 unit and 22 parity. ruff passes.
+- The reference build without overrides (`builds/m17-review-green`) writes
+  `m17-green`'s two files byte for byte, and the same ledger rows; the header differs
+  in the build, the time, the output names and the LTP source as given.
+- A smoke build on the reference inputs with a clade of 1,748 read tips as
+  `o__Chloroplast` under Cyanobacteriia (from `tree_ancestors`, in the scratchpad, not
+  kept) writes them all, one name new to the primary file. Under a load average of 6,
+  it took 13.3 s, and the same build without the overrides 13.2 s.
+- The unit tier took 14.3–14.4 s, under a load average of 6.7.
 
 ## 7. Making Claude effective
 

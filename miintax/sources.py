@@ -57,7 +57,7 @@ _SOURCE_KEY = "miintax_source"
 _CSV_KEYS = ("miintax_csv_url", "miintax_csv_bytes", "miintax_csv_sha256")
 
 # The roles of a build's inputs, in the order a ledger lists them.
-ROLES = ("GTDB metadata", "LTP", "NCBI taxdump", "tree", "LTP corrections")
+ROLES = ("GTDB metadata", "LTP", "NCBI taxdump", "tree", "LTP corrections", "overrides")
 
 # The metadata files miint reads from a GTDB directory, by name.
 _GTDB_METADATA = r"^(bac120|ar53|ar122)_metadata_r[0-9]+\.tsv(\.gz)?$"

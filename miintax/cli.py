@@ -97,6 +97,14 @@ def _parser():
         "--tree", required=True, metavar="NEWICK", help="the tree, in Newick"
     )
     build_parser.add_argument(
+        "--overrides",
+        metavar="PATH",
+        help=(
+            "curated lineages for tips of the tree, one JSON object per line, one "
+            "line per tip (default: none)"
+        ),
+    )
+    build_parser.add_argument(
         "--output",
         required=True,
         metavar="PREFIX",
@@ -185,6 +193,8 @@ def _check_build(build_parser, args):
         build_parser.error("give exactly one of --ltp and --ltp-release")
     if not os.path.isfile(args.ltp_corrections):
         build_parser.error(f"--ltp-corrections: no file {args.ltp_corrections}")
+    if args.overrides is not None and not os.path.isfile(args.overrides):
+        build_parser.error(f"--overrides: no file {args.overrides}")
     directory = os.path.dirname(args.output) or "."
     if not os.path.isdir(directory):
         build_parser.error(f"the output directory {directory} does not exist")
@@ -219,6 +229,7 @@ def _build(build_parser, args):
                 ltp_release=args.ltp_release,
                 taxdump=args.taxdump,
                 ltp_corrections=args.ltp_corrections,
+                overrides=args.overrides,
             )
             # A ledger that can't be written must not leave the two files without
             # one, which the next build would refuse to overwrite.
