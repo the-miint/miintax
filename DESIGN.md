@@ -32,8 +32,9 @@ work.
 - Building the tree or placing sequences (uDance, DEPP, `tree_resolve_placement`).
 - SILVA. pltax loads it but never uses it, so it is dropped. Integrating it would be a new
   milestone.
-- Mitochondria and chloroplast handling, naive Bayes classifier training, and release
-  packaging.
+- Naive Bayes classifier training, and release packaging. Mitochondria and chloroplasts
+  were a non-goal until M17, which gives them, and any other tips the user curates,
+  their lineages through overrides; curating the lists stays outside miintax.
 - pltax's command-line interface (`--gtdb-version` etc.). miintax takes explicit inputs
   instead (§4.7).
 
@@ -6734,6 +6735,144 @@ stays.
   `m16-review`, and the same `gtdb_raw`, columns and 901,341 rows. On a quiet
   machine the unit tier takes 13.3 s, twice running.
 
+### M17: Overrides
+
+*Status: planned. Plan: required, approved on 2026-12-09 with the one expected value
+it changes, `CODES` in `tests/test_ledger.py`. Q33–Q36 were answered on 2026-12-09
+(below), and the plan's Q37–Q39 the same day.*
+
+- **Goal:** curated lineages for tree tips that neither GTDB nor LTP names well,
+  chloroplasts and mitochondria first, through one general mechanism with no special
+  case for any clade. An override sets the lineage a tip has in the primary file, and
+  stands only if the final taxonomy holds every invariant with it and the tree agrees
+  with it.
+- **Today:** the primary file holds only LTP records and GTDB genomes, and neither
+  has organelles. So chloroplast and mitochondrion tips have no seed: tax2tree names
+  them after whatever decorated node encloses them, and reads placed among them take
+  that name. A neighbouring taxon's name can also spread over their clade, since a
+  tip without a seed counts neither for nor against a node.
+- **Decided (2026-12-09), the user:**
+  - Q33, the mechanism: overrides, not organelle handling. The user: "they need to be
+    valid w.r.t. the final taxonomy, eg 'cyanobacteriia' can't appear under many
+    different phyla, but if represented as an override then it avoids special casing
+    here."
+  - Q34: an override may replace a lineage that GTDB or LTP gives. It states the
+    lineage it replaces, so an override whose record has changed fails the build.
+  - Q35: an override the tree contradicts fails the build (the check below).
+  - Q36: an override introduces at most one new name, its deepest.
+- **Out of scope:** the organelle lists themselves, which the user curates and which
+  don't exist yet (2026-12-09); overrides of the secondary file; tax2tree.
+
+#### M17 plan
+
+##### The file
+
+`miintax build --overrides FILE` (`build(..., overrides=None)`). There is no default:
+an override names tips of one tree, so miintax ships none. Without the option the
+build is M16's.
+
+One JSON object per line, one line per tip (Q37), with exactly the keys `tip`,
+`lineage`, `replaces` and `evidence`:
+
+```
+{"tip": "TIP1", "lineage": "d__Bacteria; p__Cyanobacteriota; c__Cyanobacteriia; o__Chloroplast", "replaces": null, "evidence": "…"}
+{"tip": "G000000001", "lineage": "d__…; g__G; s__G e", "replaces": "d__…; g__G; s__G f", "evidence": "…"}
+```
+
+- `tip`: the id of a tree tip.
+- `lineage`: in GG2's format, read with miint's `parse_lineage` as `miintax check`
+  reads a line; the ranks below the deepest may be written empty (`f__`) or left out.
+- `replaces`: the lineage the tip would otherwise have in the primary file, as the
+  primary file would write it (Q39); null for a tip that would have none.
+- `evidence`: why. It is written to the ledger, so it holds no tab, line break, `#` or
+  `"`.
+
+##### The checks
+
+Each fails the build, naming the lines and tips; the reading checks run before the
+passes, like the corrections', so a broken file fails at once.
+1. **Well formed:** the keys; a lineage `parse_lineage` reads, with no gap and every
+   name one tax2tree accepts (I6's rules); `replaces` null or such a lineage; a
+   non-empty `tip` and `evidence`; no tip on two lines.
+2. **Tips:** every tip is a tip of the tree.
+3. **Stale** (Q34): a tip that would have a lineage in the primary file has exactly
+   that lineage as `replaces`; a tip that wouldn't has null. An override equal to
+   what it replaces fails too, since it overrides nothing.
+4. **One new name** (Q36): every name above the deepest is in the taxonomy built
+   without overrides (either file), under the same names above it. So a misspelt
+   `c__Alphaproteobacterium`, or `c__Cyanobacteriia` under another phylum, fails
+   here, naming the line, before the invariants see it.
+5. **The tree** (Q35): for each new name, the clade of its tips (miint's `tree_lca`)
+   holds no tip that has a lineage in the primary file, overrides included, without
+   that name at its rank. Tips without a lineage, such as placed reads, don't count.
+   So a set split over two clades with a genome between them fails, as does a clade
+   that takes in an LTP type strain. An override into an existing taxon gets no tree
+   check: that taxon's other tips are wherever tax2tree finds them.
+
+Then the invariants are checked on the final tables, as now. Two lines giving one
+new name different parents violate I1.
+
+##### The build
+
+- A module `miintax/overrides.py`: `read_overrides` (checks 1 and 2, after
+  `load_tree`) and `apply_overrides` (checks 3 to 5, in `build_outputs` after the
+  taxonomy tables are built and before `check_outputs`). Its tables, kept for
+  inspection: `override_records(line, tip, lineage, replaces, evidence)`,
+  `override_tips(id, line, lin, replaced)` and `override_clades(rank, name,
+  lca_index, n_tips, intruders)`.
+- `taxonomy_primary`: an overridden tip takes the override's lineage; a tip with no
+  record is added. `taxonomy_secondary`: an overridden LTP record leaves it.
+  `provenance`: method `override`.
+- `build_inputs` records the file, role `overrides`, with its checksum.
+- The ledger has a row for every overridden tip. Two new codes: `source` `tree`, a
+  tip that is neither an LTP record nor a GTDB genome (Q38), and `method` `override`.
+  The decision, from a fixed template: "An override (line N) gives it LINEAGE[,
+  replacing LINEAGE]: EVIDENCE."
+- `tree_lca` joins `MIINT_FUNCTIONS`, and R4's count of miint functions goes from
+  eleven to twelve.
+- The CLI's `build` takes `--overrides`, and fails, naming it, if it isn't a file.
+
+##### Tests
+
+Unit tests in `tests/test_overrides.py`, on small fixtures written in `tmp_path`:
+- a tip with no record takes the override's lineage in the primary file, with method
+  `override`, source `tree` and its ledger row;
+- a GTDB genome and an LTP record, each with the right `replaces`, take the
+  override's lineage, and the LTP record leaves the secondary file;
+- each check fails, naming the line and tips: a malformed line; a tip not in the
+  tree; a tip on two lines; `replaces` null where the tip has a lineage, different
+  from it, set where it has none, or equal to `lineage`; a misspelt
+  name above the deepest; a new name whose clade holds a genome; one new name on two
+  clades with a genome between them; two lines giving one new name different
+  parents (I1);
+- tips without a lineage inside a new name's clade don't fail it;
+- an empty overrides file gives the same tables as no file;
+- `miintax build --overrides` with a missing file fails, naming it.
+
+##### Expected values
+
+Predicted, to be confirmed by running the unit and parity tiers in red: the one
+expected value that changes is `CODES` in `tests/test_ledger.py`, which gains
+`source` `tree` and `method` `override`. Nothing else changes without `--overrides`.
+On the reference inputs, a build without overrides writes M16's two files byte for
+byte, and its ledger differs only in the header lines for the two codes.
+
+##### Exit
+
+Every tier passes; the reference build as above. Once the user's organelle lists
+exist, a reference build with them measures each set: one clade or not, any genome
+or type strain inside, the taxa enclosing it, and what the build without the
+overrides gives their tips. That measurement is not part of M17's exit.
+
+##### Decided (2026-12-09), the user
+
+- **Q37, the format:** one line per tip, not one entry per lineage with its tips.
+- **Q38, the source of a tip with no record:** `tree`, since the tree is the only
+  input that has it.
+- **Q39, what `replaces` states:** the lineage the build would write without the
+  override, not the input's. So a change to the passes, not only to GTDB or LTP,
+  also fails an override of an LTP record, and its curator looks again.
+
 ## 7. Making Claude effective
 
 - CLAUDE.md covers:
@@ -6796,6 +6935,13 @@ stays.
 | Q30 | M16 | **Decided (2026-12-04):** an LTP release cached without its csv's checksum is refused, naming the file. |
 | Q31 | M16 | **Decided (2026-12-06):** `in_tree` stays `yes`/`no`; the header says DuckDB reads it as a BOOLEAN and `n_alternatives` as a BIGINT. |
 | Q32 | M16 | **Decided (2026-12-06):** a rank below a match whose taxon GTDB splits is named as split. |
+| Q33 | M17 | **Decided (2026-12-09):** curated lineages, chloroplasts and mitochondria first, come through general overrides, with no special case for any clade. |
+| Q34 | M17 | **Decided (2026-12-09):** an override may replace a lineage from GTDB or LTP, stating the lineage it replaces. |
+| Q35 | M17 | **Decided (2026-12-09):** an override the tree contradicts fails the build. |
+| Q36 | M17 | **Decided (2026-12-09):** an override introduces at most one new name, its deepest. |
+| Q37 | M17 | **Decided (2026-12-09):** the overrides file has one line per tip. |
+| Q38 | M17 | **Decided (2026-12-09):** a tip with no LTP or GTDB record has `source` `tree` in the ledger. |
+| Q39 | M17 | **Decided (2026-12-09):** `replaces` states the lineage the build would write without the override, not the input's. |
 
 ## Appendix A: pltax semantics (the specification for M2–M6)
 
