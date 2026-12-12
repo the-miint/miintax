@@ -63,8 +63,8 @@ def test_the_reference_build_holds_every_invariant(
     con, tmp_path, parity_directory, parity_input
 ):
     """Every label has one parent over both files, each id appears once per file, every
-    id is a tree tip, and no rank is empty above a set one, so the files are written
-    without allow_violations. Checking the written files, as miintax check does, finds
+    id is a tree tip, no rank is empty above a set one, and every name is one tax2tree
+    accepts, so the files are written without allow_violations. Checking the written files, as miintax check does, finds
     no violation either. Before the consensus parent and the secondary file's anchor,
     the secondary file put 24 labels under a second parent."""
     build_reference(con, parity_directory, parity_input)

@@ -136,8 +136,9 @@ def _parser():
         description=(
             "Check the invariants of PREFIX.primary.tsv and PREFIX.secondary.tsv: "
             "each label has one parent, each id appears once per file, every id is a "
-            "tip of the tree, and no rank is empty above a set one. Exits 0 if all "
-            "hold, 1 if any is violated, 2 if the check can't be made."
+            "tip of the tree, no rank is empty above a set one, and every name is one "
+            "tax2tree accepts. Exits 0 if all hold, 1 if any is violated, 2 if the "
+            "check can't be made."
         ),
     )
     check_parser.add_argument("prefix", metavar="PREFIX", help="the output to check")
